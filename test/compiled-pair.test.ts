@@ -1,13 +1,63 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, readFileSync, readlinkSync, renameSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pairedWriter, resolveCompiledPair } from "../src/compiled-pair.ts";
 import { realPath } from "../src/memory/platform.ts";
-import { suiteWriterReceipt } from "../src/setup-suite-wiring.ts";
+import { inspectSuiteReceipt, suiteWriterReceipt } from "../src/setup-suite-wiring.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+const contract = join(import.meta.dir, "fixtures/store-layout-v1");
+
+test("store-layout-v1 matches the release manifest, executable bits and link targets", () => {
+  const sha = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
+  const manifest = join(contract, "SHA256SUMS");
+  expect(sha(manifest)).toBe("3f65f9ff0cb274ed50036e14b4873457ea85d5f5d5fc9520e63f02034b2ef55c");
+  for (const line of readFileSync(manifest, "utf8").trimEnd().split("\n")) {
+    const name = line.slice(66), file = join(contract, name);
+    const link = name.endsWith("/bin/asuite") ? ".asuite-launcher"
+      : name.includes("/.bin/") ? "../asuite-fixture/bin.js" : undefined;
+    const stat = lstatSync(file);
+    if (link) expect(readlinkSync(file)).toBe(link);
+    else {
+      expect(stat.isFile()).toBe(true);
+      expect(stat.mode & 0o111).toBe(/\/(\.asuite-launcher|bin\.js|fixture)$/.test(name) ? 0o111 : 0);
+    }
+    expect(sha(file)).toBe(line.slice(0, 64));
+  }
+});
+
+test.each(["npm", "compiled"] as const)("store-layout-v1 %s selects the installed amem entry", kind => {
+  const store = realPath(mkdtempSync(join(tmpdir(), "amem-layout-")));
+  roots.push(store);
+  cpSync(join(contract, "fixtures", kind), store, { recursive: true, verbatimSymlinks: true });
+  chmodSync(store, 0o700);
+  const version = "1.0.0", install = join(store, "pkgs/amem", version);
+  renameSync(join(store, "pkgs/fixture"), dirname(install));
+  const receipt = join(install, ".suite.json"), data = JSON.parse(readFileSync(receipt, "utf8"));
+  const source = "@staix/agent-mem", suffix = "node_modules/" + source, root = join(install, suffix);
+  mkdirSync(dirname(root));
+  renameSync(join(install, "node_modules", data.source), root);
+  const entry = join(root, "bin/amem.js");
+  mkdirSync(dirname(entry));
+  renameSync(join(root, "bin.js"), entry);
+  const pkg = join(root, "package.json");
+  writeFileSync(pkg, JSON.stringify({ ...JSON.parse(readFileSync(pkg, "utf8")), name: source, bin: { amem: "bin/amem.js" } }));
+  const selected = data.binaries.fixture as string, binary = join(dirname(selected), "amem");
+  const image = join(install, binary);
+  if (kind === "compiled") renameSync(join(install, selected), image);
+  else symlinkSync("../@staix/agent-mem/bin/amem.js", image);
+  const versions = data.resolved_versions;
+  versions[suffix] = versions["node_modules/" + data.source];
+  delete versions["node_modules/" + data.source];
+  writeFileSync(receipt, JSON.stringify({ ...data, source, binaries: { amem: binary } }));
+  expect(inspectSuiteReceipt(root, version, store)).toHaveProperty("receipt");
+  expect(resolveCompiledPair(image, version)).toEqual(kind === "compiled"
+    ? { kind: "paired", root, entry, version } : { kind: "standalone" });
+});
 
 function fixture() {
   const store = realPath(mkdtempSync(join(tmpdir(), "pair with ' quote ")));

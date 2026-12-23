@@ -1,5 +1,5 @@
 import { applyHookRuntimeRetirement, planHookRuntimeRetirement, prepareHookRuntime, previewHookRuntimeRetirement } from "./setup-hook-runtime.ts";
-import { compiledBuild } from "./compiled-build.ts";
+import { compiledBuild, npmRemedy } from "./compiled-build.ts";
 import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
 import { compiledPackageVersion } from "./memory/formats.ts";
@@ -438,7 +438,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
   if (placementWriter) pluginNotes.push(placementWriter);
   if (target === "all") pluginNotes.push("Antigravity is repository-scoped and excluded from all; run amem setup agy explicitly inside its repository.");
   if (targets.includes("jcode")) pluginNotes.push("Launch Jcode with JCODE_DISABLE_CLAUDE_MCP=1 and without a same-name project override: imported Claude stdio entries can replace this private amem binding with a shared daemon-cwd server. Use a new workspace-bound session when changing projects.");
-  if (c.executable && (mode === "undo" || targets.some(target => !suite.get(target)))) pluginNotes.push("For hooks and skills, apply npm setup first (bun <root>/bin/amem.js setup <client> --apply). Then run this executable's amem setup <client> --apply for MCP only. Repeat the executable step after applying npm setup again.");
+  if (c.executable && (mode === "undo" || targets.some(target => !suite.get(target)))) pluginNotes.push(`For hooks and skills, apply npm setup first. ${npmRemedy("amem setup " + target + " --apply")} Then run this executable's amem setup ${target} --apply for MCP only. Repeat the executable step after applying npm setup again.`);
   const skills = mode === "undo" || c.executable ? [] : skillResults(c, targets.filter(target => !suite.get(target) && available(c, target, options)), "preview", mode);
   return { targets, mode, ...(skills.length ? { skills } : {}), ...(c.root ? { root: c.root } : {}), ...(placementWriter ? { placementWriter } : {}), actions: targets.map(target => {
     const managed = suite.get(target);

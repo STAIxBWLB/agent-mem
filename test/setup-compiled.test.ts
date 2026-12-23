@@ -84,7 +84,10 @@ test("#1113 npm setup first leaves npm hooks and the executable MCP registration
   expect(npmHooks.bytes).not.toBeNull();
 
   const plan = await withCompiled(f.executable, () => planSetup(target, "preview", f.options));
-  expect(plan.notes.some(note => note.includes("npm setup first") && note.includes("MCP only"))).toBe(true);
+  const note = plan.notes.find(note => note.includes("npm setup first"));
+  expect(note).toContain(build.npmRemedy("amem setup kimi --apply"));
+  expect(note).toContain("Then run this executable's amem setup kimi --apply for MCP only. Repeat");
+  expect(JSON.stringify(plan)).not.toContain("<root>");
   await applyExecutable();
   expect(compiledMcpLauncher(mcpRecord(target, image(mcp)), target)).toBe(f.executable);
   expect(image(hooks)).toEqual(npmHooks);
