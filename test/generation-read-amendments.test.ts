@@ -1,12 +1,13 @@
-import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { join } from "node:path";
 import { MemoryStore, entryId } from "../src/memory/store.ts";
 import { migrate } from "../src/memory/migrate.ts";
 import { realPath } from "../src/memory/platform.ts";
-import { legacyEntries, readLegacySnapshot, SegmentReader } from "../src/memory/bridge.ts";
+import { legacyEntries, readLegacySnapshot, SegmentReader, SegmentReadBudgetError } from "../src/memory/bridge.ts";
 
 const G = "f".repeat(32), NOW = Date.parse("2030-01-01T00:00:00.000Z");
 const cleanup: (() => void)[] = [];
@@ -114,6 +115,64 @@ test("a rewritten consumed prefix plus file growth cannot masquerade as a valid 
   writeFileSync(path, "rewritten prefix\nnew suffix\n");
   expect(() => reader.read(path, prior)).toThrow("person inspection required");
   expect(() => new SegmentReader().read(path, prior)).toThrow("person inspection required");
+});
+
+/** #1172: run `change` once, after the reader's lstat and before its open of `path`. */
+function inOpenWindow<T>(path: string, change: () => void, read: () => T): T {
+  const open = fs.openSync; let changed = false;
+  const spy = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof open>) => {
+    if (args[0] === path && !changed) { changed = true; change(); }
+    return open(...args);
+  }) as typeof open);
+  try { return read(); } finally { spy.mockRestore(); expect(changed).toBe(true); }
+}
+
+test("#1172 growth between stat and open is read at the opened size, and stamp, offset, tail and budgets agree with it", () => {
+  const parent = home(), path = join(parent, "segment.jsonl"), first = "one\n", grown = "one\ntwo\nta";
+  const grow = () => appendFileSync(path, "two\nta");
+  writeFileSync(path, first);
+  const reader = new SegmentReader(Infinity, { maxSourceBytes: grown.length });
+  const data = inOpenWindow(path, grow, () => reader.read(path));
+  const stat = statSync(path, { bigint: true });
+  expect(data).toMatchObject({ bytes: Buffer.from("one\ntwo\n"), offset: 8, tailBytes: 2,
+    stamp: JSON.stringify([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String)) });
+  expect(reader.inspectionMetrics().sourceBytes).toBe(grown.length);
+  // The stamp describes the bytes that were read, so an unchanged file takes the fast return.
+  const prior = { source: "generation", path: "log/segment.jsonl", ...data }, next = new SegmentReader();
+  expect(next.read(path, prior)).toMatchObject({ start: 8, offset: 8, tailBytes: 2, bytes: Buffer.alloc(0) });
+  expect(next.metrics().bytesRead).toBe(0);
+  // Each budget fits the size seen by lstat and refuses the size that was opened.
+  for (const limited of [new SegmentReader(Infinity, { maxSourceBytes: grown.length - 1 }), new SegmentReader(grown.length - 1)]) {
+    writeFileSync(path, first);
+    expect(() => inOpenWindow(path, grow, () => limited.read(path))).toThrow(SegmentReadBudgetError);
+    expect(limited.metrics().bytesRead).toBe(0);
+  }
+});
+
+test("#1172 every other change between stat and open is still refused", () => {
+  const parent = home(), path = join(parent, "segment.jsonl"), moved = join(parent, "moved"), first = "one\n";
+  const refused = "person inspection required";
+  const cases: [string, () => void, string][] = [
+    ["replaced by a larger file", () => { writeFileSync(moved, "one\ntwo\n"); renameSync(moved, path); }, refused],
+    ["replaced by a directory", () => { rmSync(path); mkdirSync(path); }, refused],
+    ["replaced by a symlink", () => { renameSync(path, moved); symlinkSync(moved, path); }, "ELOOP"],
+    ["truncated", () => truncateSync(path, 2), refused],
+    ["rewritten at the same size", () => { writeFileSync(path, "ONE\n"); utimesSync(path, 1, 1); }, refused],
+  ];
+  for (const [name, change, message] of cases) {
+    rmSync(path, { recursive: true, force: true }); rmSync(moved, { force: true });
+    writeFileSync(path, first);
+    const reader = new SegmentReader();
+    expect(() => inOpenWindow(path, change, () => reader.read(path)), name).toThrow(message);
+    expect(reader.metrics().bytesRead, name).toBe(0);
+  }
+  // Growth that also rewrites the checkpointed prefix passes the size check and must fail the prefix check, warm and cold.
+  for (const warm of [true, false]) {
+    rmSync(path, { force: true }); writeFileSync(path, first);
+    const reader = new SegmentReader(), prior = { source: "generation", path: "log/segment.jsonl", ...reader.read(path) };
+    appendFileSync(path, "two\n");
+    expect(() => inOpenWindow(path, () => writeFileSync(path, "ONE\ntwo\nthree\n"), () => (warm ? reader : new SegmentReader()).read(path, prior))).toThrow(refused);
+  }
 });
 
 test("actual generation readers reuse metadata checkpoints for legacy and own segments across reopen", async () => {

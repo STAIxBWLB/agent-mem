@@ -97,15 +97,18 @@ export class SegmentReader {
   read(path: string, prior?: LegacyCheckpoint, full = false, immutable = false): SegmentBytes {
     const before = lstatSync(path, { bigint: true });
     if (before.isSymbolicLink() || !before.isFile() || !Number.isSafeInteger(Number(before.size))) failure();
-    const stamp = statStamp(before), size = Number(before.size);
-    if (prior && size < prior.offset) failure();
-    if (!full && prior?.stamp === stamp) return { bytes: Buffer.alloc(0), start: prior.offset, offset: prior.offset, hash: prior.hash, tailBytes: size - prior.offset, stamp };
-    if (size > this.remainingSourceBytes) throw new SegmentReadBudgetError({ kind: "bytes", limit: this.sourceByteLimit!, observed: this.sourceBytes + size });
-    this.remainingSourceBytes -= size; this.sourceBytes += size;
+    const named = statStamp(before);
+    if (prior && Number(before.size) < prior.offset) failure();
+    if (!full && prior?.stamp === named) return { bytes: Buffer.alloc(0), start: prior.offset, offset: prior.offset, hash: prior.hash, tailBytes: Number(before.size) - prior.offset, stamp: named };
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
-      const opened = fstatSync(fd, { bigint: true });
-      if (statStamp(opened) !== stamp) failure();
+      // #1172: growth of the same file since the lstat is an append. Stamp, size and budgets all come from the opened descriptor:
+      // a newer stamp with the older size would make the next read skip the appended bytes.
+      const opened = fstatSync(fd, { bigint: true }), stamp = statStamp(opened), size = Number(opened.size);
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || !Number.isSafeInteger(size)
+        || opened.size < before.size || opened.size === before.size && stamp !== named) failure();
+      if (size > this.remainingSourceBytes) throw new SegmentReadBudgetError({ kind: "bytes", limit: this.sourceByteLimit!, observed: this.sourceBytes + size });
+      this.remainingSourceBytes -= size; this.sourceBytes += size;
       const read = (length: number): Buffer => {
         if (length > this.remainingBytes) throw new SegmentReadBudgetError();
         const bytes = Buffer.alloc(length); let at = 0;
