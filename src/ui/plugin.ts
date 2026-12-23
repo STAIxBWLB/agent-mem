@@ -434,12 +434,30 @@ export const plugin = {
       if (!existsSync(base)) return { ok: false, error: "no memory home yet" };
       switch (input.action) {
         case "gc": {
-          // gc both expires rows and trims the oldest remaining rows of a shard over its cap: the preview names both.
-          const plan = planGc(base), acting = plan.filter(s => s.expiredRows > 0 || s.trimRows > 0);
-          const blocked = gate(input, sha(plan), { verb: "Evict capture rows",
-            preview: acting.length ? acting.map(s => `${s.key}: ${s.expiredRows} expired row(s)${s.trimRows ? `, ${s.trimRows} oldest remaining row(s) over the ${s.capMb} MB cap` : ""}`) : ["nothing to evict"],
-            changes: acting.map(s => ({ op: "delete", target: `capture rows of ${s.key}`, note: [s.expiredRows ? `${s.expiredRows} expired` : "", s.trimRows ? `${s.trimRows} trimmed to fit ${s.capMb} MB` : ""].filter(Boolean).join(", ") })),
-            ...(acting.some(s => s.trimRows) ? { warnings: ["Trimming removes the oldest capture rows left after age eviction, in whole batches of 256. One run may stop before the shard fits."] } : {}) });
+          const plan = planGc(base), view: Preview = { verb: "Evict capture rows", preview: [], changes: [] };
+          const warnings: string[] = [];
+          if (plan.some(s => s.trimRows)) warnings.push("Trimming removes only enough rows to meet the cap, oldest first within each group. Rows held for pending candidates go last. One run may stop before the shard fits.");
+          for (const shard of plan) {
+            const { key, expiredRows, trimRows, capMb, heldRows, heldTrimRows, heldUnknown } = shard;
+            const details: string[] = [];
+            if (expiredRows) details.push(`${expiredRows} expired`);
+            if (trimRows) details.push(`${trimRows} trimmed to fit ${capMb} MB`);
+            if (heldRows) details.push(`${heldRows} held for pending candidates past their age window`);
+            if (heldTrimRows) {
+              details.push(`trim includes ${heldTrimRows} held Record(s) as a last resort`);
+              warnings.push(`${key}: Trimming would remove ${heldTrimRows} held Record(s) that pending candidates still need.`);
+            }
+            if (heldUnknown) {
+              details.push("held count unknown");
+              warnings.push(`${key}: The held count is unknown. All Records stay, so the shard may remain over cap.`);
+            }
+            const note = details.join(", ");
+            if (note) view.preview.push(`${key}: ${note}`);
+            if (expiredRows || trimRows) view.changes.push({ op: "delete", target: `capture rows of ${key}`, note });
+          }
+          if (!view.preview.length) view.preview.push("nothing to evict");
+          if (warnings.length) view.warnings = warnings;
+          const blocked = gate(input, sha(plan), view);
           if (blocked) return blocked;
           // #1104 AC5: a remainder that could not be counted is a failure; the receipt keeps every project and the retry command.
           const result = runGc(base), unknown = result.shards.filter(row => row.remainingUnknown);
