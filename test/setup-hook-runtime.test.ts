@@ -12,9 +12,11 @@ import { hookRuntimeTargets, planSetup, runHookRuntimeRetirement, runSetup, type
 import { fingerprint, hash, imageStamp, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, supportedRuntime } from "../src/hook-runtime.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { drainHookCaptures, readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
+import { briefHeader } from "../src/brief-result.ts";
+import { RECORD_INSTRUCTION } from "../src/hook-record.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
-import { hostCallDiagnostics, seededDifference, sessionStartCell, verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
+import { hostCallDiagnostics, seededDifference, seededSessionStart, sessionStartCell, verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
 import { comparableRow, omissionDiagnostic, runArm, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 const homes: string[] = [];
@@ -751,7 +753,7 @@ for (const arm of ["compiled", "jit"] as const) {
 
   test("#1146 host SessionStart limits " + arm + " independently per host", async () => {
     const view = { exit: 0, signal: null, stdout: "", stderr: "", paths: [], spool: 0, rows: [sessionSeed] };
-    const metric = { wallMs: 120, sessionStartOmission: "deadline", hookRuntime: arm === "compiled" ? "parent" : undefined };
+    const metric = { wallMs: 120, rssMB: 31, sessionStartOmission: "deadline", hookRuntime: arm === "compiled" ? "parent" : undefined };
     const empty = { view, metric, wallMs: 145 }, good = { ...empty, view: { ...view, stdout: "p3-work-marker" } };
     const replace = sessionStartCell("codex");
     const unexpected = async (): Promise<never> => { throw new Error("unexpected host replacement"); };
@@ -772,7 +774,7 @@ test("#1093 and #1146 share one JIT host retake in either order", async () => {
     view: { exit: 0, signal: null, stdout, stderr: "", paths: [], spool: 0, rows: [sessionSeed] },
     metric: { wallMs: 125, sessionStartOmission: stdout ? undefined : "deadline" }, wallMs: 145,
   });
-  const exhausted = call("work: deadline exhausted"), empty = call("");
+  const exhausted = call(sessionOutput(partialHeader("work"))), empty = call("");
   for (const [first, second] of [[exhausted, empty], [empty, exhausted]] as const) {
     const replace = sessionStartCell("codex");
     let retakes = 0;
@@ -782,4 +784,83 @@ test("#1093 and #1146 share one JIT host retake in either order", async () => {
     expect(await replace("jit", observed, take)).toBe(second);
     expect(retakes).toBe(1);
   }
+});
+
+function sessionOutput(additionalContext: string) {
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext } });
+}
+function partialHeader(section: "work" | "curated" | "capture" | "repo", reason = "deadline exhausted; use amem_brief") {
+  return briefHeader({ work: "complete", curated: "complete", capture: "complete", [section]: "unavailable" }, { [section]: reason });
+}
+
+for (const arm of ["compiled", "jit"] as const) {
+  const good = sessionCall(arm, false), empty = sessionCall(arm, true);
+  const partial = (stdout: string) => ({ ...good, stdoutBytes: Buffer.byteLength(stdout), masked: { stdout, stderr: "" } });
+  const unexpected = async (): Promise<never> => { throw Error("unexpected SessionStart retake"); };
+  const compare = (row: CallResult) => seededDifference("SessionStart", 0,
+    arm === "jit" ? row : sessionCall("jit", false), arm === "compiled" ? row : sessionCall("compiled", false));
+
+  test("#1146 only the SessionStart coverage header qualifies for " + arm, async () => {
+    const replace = sessionStartCell("seeded 0");
+    const header = partialHeader("work");
+    for (const stdout of [sessionOutput(partialHeader("work", "lock busy")), sessionOutput(partialHeader("work", "deadline exhausted later")),
+      sessionOutput(briefHeader({ work: "unavailable", curated: "complete", capture: "complete" })),
+      sessionOutput("memory entry\n" + header), sessionOutput(partialHeader("work", "read unavailable") + "\n" + header),
+      JSON.stringify({ systemMessage: header }), "work: deadline exhausted"]) {
+      expect(compare(await replace(arm, partial(stdout), unexpected))).toBeDefined();
+    }
+    const row = partial(sessionOutput(header));
+    for (const patch of [{ exit: 1 }, { signal: "SIGTERM" }, { run: -1 }, { event: "Stop" }, { rows: [] },
+      { rows: [sessionSeed, sessionSeed] }, { rows: ["wrong"] }, { spoolAfter: 0 }, { metric: "none" },
+      { metric: '[["captureDrops",1]]' }, { metric: '[["abandonedChildren",1]]' }, { hookRuntime: "pair" },
+      { masked: { ...row.masked, stderr: "error" } }, { outcome: "unfinished" as const }, ...(arm === "compiled" ? [{ rssMB: 150 }] : [])]) {
+      const bad = { ...row, ...patch };
+      expect(await replace(arm, bad, unexpected)).toBe(bad);
+    }
+    for (const section of ["work", "curated", "capture", "repo"] as const) {
+      const original = partial(sessionOutput(RECORD_INSTRUCTION + "\n" + partialHeader(section)));
+      const cell = sessionStartCell("seeded 0");
+      expect(await cell(arm, original, async () => good)).toBe(good);
+      expect(compare(await cell(arm, empty, unexpected))).toBeDefined();
+    }
+    expect(compare(await replace(arm, empty, async () => row))).toBeDefined();
+    expect(compare(await replace(arm, row, unexpected))).toBeDefined();
+    const mismatch = partial(sessionOutput("p3-work-marker changed"));
+    expect(compare(await sessionStartCell("seeded 0")(arm, row, async () => mismatch))).toBeDefined();
+  });
+
+  test("#1146 host SessionStart partial and empty share a clean allowance for " + arm, async () => {
+    const view = { exit: 0, signal: null, stdout: sessionOutput(partialHeader("work")), stderr: "", paths: [], spool: 0, rows: [sessionSeed] };
+    const metric = { wallMs: 110, rssMB: 31, hookRuntime: arm === "compiled" ? "parent" : undefined };
+    const row = { view, metric, wallMs: 125 }, silent = { ...row, view: { ...view, stdout: "" }, metric: { ...metric, sessionStartOmission: "deadline" } };
+    const cell = sessionStartCell("codex");
+    for (const patch of [{ rows: [] }, { rows: [sessionSeed, sessionSeed] }, { exit: 1 }, { signal: "SIGTERM" },
+      { stderr: "error" }, { spool: 1 }, { stdout: sessionOutput("entry: work: deadline exhausted") }]) {
+      const bad = { ...row, view: { ...view, ...patch } };
+      expect(await cell(arm, bad, unexpected)).toBe(bad);
+    }
+    for (const patch of [{ abandonedChildren: 1 }, { captureDrops: 1 }, { hookRuntime: "pair" }, ...(arm === "compiled" ? [{ rssMB: 150 }] : [])]) {
+      const bad = { ...row, metric: { ...metric, ...patch } };
+      expect(await cell(arm, bad, unexpected)).toBe(bad);
+    }
+    expect(await cell(arm, row, async () => silent)).toBe(silent);
+    expect(await cell(arm, silent, unexpected)).toBe(silent);
+  });
+}
+
+test("#1146 each seeded comparison has one independent SessionStart replacement per arm", async () => {
+  const takes: string[] = [];
+  for (const run of [0, 1, 2]) {
+    const original = (arm: "compiled" | "jit") => ({ ...sessionCall(arm, true), run });
+    const [candidate, reference] = await seededSessionStart(run, original("compiled"), original("jit"), async arm => {
+      takes.push(`${arm} ${run}`);
+      return { ...sessionCall(arm, false), run };
+    });
+    expect(seededDifference("SessionStart", run, reference, candidate)).toBeUndefined();
+  }
+  expect(takes).toEqual(["compiled 0", "jit 0", "compiled 1", "jit 1", "compiled 2", "jit 2"]);
+  const stdout = sessionOutput(partialHeader("curated") + "\np3-work-marker");
+  const [candidate, reference] = await seededSessionStart(0, sessionCall("compiled", true), sessionCall("jit", true),
+    async arm => ({ ...sessionCall(arm, false), masked: { stdout, stderr: "" }, stdoutBytes: stdout.length }));
+  expect(seededDifference("SessionStart", 0, reference, candidate)).toBeDefined();
 });

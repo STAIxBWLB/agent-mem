@@ -2,6 +2,8 @@ import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { recordContextData } from "../src/hook-record.ts";
+import { briefObservation } from "../src/memory/metrics.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { captureBriefNeedsRefresh } from "../src/brief-cache.ts";
 import { drainHookCaptures, readHookSpoolStatus } from "../src/hook-spool.ts";
@@ -394,6 +396,11 @@ function difference(details: object, side: string, reason: string, excepted: boo
 export function seededDifference(event: string, run: number, reference: CallResult, candidate: CallResult): string | undefined {
   if (run < 0) return;
   const verdict = compareCalls([reference], [candidate]);
+  // Equal retakes can both lack a non-work section while retaining the work marker.
+  if (event === "SessionStart" && verdict.equal && partialDeadline(candidate.masked.stdout)) {
+    verdict.equal = false;
+    verdict.incomplete.push("SessionStart deadline after replacement");
+  }
   const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
   if ((side !== "equal" && difference({ ...verdict, run, pathDelta: fixturePathDelta(reference.home, candidate.home) }, side, reason, excepted)) ||
       (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) return "seeded " + event + " " + run;
@@ -406,40 +413,62 @@ type SessionObservation = CallResult | {
   wallMs: number;
 };
 
-function deadlineOnly(row: SessionObservation, arm: SessionArm) {
-  if (!Number.isFinite(row.wallMs) || row.wallMs < 0) return false;
+function partialDeadline(stdout: string): boolean {
+  let context: unknown;
+  try { context = JSON.parse(stdout).hookSpecificOutput.additionalContext; } catch { return false; }
+  if (typeof context !== "string") return false;
+  // Only the hook's header can supply a reason. An entry can itself quote an entire header.
+  const header = recordContextData(context).split("\n", 1)[0]!;
+  const coverage = briefObservation(header);
+  if (!coverage) return false;
+  for (const match of header.matchAll(/\. (work|curated|capture|repo): deadline exhausted[;.]/g)) {
+    const section = match[1] as "work" | "curated" | "capture" | "repo";
+    if ((coverage[section] === "unavailable" || coverage[section] === "partial") && coverage[`${section}Reason`] === "deadline") return true;
+  }
+  return false;
+}
+
+function deadlineOnly(row: SessionObservation, arm: SessionArm): "empty" | "partial" | undefined {
+  if (!Number.isFinite(row.wallMs) || row.wallMs < 0) return;
   const runtime = arm === "compiled" ? "parent" : undefined;
+  const rss = "view" in row ? row.metric.rssMB : row.rssMB;
+  if (arm === "compiled" && !(typeof rss === "number" && rss > 0 && rss < R2_RSS_CEILING_MB)) return;
   if ("view" in row) {
     const { view, metric } = row;
-    return metric.sessionStartOmission === "deadline" && metric.hookRuntime === runtime &&
-      !metric.abandonedChildren && !metric.captureDrops && Number.isFinite(metric.wallMs) &&
-      view.exit === 0 && view.signal === null && view.stdout === "" && view.stderr === "" &&
-      view.spool === 0 && view.rows?.length === 1 && view.rows[0] === seedRow;
-  }
-  return row.event === "SessionStart" && row.run >= 0 && row.arm === arm &&
-    row.sessionStartOmission === "deadline" && row.stdoutBytes === 0 && row.masked.stdout === "" &&
-    row.masked.stderr === "" && row.hookRuntime === runtime && cleanMetric(row.metric) &&
-    row.outcome === "complete" && callOutcome(row, 1) === "complete" && row.rows.includes(seedRow) &&
-    Number.isFinite(row.handlerMs) && (arm === "jit" || row.rssMB! < R2_RSS_CEILING_MB);
+    if (metric.hookRuntime !== runtime || metric.abandonedChildren || metric.captureDrops || !Number.isFinite(metric.wallMs) ||
+        view.exit !== 0 || view.signal !== null || view.stderr !== "" ||
+        view.spool !== 0 || view.rows?.length !== 1 || view.rows[0] !== seedRow) return;
+  } else if (row.event !== "SessionStart" || row.run < 0 || row.arm !== arm || row.masked.stderr !== "" ||
+      row.hookRuntime !== runtime || !cleanMetric(row.metric) || row.outcome !== "complete" ||
+      callOutcome(row, 1) !== "complete" || !row.rows.includes(seedRow) || !Number.isFinite(row.handlerMs) ||
+      (row.stdoutBytes === 0) !== (row.masked.stdout === "")) return;
+  const stdout = "view" in row ? row.view.stdout : row.masked.stdout;
+  const omission = "view" in row ? row.metric.sessionStartOmission : row.sessionStartOmission;
+  if (!stdout) return omission === "deadline" ? "empty" : undefined;
+  return omission === undefined && partialDeadline(stdout) ? "partial" : undefined;
 }
 
 // Keep every original observation. A second omission goes straight to the strict comparison.
 export function sessionStartCell(cell: string) {
   const counts = { compiled: 0, jit: 0 };
   return async <T extends SessionObservation>(arm: SessionArm, first: T, take: () => Promise<T>): Promise<T> => {
-    // #1093 and #1146 share the JIT host allowance. Never reconsider a retake.
-    const workDeadline = arm === "jit" && "view" in first && workExhausted(first);
-    if (counts[arm] || (!workDeadline && !deadlineOnly(first, arm))) return first;
+    const form = deadlineOnly(first, arm);
+    if (counts[arm] || !form) return first;
     counts[arm]++;
     if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted SessionStart", first.wallMs);
     const next = await take();
     const timing = (row: SessionObservation) => ({
       wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
     });
-    log("session-start-replacement", { cell, arm, reason: workDeadline ? "reference-deadline" : "deadline",
+    log("session-start-replacement", { cell, arm, reason: "deadline", form,
       original: timing(first), replacement: timing(next), counts });
     return next;
   };
+}
+
+export async function seededSessionStart(run: number, candidate: CallResult, reference: CallResult, take: (arm: SessionArm) => Promise<CallResult>) {
+  const replace = sessionStartCell(`seeded ${run}`);
+  return [await replace("compiled", candidate, () => take("compiled")), await replace("jit", reference, () => take("jit"))] as const;
 }
 
 async function seeded(root: string, jitHome: string, home: string): Promise<string[]> {
@@ -459,14 +488,13 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
       return call;
     } finally { if (!retained) f.close(); }
   };
-  const replace = sessionStartCell("seeded");
   for (const event of equivalenceEvents) {
     for (const [i, run] of [-1, -2, -3, 0, 1, 2].entries()) {
       let candidate = event === "PreToolUse" ? attempts[i]! : await take(native, event, run, home);
       let reference = await take(jit, event, run, jitHome);
       if (event === "SessionStart" && run >= 0) {
-        candidate = await replace("compiled", candidate, () => take(native, event, run, home));
-        reference = await replace("jit", reference, () => take(jit, event, run, jitHome));
+        [candidate, reference] = await seededSessionStart(run, candidate, reference, arm =>
+          arm === "compiled" ? take(native, event, run, home) : take(jit, event, run, jitHome));
       }
       const check = () => {
         const error = seededDifference(event, run, reference, candidate);
@@ -694,7 +722,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
         (!capture || view.rows.includes(own));
       if (valid) warnSlowCall(`compiled host ${name}`, candidate.wallMs);
-      if (valid && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && sameHostView(candidate, reference)) return;
+      if (valid && !(event === "SessionStart" && partialDeadline(view.stdout)) && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && sameHostView(candidate, reference)) return;
       difference({ name, event, ...hostComparisonDiagnostics(candidate, reference) }, valid ? "unresolved" : "compiled", "host-mismatch", false);
       problems.push(name);
     };
