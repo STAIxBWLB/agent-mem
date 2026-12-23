@@ -32,13 +32,21 @@ test("machine config accepts only numeric loopback origins and repositories cann
   } finally { f.close(); }
 });
 
-test("review commits every Record label locally first and counts a failed label", async () => {
+test("review commits every Record label locally before sending it", () => exerciseShadow("success"), 20_000);
+
+const failures = ["direct503", "label503", "labelTimeout", "decisionTimeout"] as const;
+test.each(failures)("Record shadow counts the transport failure at the right step: %s",
+  mode => exerciseShadow(mode), 20_000);
+
+async function exerciseShadow(mode: "success" | typeof failures[number]) {
   const f = hookFixture(), savedHome = process.env.AMEM_HOME;
   const env = { ...f.env, CLAUDECODE: undefined };
   const decisions = new Map<string, string>(), candidatesByDecision = new Map<string, string>();
   const labels: { id: string; label: string; status?: string }[] = [];
-  let failId: string | undefined;
-  const service = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+  const originalFetch = globalThis.fetch;
+  const handlers: Promise<Response>[] = [];
+  const transport: (number | "timeout")[] = [];
+  const collect = async (request: Request) => {
     const route = new URL(request.url).pathname;
     if (route === "/v1/systemone") {
       const ask = await request.json() as { state: string };
@@ -53,8 +61,19 @@ test("review commits every Record label locally first and counts a failed label"
     try { status = (db.query("SELECT status FROM candidates WHERE id=?").get(candidatesByDecision.get(id)!) as { status: string } | null)?.status; }
     finally { db.close(); }
     labels.push({ id, label, status });
-    return Response.json({ id, label }, { status: id === failId ? 503 : 200 });
+    return Response.json({ id, label });
+  };
+  // Only the selected failure crosses a socket. Slow loopback must not add a second failure.
+  const service = mode === "success" ? undefined : Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const response = collect(request).then(async reply => {
+      if (mode === "direct503" || mode === "label503") return new Response(null, { status: 503 });
+      await Bun.sleep(450); // Longer than the production 250 ms request timeout.
+      return reply;
+    });
+    handlers.push(response);
+    return response;
   } });
+  const endpoint = `http://127.0.0.1:${service?.port ?? 8740}`;
   const records = [
     { kind: "fix", text: "Direct acceptance symptom -> Direct acceptance remedy", file: "accept" },
     { kind: "finding", text: "Direct rejection candidate", file: "reject" },
@@ -67,6 +86,27 @@ test("review commits every Record label locally first and counts a failed label"
   ] as const;
   try {
     process.env.AMEM_HOME = f.base;
+    globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      expect(init).toMatchObject({ redirect: "error", proxy: false });
+      const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+      const url = new URL(request.url);
+      expect(url.origin).toBe(endpoint);
+      const body = JSON.parse(String(init?.body));
+      const target = mode === "direct503" ? records[0] : records[7];
+      const fail = mode === "decisionTimeout"
+        ? url.pathname === "/v1/systemone" && body.state === target.text
+        : url.pathname === "/v1/shadow/label" && body.id === decisions.get(target.text);
+      if (!service || !fail) return collect(request);
+      try {
+        const response = await originalFetch(input, init);
+        transport.push(response.status);
+        return response;
+      } catch (error) {
+        if (init?.signal?.aborted) transport.push("timeout");
+        throw error;
+      }
+    }, { preconnect: originalFetch.preconnect });
     new MemoryStore({ memoryDir: f.base }).close();
     const capture = new CaptureStore({ memoryDir: f.base, project: f.project });
     try {
@@ -80,10 +120,14 @@ test("review commits every Record label locally first and counts a failed label"
         session: captureSessionKey("record-withheld"), at: new Date().toISOString() });
     } finally { capture.close(); }
     writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({
-      piiPatterns: ["fixture-only screened phrase"], decide: { recordKind: "shadow", endpoint: `http://127.0.0.1:${service.port}` },
+      piiPatterns: ["fixture-only screened phrase"], decide: { recordKind: "shadow", endpoint },
     }));
     const cli = (args: string[]) => runCli(args, { cwd: f.cwd, env });
     await cli(["consolidate", "--json"]);
+    const failed = mode === "decisionTimeout" ? 1 : 0;
+    const expectedStatus = { mode: "shadow", lastRun: { sent: records.length - failed, abstained: 0, failed, skipped: 0 } };
+    const status = async () => JSON.parse(await cli(["status", "--json"])).recordKindShadow;
+    expect(await status()).toEqual(expectedStatus);
     expect(decisions.size).toBe(records.length);
     expect(decisions.has("fixture-only screened phrase")).toBe(false);
     const store = new CandidateStore({ memoryDir: f.base });
@@ -99,8 +143,9 @@ test("review commits every Record label locally first and counts a failed label"
     expect(queue.size).toBe(records.length);
     const id = (i: number) => queue.get(records[i]!.text)!;
     const received = (i: number) => labels.find(label => label.id === decisions.get(records[i]!.text));
-    failId = decisions.get(records[0].text);
-    expect(JSON.parse(await cli(["review", "accept", id(0), "--json"]))).toMatchObject({ candidateId: id(0), shadowLabelFailed: 1 });
+    const accepted = JSON.parse(await cli(["review", "accept", id(0), "--json"]));
+    expect(accepted.candidateId).toBe(id(0));
+    expect(accepted.shadowLabelFailed).toBe(mode === "direct503" ? 1 : undefined);
     expect(received(0)).toMatchObject({ label: "fix", status: "accepted" });
     expect(JSON.parse(await cli(["review", "accept", id(0), "--json"]))).toMatchObject({ alreadyAccepted: true });
     expect(labels).toHaveLength(1);
@@ -121,18 +166,27 @@ test("review commits every Record label locally first and counts a failed label"
     expect(answers).toHaveLength(4);
     const walked = await runCli(["review", "walk"], { cwd: f.cwd, env, stdinTTY: true, write() {},
       prompt: () => answers.shift() ?? "q", edit: () => "Independent reviewed note" });
-    expect(walked).toContain("accepted 1, edited 2, rejected 1");
+    const warning = mode === "label503" || mode === "labelTimeout"
+      ? "\n1 record-kind shadow label failed. Check that adec is running at decide.endpoint. Run amem status for the last run." : "";
+    expect(walked).toBe("accepted 1, edited 2, rejected 1, skipped 0, failed 0" + warning);
     expect(received(4)).toMatchObject({ label: "finding", status: "rejected" });
     expect(received(5)).toMatchObject({ label: "rejected", status: "rejected" });
     expect(received(6)).toMatchObject({ label: "contract", status: "accepted" });
-    expect(received(7)).toMatchObject({ label: "fix", status: "rejected" });
-    expect(labels).toHaveLength(records.length);
-    const status = JSON.parse(await cli(["status", "--json"]));
-    expect(status.recordKindShadow).toEqual({ mode: "shadow", lastRun: { sent: records.length, abstained: 0, failed: 0, skipped: 0 } });
-    expect(labels).toHaveLength(records.length);
+    if (mode === "decisionTimeout") {
+      expect(received(7)).toBeUndefined();
+      const local = new CandidateStore({ memoryDir: f.base });
+      try { expect(local.get(id(7), f.project)?.status).toBe("rejected"); }
+      finally { local.close(); }
+    } else expect(received(7)).toMatchObject({ label: "fix", status: "rejected" });
+    expect(transport).toEqual(mode === "success" ? [] : [mode.endsWith("503") ? 503 : "timeout"]);
+    expect(labels).toHaveLength(records.length - failed);
+    expect(await status()).toEqual(expectedStatus);
+    expect(labels).toHaveLength(records.length - failed);
   } finally {
-    service.stop(true);
+    globalThis.fetch = originalFetch;
+    await Promise.allSettled(handlers);
+    service?.stop(true);
     if (savedHome === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = savedHome;
     f.close();
   }
-}, 20_000);
+}
