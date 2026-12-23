@@ -1956,12 +1956,18 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const { buildVaultPlan, checkVaultRequest, resolveVaultRequest, vaultListing, VAULT_PLAN_BUDGET_MS } = await import("./memory/vault-promote.ts"), { openVmem } = await import("./memory/vmem-client.ts");
     const { vaultListingText, vaultPlanText } = await import("./memory/vault-promote-text.ts");
     const select = options["--select"], named = options["--project"], base = memoryHome(), layout = { columns: reportWidth(context) ?? 80 };
+    // The report object is screened first. Its text is one string, which the policy also refuses for its length alone; that needs its own advice.
+    const screenedText = (text: string, remedy: string): string => {
+      if (actor === "agent" && Buffer.byteLength(text) > MAX_STRING_BYTES) throw new VaultPromoteRefusal(`This report is too large to show in an agent-marked session. ${remedy}`);
+      return administrative(text);
+    };
     const confirmed = options["--confirm"] ?? options["--result"];
     if (confirmed !== undefined) {
       const reading = options["--result"] !== undefined;
       if (Object.keys(options).some(key => !["--confirm", "--result", "--json", "--color", "--ascii"].includes(key)) || reading && options["--confirm"] !== undefined) throw new CommandUsageError("--confirm and --result take one plan ID and no other vault-promote option. The plan already holds every value. To change one, make a new plan with amem vault-promote --select.");
-      const { confirmVaultPlan, readVaultPlanResult } = await import("./memory/vault-confirm.ts"), { vaultResultText } = await import("./memory/vault-promote-text.ts");
+      const planId = String(confirmed), { checkVaultPlanStart, PLAN_ID, confirmVaultPlan, readVaultPlanResult } = await import("./memory/vault-confirm.ts"), { vaultResultText } = await import("./memory/vault-promote-text.ts");
       const { bindHostPolicyFloor } = await import("./memory/host-policy-floor.ts");
+      if (!PLAN_ID.test(planId)) throw new CommandUsageError(`${reading ? "--result" : "--confirm"} takes a plan ID such as vp-0123456789ab. amem vault-promote --select prints it.`);
       const open = (project: string) => { assertProjectActive(base, project); return openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: newReadDeadline(base) }); };
       const access: import("./memory/vault-confirm.ts").VaultItemAccess = {
         allowed: project => actor !== "agent" || project === boundProject(),
@@ -1979,14 +1985,14 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         },
         recordable: (view, path) => bindHostPolicyFloor(base, policyOf(), true).screen({ entry: view, path }),
       };
+      checkVaultPlanStart(base, planId, access, (context.now ?? Date.now)()); // before vmem is started
       const began = performance.now(), run = { now: context.now ?? Date.now, remaining: () => VAULT_PLAN_BUDGET_MS - (performance.now() - began) };
       const client = openVmem(base, { env: { ...process.env, ...context.env } });
-      const result = await (reading ? readVaultPlanResult : confirmVaultPlan)(base, String(confirmed), client, access, run);
+      const result = await (reading ? readVaultPlanResult : confirmVaultPlan)(base, planId, client, access, run);
       // The record is saved by now: notes may exist, so withheld output must not hide that a run can be checked again.
       if (result.state !== "complete") context.onExitCode?.(EXIT.fail);
       administrative(result);
-      const shown = administrative(vaultResultText(result, outputStyle(context, options), layout));
-      return options["--json"] ? JSON.stringify(result, null, 2) : shown;
+      return options["--json"] ? JSON.stringify(result, null, 2) : screenedText(vaultResultText(result, outputStyle(context, options), layout), `Run amem vault-promote --result ${planId} --json.`);
     }
     if (options["--all-projects"] === true && (named !== undefined || select !== undefined)) throw new CommandUsageError("--all-projects only lists candidates. Run amem vault-promote --project <key> with --select.");
     if (select === undefined && ["--domain", "--topics", "--log-project", "--item"].some(key => options[key] !== undefined)) throw new CommandUsageError("--domain, --topics, --log-project and --item need --select. Run amem vault-promote to list the candidates.");
@@ -1995,11 +2001,6 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const request = select === undefined ? undefined : { select: String(select), items: repeated(argv, "--item"), ...(vault === undefined ? {} : { vault }), ...(domain === undefined ? {} : { domain }),
       ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) };
     if (request) checkVaultRequest(request); // before any candidate is read
-    // The report object is screened first. Its text is one string, which the policy also refuses for its length alone; that needs its own advice.
-    const screenedText = (text: string, remedy: string): string => {
-      if (actor === "agent" && Buffer.byteLength(text) > MAX_STRING_BYTES) throw new VaultPromoteRefusal(`This report is too large to show in an agent-marked session. ${remedy}`);
-      return administrative(text);
-    };
     let candidates: Awaited<ReturnType<typeof vaultCandidates>>, skipped: Awaited<ReturnType<typeof vaultCandidatesAll>>["skipped"];
     if (actor === "agent") candidates = await agentVaultCandidates(context);
     else if (named !== undefined || options["--all-projects"] === true) {

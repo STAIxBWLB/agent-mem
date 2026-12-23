@@ -230,3 +230,16 @@ test("cleanup keeps a started plan and its result for 30 days, then removes both
   const old = new Date(stamp - 31 * day); utimesSync(file, old, old);
   expireVaultPlans(f.base, stamp); expect(names()).toEqual(["keep.result.json"]); unlinkSync(join(dir, "keep.result.json"));
 }, 60_000);
+
+test("a wrong, unknown, expired or foreign plan ID is refused before vmem is started", async () => {
+  const f = await rig(1), id = await f.plan(), calls = f.calls().length; f.env.PATH = "/usr/bin:/bin";
+  for (const option of ["--confirm", "--result"]) for (const marked of [false, true]) {
+    for (const wrong of ["nope", f.ids[0]!, `${id}x`, `../${id}`]) await expect(f.run([option, wrong], { marked })).rejects.toMatchObject({ exitCode: 2, message: expect.stringContaining("takes a plan ID") });
+    await expect(f.run([option, "vp-000000000000"], { marked })).rejects.toThrow(/No such vault plan/);
+    await expect(f.run([option, id], { marked, now: NOON + 2 * HOUR })).rejects.toThrow(/expired/);
+    await expect(f.run([option, id], { marked })).rejects.toThrow(/nstall/);
+  }
+  const elsewhere = join(f.root, "elsewhere"); mkdirSync(elsewhere);
+  await expect(runCli(["vault-promote", "--confirm", id], { cwd: elsewhere, env: { ...f.env, CODEX_THREAD_ID: "fixture" }, stdinTTY: false, now: () => NOON })).rejects.toThrow(/another project/);
+  expect(f.calls()).toHaveLength(calls); expect(existsSync(join(f.base, "vault-plans", `${id}.result.json`))).toBe(false);
+}, 60_000);

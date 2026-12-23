@@ -1,6 +1,7 @@
 import { hashJSON, validVaultPath } from "./generation.ts";
 import { acquireMutation } from "./mutation.ts";
 import type { View } from "./store.ts";
+export { PLAN_ID } from "./vault-plan-store.ts";
 import { plansDir, readStartedVaultPlan, readVaultPlan, type StoredVaultPlanItem, type VaultPlanBody } from "./vault-plan-store.ts";
 import { unrecordable, vaultContentDigest } from "./vault-promote.ts";
 import { readVaultResult, saveVaultResult, type VaultFieldState, type VaultResultItem, type VaultResultRecord, type VaultResultState } from "./vault-result-store.ts";
@@ -60,13 +61,19 @@ function loadPlan(base: string, planId: string, now: number): { body: VaultPlanB
   return { body, expired, record: saved ?? { schema: "agent-mem.vault-result/v1", planId, updatedAt: new Date(now).toISOString(), items: body.items.map(item => ({ id: item.id, phase: "pending", state: "not-started" })) } };
 }
 
+/** Everything that can refuse the whole plan without vmem. */
+export function checkVaultPlanStart(base: string, planId: string, access: VaultItemAccess, now: number): ReturnType<typeof loadPlan> {
+  const loaded = loadPlan(base, planId, now);
+  if (loaded.body.items.some(item => !access.allowed(item.project))) throw new VaultPromoteRefusal("This plan holds notes of another project. An agent-marked session can confirm only notes of its own project. Nothing was written.");
+  return loaded;
+}
+
 async function run(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions, writes: boolean): Promise<VaultResultReport> {
-  const { body, expired, record } = loadPlan(base, planId, options.now());
+  const { body, expired, record } = checkVaultPlanStart(base, planId, access, options.now());
   const save = () => { if (!writes) return; record.updatedAt = new Date(options.now()).toISOString(); saveVaultResult(base, record); };
   const vault = client.vaults().find(entry => entry.id === body.vault.id);
   const sameRoot = vault !== undefined && hashJSON(vault.path) === body.vault.rootDigest;
   const samePolicy = sameRoot && vault.kind === "personal" && vault.write !== "none" && hashJSON(vault.policyDigestInput) === body.vault.policyDigest;
-  if (body.items.some(item => !access.allowed(item.project))) throw new VaultPromoteRefusal("This plan holds notes of another project. An agent-marked session can confirm only notes of its own project. Nothing was written.");
   save(); // from here on the plan is kept with its result
   if (writes) readStartedVaultPlan(base, planId, options.now()); // a cleanup may have removed the plan just before
   const report: VaultResultReport = { state: "not-written", planId, vault: body.vault.id, vmemVersion: client.version, checkedOnly: !writes, items: [] };
