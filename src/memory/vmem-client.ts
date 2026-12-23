@@ -23,9 +23,13 @@ export class VaultPromoteRefusal extends Error {
 }
 
 export interface VmemVault { id: string; path: string; kind: "personal" | "org"; write: "mcp" | "cli" | "none"; domains: string[]; registry: string | null; policyDigestInput: unknown }
-export interface VmemIssue { code: string; severity: string; message: string }
+export interface VmemIssue { code: string; severity: string; message: string; path?: string }
 export interface VmemPreview {
-  ok: boolean; action: "create" | "link"; path: string | null; text: string | null; issues: VmemIssue[];
+  ok: boolean; action: "create" | "link"; path: string | null; text: string | null;
+  /** The issues that concern this item: see `concerns`. */
+  issues: VmemIssue[];
+  /** How many warnings vmem gave about other notes in the vault. */
+  otherWarnings: number;
   possibleDuplicates: string[]; choices: string[]; linked: string | null; alreadyLinked: boolean;
   /** Content hash of the existing note a link points to. */
   targetHash: string | null;
@@ -48,6 +52,12 @@ function list<T>(value: unknown, max: number, what: string, item: (entry: unknow
   return Array.isArray(value) && value.length <= max ? value.map(item) : malformed(what);
 }
 const optional = <T>(value: unknown, read: (value: unknown) => T): T | null => value === undefined || value === null ? null : read(value);
+
+/**
+ * vmem also reports existing problems in notes the item does not touch. An item keeps every error, every possible duplicate (V08, whose
+ * path is the similar existing note), every issue without a path and every issue on its own path.
+ */
+const concerns = (issue: VmemIssue, path: string | null) => issue.severity === "error" || issue.code === "V08" || issue.path === undefined || issue.path === path;
 
 /** The note path vmem gives a stem (its `notePath`). */
 const stemPath = (stem: string) => stem.startsWith("notes/") ? stem : `notes/${stem.endsWith(".md") ? stem : `${stem}.md`}`;
@@ -143,26 +153,29 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
         ...(request.stem === undefined ? [] : ["--stem", request.stem]), ...(request.logProject === undefined ? [] : ["--log-project", request.logProject])], "preview", true)) ?? malformed("preview");
       if (typeof value.ok !== "boolean" || value.id !== request.id || value.applied !== false || value.action !== "create" && value.action !== "link") return malformed("preview");
       const action: "create" | "link" = value.action, path = optional(value.path, item => text(item, 1024, "note path"));
-      const strings = (field: unknown, what: string) => field === undefined ? [] : list(field, 200, what, item => text(item, 2048, what));
-      const issues = list(value.issues, 200, "issue list", entry => {
+      // The output limit is the only bound on these lists: vmem reports one warning for each affected note in the vault.
+      const strings = (field: unknown, what: string) => field === undefined ? [] : list(field, Infinity, what, item => text(item, 2048, what));
+      const reported = list(value.issues, Infinity, "issue list", entry => {
         const row = record(entry) ?? malformed("issue");
-        return { code: text(row.code, 40, "issue code"), severity: text(row.severity, 20, "issue severity"), message: text(row.message, 4000, "issue message") };
+        return { code: text(row.code, 40, "issue code"), severity: row.severity === "error" || row.severity === "warning" ? row.severity : malformed("issue severity"), message: text(row.message, 4000, "issue message"),
+          ...(row.path === undefined ? {} : { path: text(row.path, 1024, "issue path") }) };
       });
       if (value.ok && (value.preview !== true || path === null || typeof value.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.fingerprint))) malformed("preview");
       if (value.ok && action === "create" && (typeof value.text !== "string" || !value.text.trim())) malformed("preview");
       // vmem 0.26.2 (`promoteFromAmem`, `applyWrite`): `ok` is false exactly when an issue is an error.
-      if (value.ok === issues.some(issue => issue.severity === "error")) malformed("preview");
+      if (value.ok === reported.some(issue => issue.severity === "error")) malformed("preview");
       const linked = optional(value.linked, item => text(item, 1024, "linked path"));
       if (value.ok && action === "link" ? value.alreadyLinked !== (linked === path) : value.alreadyLinked === true) malformed("preview");
       // A successful answer must be for the choice that was sent. A create request may still come back as a link: vmem found the note an
       // earlier promotion wrote. A refused link request carries vmem's default action, create.
       if (value.ok && action === "create" && (request.linkTo !== undefined || request.stem !== undefined && path !== stemPath(request.stem))) malformed("preview");
+      const issues = reported.filter(issue => concerns(issue, path));
       let targetHash: string | null = null;
       if (value.ok && action === "link") {
         const note = record(json(["show", request.vault, path!, "--max-bytes", "1"], "linked note")) ?? malformed("linked note");
         targetHash = typeof note.hash === "string" && /^[a-f0-9]{64}$/.test(note.hash) ? note.hash : malformed("linked note");
       }
-      return { ok: value.ok, action, path, text: optional(value.text, item => text(item, 1024 * 1024, "note text")), issues,
+      return { ok: value.ok, action, path, text: optional(value.text, item => text(item, 1024 * 1024, "note text")), issues, otherWarnings: reported.length - issues.length,
         possibleDuplicates: strings(value.possibleDuplicates, "duplicate list"), choices: strings(value.choices, "choice list"),
         linked, alreadyLinked: value.alreadyLinked === true, targetHash };
     },

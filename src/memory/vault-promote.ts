@@ -13,7 +13,7 @@ const MAX_TOPICS = 20;
 export type VaultItemState = "ready" | "already-linked" | "needs-choice" | "refused";
 export interface VaultPlanItem {
   id: string; prefix: string; project: string; kind: string; title: string | null; state: VaultItemState; values: VaultPlanValues;
-  action: "create" | "link"; path: string | null; text: string | null; issues: VmemIssue[]; possibleDuplicates: string[]; choices: string[]; conflictsWith: string[];
+  action: "create" | "link"; path: string | null; text: string | null; issues: VmemIssue[]; otherWarnings: number; possibleDuplicates: string[]; choices: string[]; conflictsWith: string[];
 }
 export interface VaultValueProblem { value: string; items: string[]; message: string; choices?: string[]; source?: string }
 /** `eligible`: a personal vault that accepts writes. Promotion to an organization vault is outside #1165. */
@@ -98,7 +98,8 @@ export function noteHeading(source: string): string {
 }
 const promotedAt = (source: string) => /^---\r?\n[\s\S]*?^"?promoted_at"?:[ \t]*"?(\d{4}-\d{2}-\d{2})/m.exec(source)?.[1] ?? "";
 const vaultIdentity = (vault: VmemVault | undefined) => vault && hashJSON([vault.path, vault.policyDigestInput]);
-/** Everything a confirm would write or rely on, for one item. vmem's own fingerprint covers every note in the vault, so it is not kept. */
+/** Everything a confirm would write or rely on, for one item. vmem's own fingerprint covers every note in the vault, so it is not kept.
+ * The count of warnings about other notes stays out as well, so an unrelated note cannot make a plan stale. */
 export const vaultContentDigest = (preview: VmemPreview): string => hashJSON({ action: preview.action, path: preview.path, text: preview.text, issues: preview.issues,
   possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, linked: preview.linked, alreadyLinked: preview.alreadyLinked, targetHash: preview.targetHash });
 
@@ -164,12 +165,12 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
     catch (error) {
       if (!(error instanceof VaultPromoteRefusal) || error.declined === undefined) throw error;
       // vmem prints some refusals (a missing or ambiguous link target) as plain text without a code. They belong to this note only.
-      preview = { ok: false, action: own.linkTo === undefined ? "create" : "link", path: null, text: null, issues: [{ code: "vmem", severity: "error", message: error.declined }],
+      preview = { ok: false, action: own.linkTo === undefined ? "create" : "link", path: null, text: null, issues: [{ code: "vmem", severity: "error", message: error.declined }], otherWarnings: 0,
         possibleDuplicates: [], choices: [], linked: null, alreadyLinked: false, targetHash: null };
     }
     digests.set(view.id, vaultContentDigest(preview));
     report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: stateOf(preview, chosen), values: own,
-      action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
+      action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, otherWarnings: preview.otherWarnings, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
     previewed++;
   }
   if (options.remaining() <= 0) throw outOfTime();

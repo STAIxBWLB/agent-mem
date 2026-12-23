@@ -50,7 +50,8 @@ function itemLines(report: Report, item: VaultPlanItem): void {
     ...(v.logProject ? [["Log project", `${v.logProject} (unverified)`] as const] : []),
     ...(offered(item).length ? [["Similar notes", choices(offered(item))] as const] : []),
     ...(item.conflictsWith.length ? [["Conflicts", `same path or title as ${item.conflictsWith.join(", ")}`] as const] : [])], 4);
-  for (const issue of item.issues) report.bullet(issue.severity === "error" ? "fail" : "warn", `${issue.code}: ${issue.message}`, true);
+  for (const issue of item.issues) report.bullet(issue.severity === "error" ? "fail" : "warn", `${issue.code}: ${issue.message}${issue.path !== undefined && issue.path !== item.path ? ` (${issue.path})` : ""}`, true);
+  if (item.otherWarnings) report.note(`${plural(item.otherWarnings, "warning")} about other notes in the vault not shown.`);
   if (item.state === "refused" && item.issues.some(issue => issue.code === "V04" && /\bstem\b/.test(issue.message))) report.note(`Give the note a file name with --item ${item.prefix}:stem=<name>.`);
   const p = item.prefix, taken = item.issues.some(issue => issue.code === "V08" && issue.severity === "error");
   if (item.conflictsWith.length) report.note(`If only the path is the same, give one of them another file name with --item ${p}:stem=<name>. vmem never creates two notes with the same title, so then leave one out.`);

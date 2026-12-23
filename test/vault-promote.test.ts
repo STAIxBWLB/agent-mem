@@ -392,3 +392,36 @@ test("shown prefixes are the shortest unique ones and stay fast for many project
   const many = Array.from({ length: 20_000 }, (_, i) => new Bun.CryptoHasher("sha256").update(`m${i}`).digest("hex").slice(0, 32)), started = performance.now();
   expect(shownPrefixes(many).size).toBe(20_000); expect(performance.now() - started).toBeLessThan(2000);
 });
+
+test("warnings about other notes are only counted, and never limit, block or stale a preview", async () => {
+  const f = await rig(), id = f.ids[0]!, client = openVmem(f.base, { env: f.env }), args = ["--select", id, ...GOOD];
+  const request = { id, project: f.project, vault: "example", domain: "research", topics: ["pipelines"], logProject: "data-tools" };
+  const other = (n: number) => Array.from({ length: n }, (_, i) => ({ code: "V02", severity: "warning", path: `notes/old-${i}.md`, message: "topics must be nonempty wiki links to existing MOC notes" }));
+  const own = { code: "V11", severity: "warning", path: "notes/mine.md", message: "own warning" }, bare = { code: "V01", severity: "warning", message: "no path" };
+  const set = (issues: unknown[], extra: Record<string, unknown> = {}) => f.configure({ previews: { [id]: { path: "notes/mine.md", issues, ...extra } } });
+  for (const count of [201, 5000]) {
+    set([...other(count), own, bare]);
+    const plan = JSON.parse(await f.run([...args, "--json"]));
+    expect(plan.state).toBe("ready"); expect(plan.items[0].otherWarnings).toBe(count);
+    expect(plan.items[0].issues.map((issue: { code: string }) => issue.code)).toEqual(["V11", "V01"]);
+    const text = await f.run(args);
+    expect(text.replace(/\s+/g, " ")).toContain(`${count} warnings about other notes in the vault not shown.`); expect(text).not.toContain("old-0");
+  }
+  const digest = (issues: unknown[]) => { set(issues); return vaultContentDigest(client.preview(request)); };
+  const before = digest([own, ...other(3)]);
+  expect(digest([own, ...other(4)])).toBe(before); expect(digest([own])).toBe(before); expect(digest(other(3))).not.toBe(before);
+  // The path of a possible duplicate is the similar existing note, so it is never "another note's" warning.
+  const saved = f.plans().length;
+  set([...other(2), { code: "V08", severity: "warning", path: "notes/similar.md", message: "possible duplicate" }]);
+  expect(JSON.parse(await f.run([...args, "--json"])).items[0]).toMatchObject({ state: "needs-choice", otherWarnings: 2, issues: [{ code: "V08", path: "notes/similar.md" }] });
+  set([...other(2), { code: "V02", severity: "error", path: "notes/broken.md", message: "breaks another note" }], { ok: false });
+  expect(JSON.parse(await f.run([...args, "--json"])).items[0]).toMatchObject({ state: "refused", otherWarnings: 2, issues: [{ code: "V02", path: "notes/broken.md" }] });
+  const refused = (await f.run(args)).replace(/\s+/g, " ");
+  expect(refused).toContain("V02: breaks another note (notes/broken.md)"); expect(refused).toContain("2 warnings about other notes");
+  for (const bad of [{ code: "V02", severity: "warning", path: "notes/x.md" }, { code: "V02", severity: "notice", path: "notes/x.md", message: "m" }, { code: "V02", severity: "warning", path: 7, message: "m" }, null]) {
+    set([...other(300), bad]); await expect(f.run(args)).rejects.toThrow(/unexpected issue/);
+  }
+  set([], { possibleDuplicates: Array.from({ length: 300 }, (_, i) => `notes/d-${i}.md`), choices: ["create", ...Array.from({ length: 300 }, (_, i) => `link-existing notes/d-${i}.md`)] });
+  expect(JSON.parse(await f.run([...args, "--json"])).items[0].possibleDuplicates).toHaveLength(300);
+  expect(f.plans()).toHaveLength(saved);
+}, 90_000);

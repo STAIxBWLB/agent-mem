@@ -237,7 +237,7 @@ amem vault-promote --select 0123abcd,4567cdef --vault example-vault \
   --domain research --topics example-topic --log-project example-project
 ```
 
-The first command lists the candidates, the registered vaults and suggested values. Suggestions are never filled in for you. The second shows each note's action, path and issues. Add `--json` to read the full text.
+The first command lists the candidates, the registered vaults and suggested values. Suggestions are never filled in for you. The second shows each note's action, path and issues. Warnings about other notes in the vault appear only as a count. Add `--json` to read the full text.
 
 | Option | Use |
 | --- | --- |
