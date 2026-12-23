@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -506,6 +507,33 @@ test("#923 a changed database frontier discards the captured suffix and takes a 
     compareSuffix(store, PROJECT, 2);
     expect(readFileSync(file, "utf8")).toBe(first + second);
   } finally { other.close(); store.close(); }
+});
+
+for (const partial of [false, true]) test(`#1172 ${partial ? "a partial line" : "a full line"} appended between stat and open is captured and matches rebuild`, async () => {
+  const f = await noRealmHome(), store = open(f.memoryDir);
+  const index = (store as unknown as { generationIndex: { retainedTail: boolean } }).generationIndex;
+  const file = join(store.dir, "log", suffixMachine + ".jsonl"), openFile = fs.openSync;
+  const first = suffixLine(PROJECT, "suffixneedle first"), second = suffixLine(PROJECT, "suffixneedle second");
+  const split = partial ? 40 : second.length;
+  let appended = false;
+  const spy = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof openFile>) => {
+    if (args[0] === file && !appended) { appended = true; appendFileSync(file, second.slice(0, split)); }
+    return openFile(...args);
+  }) as typeof openFile);
+  try {
+    writeFileSync(file, first);
+    store.refresh();
+    expect(appended).toBe(true);
+    expect(index.retainedTail).toBe(partial);
+    compareSuffix(store, PROJECT, partial ? 1 : 2);
+    if (partial) {
+      appendFileSync(file, second.slice(split));
+      store.refresh();
+      expect(index.retainedTail).toBe(false);
+      compareSuffix(store, PROJECT, 2);
+    }
+    expect(readFileSync(file, "utf8")).toBe(first + second);
+  } finally { spy.mockRestore(); store.close(); }
 });
 
 test("#923 an interrupted refresh publishes no rows or offsets, then reopening matches rebuild", async () => {
