@@ -12,15 +12,16 @@ import { hookFixture } from "./fakes/hooks-fixture.ts";
 const clean: (() => void)[] = [];
 afterEach(() => { for (const close of clean.splice(0)) close(); });
 function fixture(config?: object) {
+  const at = new Date().toISOString();
   const f = hookFixture(); clean.push(f.close);
   if (config) { mkdirSync(f.base, { recursive: true }); writeFileSync(join(f.base, "amem.config.json"), JSON.stringify(config)); }
   const drops: RecordDropReason[] = [];
   const stage = (line: string, subagent?: boolean) => {
     const record = parseRecordLines(line).records[0]!;
-    return stageTranscriptCapture({ agent: "claude", event: "Record", at: "2026-11-08T00:00:00.000Z", session: "a".repeat(16),
+    return stageTranscriptCapture({ agent: "claude", event: "Record", at, session: "a".repeat(16),
       excerpt: record.line, paths: record.anchors, ...(subagent ? { subagent } : {}) }, { cwd: f.cwd, base: f.base }, undefined, reason => drops.push(reason));
   };
-  return { ...f, drops, stage };
+  return { ...f, at, drops, stage };
 }
 
 test("a canonical Record uses format 3 and replays its line and anchors exactly once", async () => {
@@ -66,7 +67,7 @@ test("CaptureStore refuses Record normalization changes before creating a receip
   const f = fixture(), line = "amem: fix | src/a.ts, src/b.ts | replay whole -> retain canonical text";
   const capture = new CaptureStore({ memoryDir: f.base, project: f.project, capturePaths: 1 });
   try {
-    expect(() => capture.append({ project: f.project, agent: "claude", event: "Record", at: "2026-11-08T00:00:00.000Z", excerpt: line, paths: ["src/a.ts", "src/b.ts"] }, { receipt: "a".repeat(64) })).toThrow("current caps or screening");
+    expect(() => capture.append({ project: f.project, agent: "claude", event: "Record", at: f.at, excerpt: line, paths: ["src/a.ts", "src/b.ts"] }, { receipt: "a".repeat(64) })).toThrow("current caps or screening");
     expect(capture.rows({ project: f.project })).toEqual([]);
   } finally { capture.close(); }
 });
@@ -128,7 +129,7 @@ test("denied anchors, secrets, PII and private spans refuse the whole canonical 
     expect(await f.stage(line)).toBeUndefined(); expect(f.drops).toEqual(["record_policy"]);
   }
   const f = fixture();
-  expect(await stageTranscriptCapture({ agent: "claude", event: "Record", at: "2026-11-08T00:00:00.000Z", paths: [],
+  expect(await stageTranscriptCapture({ agent: "claude", event: "Record", at: f.at, paths: [],
     excerpt: "amem: decision | - | before <private>hidden</private> after" }, { cwd: f.cwd, base: f.base }, undefined, reason => f.drops.push(reason))).toBeUndefined();
   expect(f.drops).toEqual(["record_policy"]);
 });

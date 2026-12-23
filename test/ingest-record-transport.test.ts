@@ -13,7 +13,8 @@ function fixture() {
   const f = hookFixture(); closes.push(f.close); process.env.HOME = f.env.HOME; mkdirSync(f.base);
   return { ...f, options: { cwd: f.cwd, base: f.base } };
 }
-const record = (agent: string): CaptureFields => ({ agent, event: "Record", at: "2026-11-11T00:00:00.000Z", paths: ["src/a.ts"], excerpt: "amem: decision | src/a.ts | retain the source proof" });
+const recordAt = new Date().toISOString();
+const record = (agent: string): CaptureFields => ({ agent, event: "Record", at: recordAt, paths: ["src/a.ts"], excerpt: "amem: decision | src/a.ts | retain the source proof" });
 const pending = (base: string) => existsSync(join(base, "hook-spool")) ? readdirSync(join(base, "hook-spool")).filter(name => name.startsWith("hook-")) : [];
 
 test("all five non-Claude Record agents use v4 and retain deterministic pending/claimed receipts", async () => {

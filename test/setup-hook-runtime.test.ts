@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import fs from "node:fs";
@@ -302,6 +303,48 @@ native("#1076 a missing or changed image, links and unsafe permissions fall back
   }
 });
 
+test.each(["released", "held", "missing"])("#1146 fallback capture recovery: %s", async mode => {
+  const f = hookFixture(), previous = process.env.HOME;
+  try {
+    process.env.HOME = f.env.HOME;
+    await f.seed();
+    const { base, cwd, project } = f;
+    const verify = () => verifyFallbackCapture(f, 7, f.env.HOME!, 0);
+    if (mode === "missing") {
+      await expect(verify()).rejects.toThrow("exactly once");
+      return;
+    }
+    expect(await stageHookCapture("PreToolUse", { hook_event_name: "PreToolUse", session_id: "aot-PreToolUse-7",
+      cwd, prompt: "aot 7", tool_name: "Bash", tool_input: { command: "echo 7" } }, { base, cwd })).toBeDefined();
+    const store = new CaptureStore({ memoryDir: base, project, cwd });
+    const holder = new Database(join(store.dir, "capture.db"));
+    try {
+      holder.run("BEGIN IMMEDIATE");
+      const pending = () => readdirSync(join(store.dir, "spool")).filter(name => name !== ".writing");
+      if (mode === "held") {
+        await expect(verify()).rejects.toMatchObject({
+          message: "capture recovery timed out (store spool still pending, last observed spool segments: 1). Check for a live capture writer.",
+        });
+        expect(pending()).toHaveLength(1);
+        return;
+      }
+      // Release only after append has actually deferred the row to the store.
+      const release = setInterval(() => {
+        if (pending().length) {
+          clearInterval(release);
+          holder.run("ROLLBACK");
+        }
+      }, 5);
+      try { await verify(); } finally { clearInterval(release); }
+      expect(pending()).toEqual([]);
+      expect(store.rows({ limit: 3 })).toHaveLength(2);
+    } finally { holder.close(); store.close(); }
+  } finally {
+    if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous;
+    f.close();
+  }
+});
+
 test("#1146: a receipt can survive the commit of its own row", async () => {
   const f = hookFixture(), previous = process.env.HOME;
   try {
@@ -451,9 +494,20 @@ function retryRig(step?: (call: QualifyCall, calls: QualifyCall[]) => void) {
 const previousOnly = ["active.json", "hook-" + "1".repeat(32)];
 const abandoned = (seeded: boolean) => new QualificationMetricError(seeded, "abandoned worker");
 
-native("#1146 the shipped verification activates without a retry note", () => {
+native("#1146 the shipped verification activates on the first attempt or after one retry", () => {
   const r = retryRig();
+  const message = "Verified and activated the compiled hook.";
+  expect([
+    { status: "active", message },
+    { status: "active", message: message + " " + RETRY_PASSED },
+  ]).toContainEqual(r.outcome);
+  expect(r.names).toEqual(["active.json", readRuntime(r.f.dir)!.image]);
+}, 60_000);
+
+native("#1146 a clean first attempt activates without a retry note", () => {
+  const r = retryRig(() => {});
   expect(r.outcome).toEqual({ status: "active", message: "Verified and activated the compiled hook." });
+  expect(r.calls.map(call => call.seeded)).toEqual([true, false]);
   expect(r.names).toEqual(["active.json", readRuntime(r.f.dir)!.image]);
 }, 60_000);
 
