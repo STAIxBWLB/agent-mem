@@ -543,7 +543,8 @@ export const plugin = {
           const { settingsReport } = await import("../memory/settings.ts");
           const { settings, fixed, settingsWarning } = settingsReport({ base });
           const report = { settings, fixed, ...(settingsWarning && { settingsWarning }) };
-          if (!await policy().screen(report)) return framed({ error: "Settings withheld by the privacy screen." });
+          // refusal-by-design: operator-knowledge only the operator can review the machine privacy rules.
+          if (!await policy().screen(report)) return framed({ error: "Settings withheld by the privacy screen. Review the privacy rules in amem.config.json, then reopen Settings." });
           return framed(report);
         }
         if (input.panel === "timeline" || input.panel === "work") {
