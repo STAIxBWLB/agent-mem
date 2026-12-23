@@ -195,3 +195,43 @@ test("#612 a remote visibility refusal or a held-sync-lock skip leaves the slot 
   } finally { release(); }
   expect((await run(f, remote)).phases.has("policy-evaluation")).toBe(false); // the untouched slot still hits
 }, 300_000);
+
+test("#1167 only the returned wrapper gets a namespaced identity", async () => {
+  const { declaredRowScreen, rowScreenIdentity } = await import("../src/memory/sync-screen.ts");
+  const original = () => true, builtin = deterministicRowScreen({});
+  const wrapped = declaredRowScreen(original, { identity: () => rowScreenIdentity(builtin)! });
+  expect(wrapped).not.toBe(original);
+  expect(rowScreenIdentity(original)).toBeUndefined();
+  expect(rowScreenIdentity(wrapped)).toBeString();
+  expect(rowScreenIdentity(wrapped)).not.toBe(rowScreenIdentity(builtin));
+});
+
+test("#1167 a persistent cache hits across processes only for the same verdict inputs", async () => {
+  const f = await inventoryFixture(1), remote = bareRemote();
+  expect((await run(f, remote)).result.ok).toBe(true);
+  const child = async (revision: string) => {
+    const script = `
+      import { declaredRowScreen, openShardStore, syncMemory } from "./src/index.ts";
+      const { home, remote, attestation, revision } = JSON.parse(process.env.FIXTURE);
+      const store = openShardStore({ memoryDir: home, user: true, deferPromotions: true });
+      let calls = 0;
+      const screen = declaredRowScreen(row => { calls++; return row.text !== revision; }, { identity: () => revision });
+      try {
+        const result = await syncMemory(store, { remote, visibility: async () => "private", screen,
+          placementAttestation: () => attestation, policyVersion: () => "initial" });
+        console.log(JSON.stringify({ ok: result.ok, calls }));
+      } finally { store.close(); }`;
+    const attestation = f.opts(remote).placementAttestation!();
+    const proc = Bun.spawn([process.execPath, "-e", script], { cwd: join(import.meta.dir, ".."),
+      env: { ...process.env, AMEM_HOME: f.home, FIXTURE: JSON.stringify({ home: f.home, remote, attestation, revision }) },
+      stdout: "pipe", stderr: "inherit" });
+    const output = await new Response(proc.stdout).text();
+    expect(await proc.exited).toBe(0);
+    return JSON.parse(output);
+  };
+  expect(await child("no match")).toMatchObject({ ok: true, calls: expect.any(Number) });
+  expect(cacheFiles(f.home).length).toBeGreaterThan(0);
+  expect(await child("no match")).toEqual({ ok: true, calls: 0 });
+  const changed = await child("inventory shared fact");
+  expect(changed.calls).toBeGreaterThan(0);
+}, 120000);

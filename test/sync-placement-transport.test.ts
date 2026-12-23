@@ -1113,3 +1113,80 @@ test("#656: a package-owned screen checks the fence per 64-row slice, a host scr
   // 130 rows: two fence checks per row for a host screen, one per 64-row slice for a package-owned one.
   expect(counts.host! - counts.deterministic!).toBeGreaterThanOrEqual(2 * 130 - 10);
 }, 240_000);
+
+test("#1167 invalid host identities refuse as policy without exposing a thrown value", async () => {
+  const { declaredRowScreen } = await import("../src/index.ts");
+  const remote = bare(), f = await fixture();
+  let reads = 0;
+  for (const identity of [() => ++reads === 1 ? "valid" : "", () => "", () => "  ", () => "private revision" + "가".repeat(342), () => 42 as unknown as string,
+    () => { throw Error("private identity detail"); }]) {
+    const screen = declaredRowScreen(() => true, { identity });
+    const result = await syncPlacementMemory(f.store, { ...f.opts(remote), screen });
+    expect(result).toMatchObject({ ok: false, pushed: false, placementPublication: { refusal: { category: "policy" } } });
+    expect(result.error).toContain("Invalid declared row screen identity");
+    expect(result.error).toContain("nonblank string of at most 1024 UTF-8 bytes");
+    expect(result.error).not.toContain("reload the host");
+    expect(JSON.stringify(result)).not.toContain("private revision");
+    expect(JSON.stringify(result)).not.toContain("private identity detail");
+  }
+  expect(f.plans()).toEqual([]); expect(refs(remote)).toEqual([]);
+}, 60000);
+
+for (const count of [12, 130]) test(`#1167 revision drift during ${count} rows stops at the closing proof or next slice`, async () => {
+  const { declaredRowScreen } = await import("../src/index.ts");
+  const remote = bare(), f = await fixture({ seed: store => many(store, count) });
+  let calls = 0, revision = "one";
+  const screen = declaredRowScreen(row => {
+    // Count only the seeded notes. The two realm descriptors are screened separately.
+    if (typeof row.text === "string" && ++calls === 3) revision = "two";
+    return true;
+  }, { identity: () => revision });
+  const result = await syncPlacementMemory(f.store, { ...f.opts(remote), screen }, undefined, undefined, frozen);
+  expect(calls).toBe(Math.min(count, 64));
+  expect(result.error).toContain("The memory policy changed");
+  expect(result).toMatchObject({ ok: false, pushed: false, placementPublication: { refusal: { category: "policy" } } });
+  expect(f.plans()).toEqual([]); expect(refs(remote)).toEqual([]);
+}, 120000);
+
+test("#1167 a host identity change at the last publication boundary prevents a push", async () => {
+  const { declaredRowScreen } = await import("../src/index.ts");
+  const remote = bare(), f = await fixture();
+  let revision = "one";
+  const screen = declaredRowScreen(() => true, { identity: () => revision });
+  const result = await syncPlacementMemory(f.store, { ...f.opts(remote), screen }, phase => {
+    if (phase === "before-cas") revision = "two";
+  });
+  expect(revision).toBe("two");
+  expect(result).toMatchObject({ ok: false, pushed: false, placementPublication: { refusal: { category: "policy" } } });
+  expect(refs(remote)).toEqual([]);
+}, 60000);
+
+test("#1167 identity drift before storing or consuming a no-op result refuses the pass", async () => {
+  const { declaredRowScreen } = await import("../src/index.ts");
+  const cache = await import("../src/memory/sync-placement-noop-cache.ts");
+  const remote = bare(), f = await fixture();
+  let revision = "one", keys = 0;
+  const screen = declaredRowScreen(() => true, { identity: () => revision });
+  const run = () => syncPlacementMemory(f.store, { ...f.opts(remote), screen }, undefined, undefined, frozen);
+  expect((await run()).ok).toBe(true);
+  const plans = f.plans(), heads = refs(remote);
+  const refused = { ok: false, pushed: false, placementPublication: { refusal: { category: "policy" } } };
+  const key = cache.placementNoopKey;
+  const computing = spyOn(cache, "placementNoopKey").mockImplementation(input => {
+    const result = key(input);
+    if (++keys === 2) revision = "two"; // The second key precedes the write.
+    return result;
+  });
+  try { expect(await run()).toMatchObject(refused); } finally { computing.mockRestore(); }
+  expect(revision).toBe("two");
+  expect((await run()).ok).toBe(true);
+  const read = cache.readPlacementNoopCache;
+  const reading = spyOn(cache, "readPlacementNoopCache").mockImplementation((...args) => {
+    const hit = read(...args);
+    if (hit) revision = "three";
+    return hit;
+  });
+  try { expect(await run()).toMatchObject(refused); } finally { reading.mockRestore(); }
+  expect(revision).toBe("three");
+  expect(f.plans()).toEqual(plans); expect(refs(remote)).toEqual(heads);
+}, 120000);
