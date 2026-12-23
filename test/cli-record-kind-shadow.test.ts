@@ -44,7 +44,6 @@ async function exerciseShadow(mode: "success" | typeof failures[number]) {
   const decisions = new Map<string, string>(), candidatesByDecision = new Map<string, string>();
   const labels: { id: string; label: string; status?: string }[] = [];
   const originalFetch = globalThis.fetch;
-  const handlers: Promise<Response>[] = [];
   const transport: (number | "timeout")[] = [];
   const collect = async (request: Request) => {
     const route = new URL(request.url).pathname;
@@ -63,17 +62,8 @@ async function exerciseShadow(mode: "success" | typeof failures[number]) {
     labels.push({ id, label, status });
     return Response.json({ id, label });
   };
-  // Only the selected failure crosses a socket. Slow loopback must not add a second failure.
-  const service = mode === "success" ? undefined : Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    const response = collect(request).then(async reply => {
-      if (mode === "direct503" || mode === "label503") return new Response(null, { status: 503 });
-      await Bun.sleep(450); // Longer than the production 250 ms request timeout.
-      return reply;
-    });
-    handlers.push(response);
-    return response;
-  } });
-  const endpoint = `http://127.0.0.1:${service?.port ?? 8740}`;
+  // Real loopback and the abort deadline are covered in record-kind-shadow.test.ts.
+  const endpoint = "http://127.0.0.1:8740";
   const records = [
     { kind: "fix", text: "Direct acceptance symptom -> Direct acceptance remedy", file: "accept" },
     { kind: "finding", text: "Direct rejection candidate", file: "reject" },
@@ -97,15 +87,21 @@ async function exerciseShadow(mode: "success" | typeof failures[number]) {
       const fail = mode === "decisionTimeout"
         ? url.pathname === "/v1/systemone" && body.state === target.text
         : url.pathname === "/v1/shadow/label" && body.id === decisions.get(target.text);
-      if (!service || !fail) return collect(request);
-      try {
-        const response = await originalFetch(input, init);
-        transport.push(response.status);
-        return response;
-      } catch (error) {
-        if (init?.signal?.aborted) transport.push("timeout");
-        throw error;
+      const reply = await collect(request);
+      if (mode === "success" || !fail) return reply;
+      if (mode === "direct503" || mode === "label503") {
+        transport.push(503);
+        return new Response(null, { status: 503 });
       }
+      const signal = init!.signal!;
+      return new Promise<never>((_resolve, reject) => {
+        const abort = () => {
+          transport.push("timeout");
+          reject(signal.reason);
+        };
+        if (signal.aborted) abort();
+        else signal.addEventListener("abort", abort, { once: true });
+      });
     }, { preconnect: originalFetch.preconnect });
     new MemoryStore({ memoryDir: f.base }).close();
     const capture = new CaptureStore({ memoryDir: f.base, project: f.project });
@@ -184,8 +180,6 @@ async function exerciseShadow(mode: "success" | typeof failures[number]) {
     expect(labels).toHaveLength(records.length - failed);
   } finally {
     globalThis.fetch = originalFetch;
-    await Promise.allSettled(handlers);
-    service?.stop(true);
     if (savedHome === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = savedHome;
     f.close();
   }
