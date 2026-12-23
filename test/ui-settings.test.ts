@@ -105,7 +105,13 @@ test("a policy change before confirmation withholds the report and prevents the 
     const preview = await f.provider.action(change);
     if (preview.ok || !("needsConfirm" in preview)) throw Error("missing preview");
     writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["decay.days"] }));
-    expect((await f.snapshot()).error).toContain("privacy");
+    const withheld = await f.snapshot();
+    expect(withheld.error).toContain("privacy");
+    expect(withheld.error).toContain("amem.config.json");
+    expect(withheld.error).toContain("reopen Settings");
+    expect(withheld.settings).toBeUndefined();
+    expect(withheld.fixed).toBeUndefined();
+    expect(JSON.stringify(withheld)).not.toContain("decay.days");
     expect(await f.provider.action({ ...change, confirmed: true, fingerprint: preview.fingerprint }))
       .toMatchObject({ ok: false, error: expect.stringContaining("privacy") });
     expect(existsSync(f.file)).toBe(false);

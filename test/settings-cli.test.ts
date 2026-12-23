@@ -2,7 +2,7 @@ import { MemoryStore } from "../src/memory/store.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import * as mcp from "../src/mcp.ts";
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -231,5 +231,27 @@ test("D14 ignored settings count as a doctor warning without changing section st
     expect(states(after)).toEqual(states(before));
     expect((await doctor()).trimEnd().split("\n").at(-1)).toContain("1 warning");
     expect(exits).toEqual([]);
+  });
+});
+
+test("D14 personal config reports identify each ignored key's file without exposing it to marked callers", async () => {
+  await withHome(async (base, cli) => {
+    mkdirSync(join(base, ".git"));
+    mkdirSync(join(base, ".amem"));
+    writeFileSync(settingsPath(base), '{"home-only":1,"shared":2}');
+    writeFileSync(join(base, ".amem", "settings.json"), '{"repo-only":3,"shared":4}');
+    for (const command of [["config", "show"], ["config", "set", "decay.days", "60"]]) {
+      for (const flags of [[], ["--json"]]) {
+        const args = [...command, ...flags];
+        const warning = (text: string) => flags.length ? JSON.parse(text).settingsWarning : text.split("\n").find(line => line.startsWith("Ignored"));
+        const personal = warning(await cli(...args));
+        expect(personal).toContain('home settings.json: "home-only", "shared"');
+        expect(personal).toContain('repository .amem/settings.json: "repo-only", "shared"');
+        const marked = await runCli(args, { cwd: base, env: { AMEM_HOME: base, AGENTHUB_PEER_ID: "fixture" } });
+        expect(warning(marked)).toBe("Ignored 4 unknown settings.json keys. Check spelling or upgrade amem.");
+        expect(marked).not.toContain("home-only");
+        expect(marked).not.toContain("repo-only");
+      }
+    }
   });
 });

@@ -191,11 +191,18 @@ export function unknownSettings(values: ReadonlyMap<string, number>): ReadonlyMa
 }
 
 export function ignoredSettingsWarning(maps: readonly ReadonlyMap<string, number>[], includeNames = false): string | undefined {
-  const keys = maps.flatMap(values => [...unknownSettings(values).keys()]);
-  if (!keys.length) return undefined;
-  // Match singleLine without pulling the CLI renderer into the hook reader.
-  const names = includeNames ? ": " + keys.map(key => JSON.stringify(key).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")).join(", ") : "";
-  return `Ignored ${keys.length} unknown settings.json ${keys.length === 1 ? "key" : "keys"}${names}. Check spelling or upgrade amem.`;
+  const groups = maps.map(values => unknownSettings(values));
+  const count = groups.reduce((total, group) => total + group.size, 0);
+  if (!count) return undefined;
+  // Config show and set pass home first, then repository. Other reports read only the home.
+  const names = includeNames ? ": " + groups.flatMap((group, index) => {
+    if (!group.size) return [];
+    const source = index === 0 ? "home settings.json" : "repository .amem/settings.json";
+    // Match singleLine without pulling the CLI renderer into the hook reader.
+    const keys = [...group.keys()].map(key => JSON.stringify(key).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " "));
+    return [maps.length === 1 ? keys.join(", ") : `${source}: ${keys.join(", ")}`];
+  }).join(", ") : "";
+  return `Ignored ${count} unknown settings.json ${count === 1 ? "key" : "keys"}${names}. Check spelling or upgrade amem.`;
 }
 
 export function validateSettingsObject(raw: unknown, file: string, allowed?: (key: string) => string | undefined): Map<string, number> {
