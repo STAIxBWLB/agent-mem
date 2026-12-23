@@ -819,7 +819,8 @@ test("gc keeps the drained count when the authored/cap evict after a committed d
   let result: GcResult;
   try { result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }); } finally { for (const [key, value] of saved) proto[key] = value; }
   expect(result.skipped).toEqual([]);
-  expect(result.shards[0]).toMatchObject({ expired: 2, trimmed: 0, remainingUnknown: true });
+  expect(result.shards[0]).toMatchObject({ expired: 2, trimmed: 0, remainingUnknown: true, heldUnknown: true });
+  expect(result.shards[0]!.held).toBeUndefined();
 });
 
 test("#1115 AC4: unchanged unshown holds survive hook opens without rereading candidate rows, WAL and grace invalidate", () => {
@@ -1165,4 +1166,40 @@ test("#1115: a failed reservation cannot throw after append or authorize Record 
     expect(writer.rows().map(row => row.excerpt)).toEqual([heldLine]);
     expect(scans).toBe(0);
   } finally { writer.close(); }
+});
+
+test("#1115: a partial gc receipt keeps the known holds and marks the total unknown", async () => {
+  evictionClock();
+  const family = home(), base = join(family, "memory");
+  mkdirSync(base);
+  const f = heldFixture(base, 50);
+  const writer = new CaptureStore({ memoryDir: base, project: "proj", now: () => f.queuedAt });
+  try { writer.append({ project: "proj", agent: "claude", event: "PostToolUse", excerpt: "expired", at: at(50) }); }
+  finally { writer.close(); }
+  const later = join(writer.dir, "..", "ffffffffffffffff");
+  mkdirSync(later);
+  writeFileSync(join(later, "capture.db"), "not a database\n".repeat(64));
+  const result = runGc(base, { now: () => NOW });
+  expect(JSON.parse(JSON.stringify(result))).toMatchObject({ skipped: [], shards: [
+    { key: "proj", expired: 1, held: 1, heldUnknown: true, remainingUnknown: true },
+  ] });
+  for (const text of [gcText(result), gcText(result, { columns: 160 })]) {
+    expect(text.replace(/\s+/g, " ")).toContain("at least 1 held for pending candidates");
+    expect(text).toContain("held count unknown");
+    expect(text).toContain("amem gc --confirm");
+    expect(text).not.toContain("Could not read the candidate store");
+  }
+
+  // The next run reaches the same bad database without committing a deletion.
+  expect(runGc(base, { now: () => NOW })).toMatchObject({ shards: [], skipped: [{ key: "proj", reason: "unreadable" }] });
+
+  // Replay the same partial receipt through the confirmed console action.
+  const gc = await import("../src/memory/gc.ts"), { plugin } = await import("../src/ui/plugin.ts");
+  const provider = await plugin.open({ home: family, log: () => {} });
+  const run = spyOn(gc, "runGc").mockReturnValue(result);
+  try {
+    const preview = await provider.action({ action: "gc" }) as { fingerprint: string };
+    expect(await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint }))
+      .toMatchObject({ ok: false, error: gcText(result) });
+  } finally { run.mockRestore(); await provider.close(); }
 });

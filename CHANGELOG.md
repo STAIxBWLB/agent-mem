@@ -14,6 +14,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - Capture `Record` rows quoted by a pending candidate, shown or unshown, now stay out of age eviction and `amem gc` until the candidate is accepted, rejected or expires. `amem gc` reports held rows separately from the expired backlog, and a size-cap trim that removes a held row as a last resort reports the removal. Hooks can defer Record cleanup for ten minutes after a change. Run `amem gc --confirm` to bypass the delay and hook read limits. Refs #1115.
+- If `amem gc` stops after deleting rows, it now keeps the known count of Records held for pending candidates and flags an incomplete total. Refs #1115.
 - Unknown `settings.json` keys now produce warnings and survive edits while known settings still apply. Upgrade all installs sharing the home before adding newer keys because amem 0.66.0 refuses the whole file. Refs #1129.
 - Hooks and long-running readers now pick up same-size edits to home and repository settings even when the file timestamps have not advanced. Refs #1129.
 - Capture offload now advances the watermark through the published rows when a hook appends after manifest publication. The next preview starts with the new rows. Refs #1116.
