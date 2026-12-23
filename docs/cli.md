@@ -210,13 +210,15 @@ A refusal that says `nothing written` changed nothing, so correct the value and 
 | `L09`, project absent from the registry | Set `--log-project`. The preview does not check this value. Without the option, vmem uses the last part of the project key. |
 | `LINK` | The note exists but the link failed. Run the preview again and confirm the link it offers. |
 
-Running the promotion again records a missing link, but it never restores a missing log line. First check that the line is really missing, because vmem accepts a second identical line without a warning. Raise `--limit` if the note is not recent:
+Running the promotion again records a missing link, but it never restores a missing log line. First check that the line is really missing, because vmem accepts a second identical line without a warning. Search the whole log for the note's full ID:
 
 ```sh
-vmem log tail example-vault --type LEARN --limit 200
+vmem log grep example-vault 0123abcd0123abcd0123abcd0123abcd --type LEARN
 ```
 
-If no line has the note's full ID, add it once:
+Do not rely on `vmem log tail` here. Even `vmem log tail example-vault --type LEARN --limit 200` shows only the latest 200 lines, so it proves nothing about a promotion older than the oldest line shown. If the search reports a warning or an error, or older log entries were archived, check the log files themselves first.
+
+If no line has the full ID, add it once:
 
 ```sh
 vmem log append example-vault LEARN example-project \
