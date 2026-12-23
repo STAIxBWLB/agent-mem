@@ -3,6 +3,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { candidateLifecycle, readSettingValues } from "./settings-file.ts";
+import { effectiveAliases } from "./aliases.ts";
 import { realPath } from "./platform.ts";
 
 /**
@@ -118,20 +119,32 @@ export function readCandidates<T>(path: string, read: (db: Database) => T): { ok
   finally { try { db?.close(); } catch { /* nothing to close */ } }
 }
 
-/** #1115: evidence of the sidecar files a read was taken against, for callers that cache the read. Exported so capture.ts can bind its held-set cache to the same marks. */
-export function heldCacheEvidence(file: string): { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark } { return sidecarEvidence(file); }
-export function heldEvidenceSame(a: { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark }, b: { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark }): boolean {
-  return sameMark(a.db, b.db) && sameMark(a.wal, b.wal) && sameShmMark(a.shm, b.shm) && sameMark(a.journal, b.journal);
+/** Use the same project set for a canonical writer and for GC of an older physical shard. */
+export function holdProjects(base: string, key: string): string[] {
+  const aliases = effectiveAliases(base), canonical = aliases.get(key) ?? key;
+  return [canonical, ...[...aliases].filter(([, target]) => target === canonical).map(([alias]) => alias).sort()];
+}
+
+/** A read mark in shared memory can change without a commit. Keep the same identity checks as readCandidates. */
+export function heldCacheEvidence(file: string): string {
+  const { db, wal, shm, journal } = sidecarEvidence(file);
+  const shared = shm && shm !== "other" ? [shm.dev, shm.ino, shm.size] : shm;
+  return JSON.stringify([db, wal, shared, journal], (_, value) => typeof value === "bigint" ? String(value) : value);
+}
+
+export function heldClause(held: ReadonlySet<string> | null) {
+  if (held === null) return { where: "event != 'Record'", bindings: [] };
+  if (!held.size) return null;
+  return { where: "NOT (event = 'Record' AND session IS NOT NULL AND session || char(10) || at IN (SELECT value FROM json_each(?)))", bindings: [JSON.stringify([...held])] };
 }
 
 /**
  * #1115: `session\nat` keys of capture `Record` rows quoted by a pending (or accepting) candidate of any of
  * `projects`, still inside its effective expiry. Read-only, never throws: no candidates.db means no holds, a
- * file that cannot be read gives `held: null` (the caller holds every Record row for that call), and a row whose
- * payload does not parse simply contributes no keys. Shown state comes from the `shown_at` column, absent on old
+ * file that cannot be read gives `held: null` (the caller holds every Record row for that call), including unreadable candidate payloads. Shown state comes from the `shown_at` column, absent on old
  * databases, which means never shown and never expired by age.
  */
-export function pendingRecordHolds(base: string, projects: readonly string[], now: number, timing = candidateLifecycle(readSettingValues(base))): { held: ReadonlySet<string> | null; earliestExpiry: number | null } {
+export function pendingRecordHolds(base: string, projects: readonly string[], now: number, timing: typeof defaults): { held: ReadonlySet<string> | null; earliestExpiry: number | null } {
   const file = join(base, "candidates.db");
   try { if (!lstatSync(file, { throwIfNoEntry: false })) return { held: new Set(), earliestExpiry: null }; } catch { return { held: null, earliestExpiry: null }; }
   type Read = { held: ReadonlySet<string>; earliestExpiry: number | null };
@@ -141,10 +154,13 @@ export function pendingRecordHolds(base: string, projects: readonly string[], no
       .all(JSON.stringify([...projects])) as { at: number; shown_at: number | null; payload: string }[];
     const held = new Set<string>(); let earliestExpiry: number | null = null;
     for (const row of rows) {
-      if (expiresAt(row.at, row.shown_at, now, timing) <= now) continue;
-      if (earliestExpiry === null || row.at + timing.ageMs < earliestExpiry) earliestExpiry = row.at + timing.ageMs;
-      let parsed: unknown;
-      try { parsed = JSON.parse(row.payload); } catch { continue; }
+      // Unshown grace moves with now. Only a write (including first display) can start its countdown.
+      if (row.shown_at !== null) {
+        const expiry = expiresAt(row.at, row.shown_at, now, timing);
+        if (expiry <= now) continue;
+        if (earliestExpiry === null || expiry < earliestExpiry) earliestExpiry = expiry;
+      }
+      const parsed: unknown = JSON.parse(row.payload);
       const sources = (parsed as { record?: { sources?: unknown } } | null)?.record?.sources;
       if (!Array.isArray(sources)) continue;
       for (const source of sources as { session?: unknown; at?: unknown }[]) {

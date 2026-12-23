@@ -735,17 +735,25 @@ function setCandidateStatus(dir: string, id: string, status: string, shownAt?: n
   db.close();
 }
 
-test("#1115 AC1: a 35-day-old Record with a pending candidate survives eviction and GC past day 45", () => {
+test("#1115 AC1: consolidation at day 35 survives confirmed gc at day 46 and review accept", async () => {
   evictionClock();
-  const dir = home(); heldFixture(dir);
-  // Past day 45: the candidate (queued at day 35, shown grace from now) is still pending.
-  const past45 = NOW + 11 * DAY;
-  const store = new CaptureStore({ memoryDir: dir, project: "proj", now: () => past45 });
-  cleanup.push(() => store.close());
-  expect(store.evict().expired).toBe(0);
-  expect(store.rows().map(row => row.event)).toEqual(["Record"]);
-  store.close();
-  expect(runGc(dir, { dryRun: true, now: () => past45 }).shards[0]).toMatchObject({ expired: 0, held: 1 });
+  const root = home(), project = "proj", session = captureSessionKey("late")!;
+  let clock = NOW - 46 * DAY;
+  const writer = new CaptureStore({ memoryDir: root, project, now: () => clock });
+  writer.append({ project, agent: "claude", event: "Record", excerpt: "amem: decision | src/held.ts | keep the delayed source", paths: ["src/held.ts"], at: at(46), session });
+  clock += 35 * DAY;
+  const store = new MemoryStore({ memoryDir: root, deferPromotions: true, screen: () => "promote", now: () => clock++ });
+  const candidates = new CandidateStore({ memoryDir: root, now: () => clock });
+  cleanup.push(() => store.close(), () => candidates.close(), () => writer.close());
+  const report = await proposeConsolidation(store, candidates, { project, actor: "person", policy: () => createStandalonePolicy(), policyVersion: () => "fixed", records: () => writer.readBriefRecords() });
+  const queued = report.candidates.find(row => row.action.startsWith("record:"))!;
+  expect(queued).toBeDefined();
+  clock = NOW;
+  expect(writer.evict().expired).toBe(0);
+  for (const dryRun of [true, false]) expect(runGc(root, { dryRun, now: () => NOW }).shards[0]).toMatchObject({ expired: 0, held: 1 });
+  const accepted = candidates.accept(queued.id, { project, actor: "person", verdict: "public", store, policy: () => true, recordSource: recordSourceCheck(recordCaptureLookup(root, root)) });
+  expect(store.get(accepted.noteId, project)!.text).toContain("keep the delayed source");
+  expect(writer.evict().expired).toBe(1);
 });
 
 test("#1115 AC2: after rejection the next eviction removes the held Record", () => {
@@ -794,7 +802,7 @@ test("#1115 AC4: more than 256 held rows ahead of one expired row still drain th
   cleanup.push(() => store.close());
   expect(store.evict().expired).toBe(1);
   expect(store.rows({ limit: 400 }).length).toBe(300);
-  // A second evict with unchanged evidence takes no further row: the cache holds. (candidates store closed above)
+
 });
 
 test("gc keeps the drained count when the authored/cap evict after a committed drain throws SQLITE_BUSY", () => {
@@ -810,4 +818,132 @@ test("gc keeps the drained count when the authored/cap evict after a committed d
   try { result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }); } finally { for (const [key, value] of saved) proto[key] = value; }
   expect(result.skipped).toEqual([]);
   expect(result.shards[0]).toMatchObject({ expired: 2, trimmed: 0, remainingUnknown: true });
+});
+
+test("#1115 AC4: unchanged unshown holds survive hook opens without rereading candidate rows, WAL and grace invalidate", () => {
+  evictionClock();
+  const dir = home(), f = heldFixture(dir, 50);
+  const original = Database.prototype.query;
+  let scans = 0, examined = 0;
+  Database.prototype.query = function (this: Database, sql: string) {
+    const statement = original.call(this, sql);
+    if (sql.includes("payload FROM candidates")) {
+      scans++;
+      const all = statement.all.bind(statement);
+      statement.all = (...args) => { const rows = all(...args); examined += rows.length; return rows; };
+    }
+    return statement;
+  } as typeof original;
+  function hook(day: number) {
+    const store = new CaptureStore({ memoryDir: dir, project: "proj", now: () => NOW + day * DAY });
+    try {
+      expect(store.append({ project: "proj", agent: "claude", event: "PostToolUse", excerpt: "new" })).toHaveProperty("id");
+      return store.rows().filter(row => row.event === "Record").length;
+    } finally { store.close(); }
+  }
+  try {
+    for (let i = 0; i < 4; i++) expect(hook(i)).toBe(1);
+    expect([scans, examined]).toEqual([1, 1]);
+    setCandidateStatus(dir, f.id, "pending", NOW + 3 * DAY);
+    expect(hook(4)).toBe(1);
+    expect([scans, examined]).toEqual([2, 2]);
+    expect(hook(9)).toBe(1);
+    expect(hook(10)).toBe(0);
+  } finally { Database.prototype.query = original; }
+});
+
+test("#1115: alias destination candidates hold the old physical shard and settings shorten grace", () => {
+  evictionClock();
+  const dir = home(), f = heldFixture(dir, 50);
+  setCandidateStatus(dir, f.id, "pending", NOW - 5 * DAY);
+  appendAlias(dir, { alias: "proj", key: "next", actor: "person", machine: "m1" });
+  const db = new Database(join(dir, "candidates.db"));
+  try { db.run("UPDATE candidates SET project = 'next'"); } finally { db.close(); }
+  for (const dryRun of [true, false]) expect(runGc(dir, { dryRun, now: () => NOW }).shards[0]).toMatchObject({ expired: 0, held: 1 });
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ "candidates.shown_grace_days": 3 }));
+  expect(runGc(dir, { now: () => NOW }).shards[0]!.expired).toBe(1);
+});
+
+function capFixture(nonHeld: number, excess: number) {
+  const dir = home(), f = heldFixture(dir, 50);
+  const store = new CaptureStore({ memoryDir: dir, project: "proj", now: () => NOW - 50 * DAY });
+  const row = { project: "proj", agent: "claude", event: "Record", session: f.session, at: at(50), excerpt: "x".repeat(1000) };
+  for (let i = 0; i < 300; i++) store.append(row);
+  for (let i = 0; i < nonHeld; i++) store.append({ ...row, event: "PostToolUse", at: at(1) });
+  const bytes = store.stats().bytes;
+  store.close();
+  writeFileSync(join(dir, "capture-config.json"), JSON.stringify({ cap_mb: (bytes - excess) / (1024 * 1024) }));
+  return dir;
+}
+
+test("#1115: preview trims younger non-held rows first and last resort removes only enough held rows", () => {
+  evictionClock();
+  const dir = capFixture(50, 5000);
+  expect(planGc(dir, { now: () => NOW })[0]!.heldTrimRows).toBeUndefined();
+  expect(runGc(dir, { now: () => NOW }).shards[0]).toMatchObject({ held: 301, remainingOverCap: false });
+  const only = capFixture(0, 2000);
+  const plan = planGc(only, { now: () => NOW })[0]!;
+  expect(plan.heldTrimRows).toBe(3);
+  expect(runGc(only, { now: () => NOW }).shards[0]).toMatchObject({ trimmed: 3, heldTrimmed: 3, remainingOverCap: false });
+});
+
+test("#1115: unreadable candidates protect Records even over cap, but other kinds can go", () => {
+  evictionClock();
+  const dir = capFixture(1, 5000);
+  fs.renameSync(join(dir, "candidates.db"), join(dir, "saved.db"));
+  mkdirSync(join(dir, "candidates.db"));
+  for (const dryRun of [true, false]) {
+    const result = runGc(dir, { dryRun, now: () => NOW });
+    expect(result.shards[0]).toMatchObject({ remainingUnknown: true, remainingOverCap: true });
+    expect(result.shards[0]!.heldTrimmed).toBeUndefined();
+    expect(gcText(result)).toContain("held count unknown");
+    if (!dryRun) expect(result.shards[0]!.trimmed).toBe(1);
+  }
+});
+
+test("#1115 AC4: held Records survive the #1104 one-batch deadline with expired tools remaining", () => {
+  const dir = home();
+  heldFixture(dir, 50);
+  const writer = new CaptureStore({ memoryDir: dir, project: "proj", now: () => NOW - 20 * DAY });
+  for (let i = 0; i < 300; i++) writer.append({ project: "proj", agent: "claude", event: "PostToolUse", at: at(20), excerpt: "tool" });
+  writer.close();
+  evictionClock(CAPTURE_EVICT_MAX_MS / 2);
+  const result = runGc(dir, { now: () => NOW, maxBatchesPerShard: 1 });
+  expect(result.shards[0]).toMatchObject({ batches: 1, expired: 256, trimmed: 0, remainingExpired: 44, held: 1 });
+});
+
+test("#1115 AC4: a partial cap trim cannot reach held rows while one ordinary row remains", () => {
+  evictionClock();
+  const dir = capFixture(1025, 1_150_000);
+  const first = runGc(dir, { now: () => NOW }).shards[0]!;
+  expect(first).toMatchObject({ trimmed: 1024, held: 301, remainingOverCap: true });
+  expect(first.heldTrimmed).toBeUndefined();
+  const plan = planGc(dir, { now: () => NOW })[0]!;
+  expect(plan.heldTrimRows).toBeGreaterThan(0);
+  expect(plan.trimRows).toBe(plan.heldTrimRows! + 1);
+  const writer = new CaptureStore({ memoryDir: dir, project: "proj", now: () => NOW });
+  try {
+    expect(writer.append({ project: "proj", agent: "claude", event: "PostToolUse", excerpt: "trigger" })).toHaveProperty("id");
+    expect(writer.stats().rows).toBe(301 - plan.heldTrimRows!);
+  } finally { writer.close(); }
+  for (const dryRun of [true, false]) {
+    const result = runGc(dir, { dryRun, now: () => NOW });
+    expect(result.shards[0]).toMatchObject({ heldLoss: plan.heldTrimRows, remainingOverCap: false });
+    expect(result.shards[0]!.heldTrimmed).toBeUndefined();
+  }
+});
+
+test("#1115: invalid settings cannot throw after commit or release a Record, and grace settings invalidate cached holds", () => {
+  evictionClock();
+  const dir = home(), f = heldFixture(dir, 50);
+  setCandidateStatus(dir, f.id, "pending", NOW - 5 * DAY);
+  const settings = join(dir, "settings.json");
+  for (const [text, remaining] of [["{", 1], ["{}", 1], ['{"candidates.shown_grace_days":3}', 0]] as const) {
+    writeFileSync(settings, text);
+    const writer = new CaptureStore({ memoryDir: dir, project: "proj", now: () => NOW });
+    try {
+      expect(writer.append({ project: "proj", agent: "claude", event: "PostToolUse", excerpt: "new" })).toHaveProperty("id");
+      expect(writer.rows().filter(row => row.event === "Record")).toHaveLength(remaining);
+    } finally { writer.close(); }
+  }
 });
