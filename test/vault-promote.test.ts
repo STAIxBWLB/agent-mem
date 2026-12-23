@@ -67,13 +67,13 @@ test("AC1, AC2, AC11: prefixes give one saved plan without a write command, and 
   expect(readVaultPlan(f.base, plan.planId, NOON).items.map(item => item.id)).toEqual(f.ids);
   const text = await f.run(["--select", select, ...GOOD]);
   for (const item of plan.items) { expect(text).toContain(`${item.prefix} ${item.state}`); expect(text).toContain(item.id); }
-  expect(text).toContain("(unverified)"); expect(text).toContain("Capture retention does not"); expect(text).not.toContain("--confirm");
+  expect(text).toContain("(unverified)"); expect(text).toContain("Capture retention does not"); expect(text).toContain(`amem vault-promote --confirm ${/vp-[a-f0-9]{12}/.exec(text)![0]}`);
 }, 30_000);
 
 test("the child gets only vmem's declared environment and the memory home amem resolved", async () => {
   const f = await rig();
   await f.run([]);
-  const allowed = new Set(["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL"]);
+  const allowed = new Set(["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ"]);
   for (const { env } of f.calls()) {
     expect(env.AMEM_HOME).toBe(realpathSync(f.base)); // macOS reaches its temporary directory through a link
     // The wrapper shell and the runtime may add their own names; nothing of the caller's may pass.
@@ -312,7 +312,7 @@ test("organization vaults are never offered, suggested or accepted", async () =>
   f.configure({ vaults: [vault("team", "org"), vault("mine", "personal")] });
   expect(JSON.parse(await f.run(["--json"])).suggested.vault).toBe("mine");
   const plan = JSON.parse(await f.run(["--select", f.ids[0]!, ...GOOD, "--vault", "team", "--json"]));
-  expect(plan.problems).toEqual([{ value: "--vault", items: [f.ids[0]!], message: "an organization vault; choose a personal vault", choices: ["mine"], source: "vmem vaults list" }]);
+  expect(plan.problems).toEqual([{ value: "--vault", items: [f.ids[0]!], prefixes: [f.ids[0]!.slice(0, 8)], message: "an organization vault; choose a personal vault", choices: ["mine"], source: "vmem vaults list" }]);
   f.configure({ vaults: [vault("odd", "other")] }); await expect(f.run([])).rejects.toThrow(/unexpected vault kind/);
   expect(f.plans()).toEqual([]); expect(f.calls().some(call => call.args[0] === "promote-from-amem")).toBe(false);
 }, 30_000);
@@ -350,8 +350,13 @@ test("a successful answer must match the request: link, file name, issues and li
   const answer = (previews: Record<string, unknown>, request: { linkTo?: string; stem?: string } = {}) => { f.configure({ previews: { [id]: previews } }); return client.preview({ ...base, ...request }); };
   const create = { action: "create", path: "notes/new.md", text: "# New\n", alreadyLinked: undefined }, error = { code: "POLICY", severity: "error", message: "refused" };
   expect(() => answer(create, { linkTo: "old" })).toThrow(/unexpected preview/);
-  // A refused link request carries vmem's default create action.
-  expect(answer({ ...create, ok: false, path: null, issues: [error] }, { linkTo: "old" })).toMatchObject({ ok: false, action: "create" });
+  // vmem gives a refused link request its default create action; the item keeps the action that was asked for.
+  expect(answer({ ...create, ok: false, path: null, issues: [error] }, { linkTo: "old" })).toMatchObject({ ok: false, action: "link" });
+  expect(answer({ ...create, ok: false, path: null, issues: [error] })).toMatchObject({ ok: false, action: "create" });
+  f.configure({ previews: { [id]: { action: "create", ok: false, path: null, text: undefined, alreadyLinked: undefined, issues: [{ code: "AMEM", severity: "error", message: "entry is not an available curated entry of this project" }] } } });
+  const link = ["--select", id, "--vault", "example", "--item", `${id}:action=link:old`], refused = JSON.parse(await f.run([...link, "--json"])); expect(f.exit()).toBe(1);
+  expect(refused.items[0]).toMatchObject({ state: "refused", action: "link", values: { linkTo: "old" }, issues: [{ code: "AMEM", message: "entry is not an available curated entry of this project" }] });
+  const shown = await f.run(link); expect(f.exit()).toBe(1); expect(shown).toContain("link an existing note"); expect(shown).not.toContain("create a note"); expect(shown).toContain("AMEM: entry is not an available");
   // Link recovery: an ordinary request finds the note an earlier promotion wrote.
   expect(answer({ action: "link", path: "notes/earlier.md", alreadyLinked: false, choices: ["link-only notes/earlier.md"] })).toMatchObject({ ok: true, action: "link", path: "notes/earlier.md" });
   expect(answer({}, { stem: "chosen" }).path).toBe("notes/chosen.md");
@@ -443,6 +448,8 @@ test("AC7: a link to the note of an already linked entry conflicts, and the alre
 test("the hash of a linked note is accepted only for exactly the previewed path", async () => {
   const f = await rig(), a = f.ids[0]!, args = ["--select", a, "--vault", "example", "--item", `${a}:action=link:shared`, "--json"], hash = "c".repeat(64);
   expect(JSON.parse(await f.run(args)).state).toBe("ready");
+  // vmem refuses a window smaller than the first character, for example a byte order mark.
+  const show = f.calls().find(call => call.args[0] === "show")!.args; expect(Number(show[show.indexOf("--max-bytes") + 1])).toBeGreaterThanOrEqual(4);
   // An alias of the asked path, the path with its folder, and no path at all.
   for (const answer of [{ path: "renamed.md", hash }, { path: "notes/shared.md", hash }, { hash }]) {
     f.configure({ raw: { show: JSON.stringify(answer) } });
@@ -547,3 +554,43 @@ test("AC3: wrong arguments are refused before any candidate is read, and an unkn
   }
   expect(f.plans()).toEqual([]);
 }, 60_000);
+
+test("a missing value names each note by a prefix that is unique in the listing", async () => {
+  const f = await rig(), { openVmem } = await import("../src/memory/vmem-client.ts"), { vaultPlanText } = await import("../src/memory/vault-promote-text.ts");
+  const view = f.store.vaultEntries(f.project)[0]!.view, twins = ["0", "1"].map(end => ({ ...view, id: "abcdef12" + end.repeat(24) }));
+  const plan = buildVaultPlan(f.base, { select: twins.map(row => row.id).join(","), vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [`${twins[1]!.id}:domain=nope`] }, twins, openVmem(f.base, { env: f.env }), { now: () => NOON, remaining: () => 60_000 });
+  expect(plan.problems).toMatchObject([{ value: "--domain", items: [twins[1]!.id], prefixes: ["abcdef121"] }]); expect(vaultPlanText(plan)).toContain("abcdef121");
+}, 30_000);
+
+test("the suggested preview command keeps the project that was listed", async () => {
+  const f = await rig(), text = async (args: string[]) => (await f.run(args)).replace(/\s+/g, " ");
+  expect(await text([])).toContain("amem vault-promote --select <id>,<id>");
+  const named = await text(["--project", f.project]); expect(named).toContain(`amem vault-promote --project ${f.project} --select`);
+  const all = await text(["--all-projects"]); expect(all).toContain("amem vault-promote --project <key> --select"); expect(all).toContain("One preview takes notes of one project");
+}, 30_000);
+
+test("a report too large for a marked session says so and names the way out, and content is still screened first", async () => {
+  const texts = Array.from({ length: 6 }, (_, i) => `Durable lesson number ${i} about exports.`), f = await rig({}, texts), topics = Array.from({ length: 20 }, (_, i) => `${"long-topic-name-".repeat(11)}${i}`);
+  f.configure({ topics }); const args = ["--select", f.ids.join(","), "--vault", "example", "--domain", "research", "--topics", topics.join(","), "--log-project", "-"];
+  for (const extra of [[], ["--json"]]) await expect(f.run([...args, ...extra], true)).rejects.toThrow(/too large to show in an agent-marked session. No plan was saved. Select fewer notes/);
+  expect(f.plans()).toEqual([]);
+  expect(JSON.parse(await f.run(["--select", f.ids[0]!, ...args.slice(2), "--json"], true)).state).toBe("ready"); expect(await f.run(args)).toContain("preview ready");
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["long-topic-name"] }), { mode: 0o600 }); await expect(f.run([...args, "--json"], true)).rejects.toThrow(/policy_withheld/);
+}, 60_000);
+
+test("AC7: every pair of create, link and already linked items conflicts exactly when a pending one shares the path, or two new notes share a title", async () => {
+  const f = await rig(), [a, b] = f.ids as [string, string], kinds = ["create", "link", "already-linked"] as const, wrong: unknown[] = [];
+  type Kind = typeof kinds[number];
+  const preview = (kind: Kind, path: string, title: string) => kind === "create" ? { path, text: `---\ntitle: x\n---\n# ${title}\n` }
+    : { action: "link", path, text: undefined, alreadyLinked: kind === "already-linked", linked: kind === "already-linked" ? path : null };
+  const item = (id: string, kind: Kind, path: string) => kind === "link" ? ["--item", `${id}:action=link:${path.slice(6, -3)}`] : [];
+  for (const left of kinds) for (const right of kinds) for (const [name, second, title] of [["same path", "notes/one.md", "Two"], ["same path, other case", "notes/One.md", "Two"], ["other path", "notes/two.md", "Two"], ["other path, same title", "notes/two.md", "ONE"]] as const) {
+    f.configure({ previews: { [a]: preview(left, "notes/one.md", "One"), [b]: preview(right, second, title) } });
+    const plan = JSON.parse(await f.run(["--select", `${a},${b}`, ...GOOD, ...item(a, left, "notes/one.md"), ...item(b, right, second), "--json"]));
+    const clash = name.startsWith("same path") || name.endsWith("same title") && left === "create" && right === "create";
+    const expected = ([[left, b], [right, a]] as const).map(([kind, other]) => kind === "already-linked" ? ["already-linked", []] : clash ? ["needs-choice", [other]] : ["ready", []]);
+    const actual = plan.items.map((row: { state: string; conflictsWith: string[] }) => [row.state, row.conflictsWith]), saved = expected.every(([state]) => state !== "needs-choice");
+    if (JSON.stringify(actual) !== JSON.stringify(expected) || (plan.planId !== null) !== saved) wrong.push({ left, right, name, actual, planId: plan.planId });
+  }
+  expect(wrong).toEqual([]);
+}, 120_000);

@@ -24,7 +24,7 @@ import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
 import { PLACEMENT_CHECKPOINT_PENDING_MESSAGE } from "./memory/sync-placement-journal-format.ts";
 import { MCP_TOOLS, serveMcp, writeConfirmed } from "./mcp.ts";
 import { MCP_SESSION_ENV, mcpSessionOptions, stdioMcpSessionOptions } from "./mcp-session.ts";
-import { createStandalonePolicy, screenDoctorRead } from "./memory/policy.ts";
+import { createStandalonePolicy, MAX_STRING_BYTES, screenDoctorRead } from "./memory/policy.ts";
 import { configuredPolicy, configuredPolicyOptions, loadAmemConfig, policyVersionReader, repoConfigRoot } from "./memory/config.ts";
 import { deterministicRowScreen } from "./memory/sync-screen.ts";
 import { VaultPromoteRefusal } from "./memory/vmem-client.ts";
@@ -1955,7 +1955,50 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   if (sub === "vault-promote") {
     const { buildVaultPlan, checkVaultRequest, resolveVaultRequest, vaultListing, VAULT_PLAN_BUDGET_MS } = await import("./memory/vault-promote.ts"), { openVmem } = await import("./memory/vmem-client.ts");
     const { vaultListingText, vaultPlanText } = await import("./memory/vault-promote-text.ts");
-    const select = options["--select"], named = options["--project"], base = memoryHome();
+    const select = options["--select"], named = options["--project"], base = memoryHome(), layout = { columns: reportWidth(context) ?? 80 };
+    // The report object is screened first. Its text is one string, which the policy also refuses for its length alone; that needs its own advice.
+    const screenedText = (text: string, remedy: string): string => {
+      if (actor === "agent" && Buffer.byteLength(text) > MAX_STRING_BYTES) throw new VaultPromoteRefusal(`This report is too large to show in an agent-marked session. ${remedy}`);
+      return administrative(text);
+    };
+    const confirmed = options["--confirm"] ?? options["--result"];
+    if (confirmed !== undefined) {
+      const reading = options["--result"] !== undefined;
+      if (Object.keys(options).some(key => !["--confirm", "--result", "--json", "--color", "--ascii"].includes(key)) || reading && options["--confirm"] !== undefined) throw new CommandUsageError("--confirm and --result take one plan ID and no other vault-promote option. The plan already holds every value. To change one, make a new plan with amem vault-promote --select.");
+      const planId = String(confirmed), { checkVaultPlanStart, PLAN_ID, confirmVaultPlan, readVaultPlanResult } = await import("./memory/vault-confirm.ts"), { vaultResultText } = await import("./memory/vault-promote-text.ts");
+      const { bindHostPolicyFloor } = await import("./memory/host-policy-floor.ts");
+      if (!PLAN_ID.test(planId)) throw new CommandUsageError(`${reading ? "--result" : "--confirm"} takes a plan ID such as vp-0123456789ab. amem vault-promote --select prints it.`);
+      const open = (project: string) => { assertProjectActive(base, project); return openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: newReadDeadline(base) }); };
+      const access: import("./memory/vault-confirm.ts").VaultItemAccess = {
+        allowed: project => actor !== "agent" || project === boundProject(),
+        candidate: async (id, project) => {
+          if (actor === "agent") return (await agentVaultCandidates(context)).find(view => view.id === id);
+          const store = open(project);
+          try { return store && (await vaultCandidates(store, { project, policy: policyOf(), limit: 200 })).find(view => view.id === id); } finally { store?.close(); }
+        },
+        entry: async (id, project) => {
+          const store = open(project);
+          try {
+            const found = store?.vaultEntries(project).find(row => row.view.id === id), rows = store?.vaultLinks(project).filter(row => row.target === id && (!found || row.rowHash === found.rowHash)) ?? [];
+            return found || rows.length ? { title: found?.view.title ?? null, kind: found?.view.kind ?? "note", rowHash: found?.rowHash ?? rows[0]!.rowHash, links: rows.map(row => row.path) } : undefined;
+          } finally { store?.close(); }
+        },
+        recordable: (view, path) => bindHostPolicyFloor(base, policyOf(), true).screen({ entry: view, path }),
+      };
+      checkVaultPlanStart(base, planId, access, (context.now ?? Date.now)()); // before vmem is started
+      const began = performance.now(), run = { now: context.now ?? Date.now, remaining: () => VAULT_PLAN_BUDGET_MS - (performance.now() - began) };
+      const client = openVmem(base, { env: { ...process.env, ...context.env } });
+      const result = await (reading ? readVaultPlanResult : confirmVaultPlan)(base, planId, client, access, run);
+      // The record is saved by now: notes may exist, so withheld output must not hide that a run can be checked again.
+      if (result.state !== "complete") context.onExitCode?.(EXIT.fail);
+      try {
+        administrative(result);
+        return options["--json"] ? JSON.stringify(result, null, 2) : screenedText(vaultResultText(result, outputStyle(context, options), layout), `${reading ? "" : "The confirm ran, and notes may have been written. "}Run amem vault-promote --result ${planId} --json.`);
+      } catch (error) {
+        if (reading || !(error instanceof ReadPolicyWithheld)) throw error;
+        throw new ReadPolicyWithheld("The confirm ran, and notes may have been written, but its report is withheld [cause: policy_withheld]. Ask the person to check the configured policy, then run amem vault-promote --result <plan-id>.");
+      }
+    }
     if (options["--all-projects"] === true && (named !== undefined || select !== undefined)) throw new CommandUsageError("--all-projects only lists candidates. Run amem vault-promote --project <key> with --select.");
     if (select === undefined && ["--domain", "--topics", "--log-project", "--item"].some(key => options[key] !== undefined)) throw new CommandUsageError("--domain, --topics, --log-project and --item need --select. Run amem vault-promote to list the candidates.");
     if (actor === "agent" && (named !== undefined || options["--all-projects"] === true)) throw new AgentUsageError("agent-marked vault-promote reads only this project's candidates. Run amem vault-promote without --project or --all-projects from the project's directory.");
@@ -1976,14 +2019,14 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     }
     if (request) resolveVaultRequest(request, candidates); // before vmem is started
     const started = performance.now(), remaining = () => VAULT_PLAN_BUDGET_MS - (performance.now() - started);
-    const client = openVmem(base, { env: { ...process.env, ...context.env }, remaining }), layout = { columns: reportWidth(context) ?? 80 };
+    const client = openVmem(base, { env: { ...process.env, ...context.env }, remaining });
     if (request === undefined) {
-      const listing = vaultListing(candidates, client, vault, skipped);
+      const listing = vaultListing(candidates, client, vault, skipped, options["--all-projects"] === true ? { allProjects: true } : named === undefined ? {} : { project: String(named) });
       administrative(listing);
-      return options["--json"] ? JSON.stringify(listing, null, 2) : administrative(vaultListingText(listing, outputStyle(context, options), layout));
+      return options["--json"] ? JSON.stringify(listing, null, 2) : screenedText(vaultListingText(listing, outputStyle(context, options), layout), "Run amem vault-promote --json.");
     }
     let shown = "";
-    const plan = buildVaultPlan(base, request, candidates, client, { now: context.now ?? Date.now, remaining, recordable: (view, path) => policyOf().screenStandalone({ entry: view, path }), admit: report => { administrative(report); shown = administrative(vaultPlanText(report, outputStyle(context, options), layout)); } });
+    const plan = buildVaultPlan(base, request, candidates, client, { now: context.now ?? Date.now, remaining, recordable: (view, path) => policyOf().screenStandalone({ entry: view, path }), admit: report => { administrative(report); shown = screenedText(vaultPlanText(report, outputStyle(context, options), layout), "No plan was saved. Select fewer notes with amem vault-promote --select."); } });
     if (plan.state !== "ready") context.onExitCode?.(EXIT.fail);
     return options["--json"] ? JSON.stringify(plan, null, 2) : shown;
   }

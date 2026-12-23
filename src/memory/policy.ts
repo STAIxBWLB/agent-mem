@@ -31,7 +31,9 @@ export interface StandalonePolicyOptions {
   host?: MemoryPolicy;
 }
 
-const MAX_DEPTH = 16, MAX_NODES = 4096, MAX_BYTES = 256 * 1024, MAX_STRING_BYTES = 16 * 1024;
+const MAX_DEPTH = 16, MAX_NODES = 4096, MAX_BYTES = 256 * 1024;
+/** A longer string is refused for its size alone. */
+export const MAX_STRING_BYTES = 16 * 1024;
 export const fold = (text: string) => text.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").toLowerCase().replace(/\\/g, "/");
 const flags = new Set(["private", "pii", "privateturn", "isprivate", "ispii"]);
 

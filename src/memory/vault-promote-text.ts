@@ -1,5 +1,6 @@
 import { Report } from "@staix/cli-output";
 import { PLAIN, singleLine, type Style } from "./style.ts";
+import type { VaultResultReport } from "./vault-confirm.ts";
 import type { VaultListing, VaultPlanItem, VaultPlanReport } from "./vault-promote.ts";
 
 interface RenderOptions { columns?: number }
@@ -35,12 +36,14 @@ export function vaultListingText(listing: VaultListing, s: Style = PLAIN, opts: 
   if (listing.candidates.length) {
     report.section("Next");
     report.note("Preview the notes you choose. Give every value yourself; suggestions are never filled in:");
-    report.next("amem vault-promote --select <id>,<id> --vault <vault> --domain <domain> --topics <topic> --log-project <id>");
+    if (listing.allProjects) report.note("One preview takes notes of one project. Name it with --project, using the key shown above.");
+    report.next(`amem vault-promote${listing.allProjects ? " --project <key>" : listing.project === undefined ? "" : ` --project ${shellWord(listing.project)}`} --select <id>,<id> --vault <vault> --domain <domain> --topics <topic> --log-project <id>`);
     report.note("vmem cannot list or check log projects at preview. Take the ID from the vault's registry file, or use - for no project.");
   }
   return done(report, s);
 }
 
+const shellWord = (value: string) => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 const MARK = { ready: "ok", "already-linked": "absent", "needs-choice": "warn", refused: "fail" } as const;
 function itemLines(report: Report, item: VaultPlanItem): void {
   report.bullet(MARK[item.state], `${item.prefix} ${item.state}: ${item.title ?? "(untitled)"}`);
@@ -69,7 +72,7 @@ export function vaultPlanText(plan: VaultPlanReport, s: Style = PLAIN, opts: Ren
     report.section("Missing or invalid values", String(plan.problems.length));
     for (const problem of plan.problems) {
       report.bullet("fail", `${problem.value}: ${problem.message} (${plural(problem.items.length, "note")})`);
-      report.kv([["Notes", problem.items.map(id => id.slice(0, 8)).join(", ")], ...(problem.choices ? [["Choices", choices(problem.choices)] as const] : []), ...(problem.source ? [["Source", problem.source] as const] : [])], 4);
+      report.kv([["Notes", problem.prefixes.join(", ")], ...(problem.choices ? [["Choices", choices(problem.choices)] as const] : []), ...(problem.source ? [["Source", problem.source] as const] : [])], 4);
     }
   }
   if (plan.items.length) {
@@ -79,9 +82,31 @@ export function vaultPlanText(plan: VaultPlanReport, s: Style = PLAIN, opts: Ren
     if (plan.items.some(item => item.values.logProject !== undefined)) report.note("The log project is unverified: vmem checks it only when it writes the note.");
   }
   report.section("Result");
-  if (plan.planId) report.kv([["Plan", plan.planId], ["Expires", plan.expiresAt]]);
+  if (plan.planId) { report.kv([["Plan", plan.planId], ["Expires", plan.expiresAt]]); report.note("To write exactly these notes:"); report.next(`amem vault-promote --confirm ${plan.planId}`); }
   else report.note("No plan was saved. Correct the values above and preview again.");
   report.note("Nothing was written to the vault, its log or the vault links.");
+  report.note(RETENTION);
+  return done(report, s);
+}
+
+const RESULT_MARK = { done: "ok", "already-linked": "absent", partial: "warn", unknown: "warn", "not-started": "absent", changed: "warn", refused: "fail", failed: "fail" } as const;
+const OVERALL = { complete: "complete", partial: "partly done", unknown: "state unknown", "not-written": "nothing written" } as const;
+const LINE = { ok: "ok", failed: "failed", "not-expected": "not expected", unknown: "unknown" } as const;
+/** `--confirm` and `--result`: the same report object as `--json`. */
+export function vaultResultText(result: VaultResultReport, s: Style = PLAIN, opts: RenderOptions = {}): string {
+  const report = frame(s, OVERALL[result.state], opts);
+  report.section("Plan"); report.kv([["Plan", result.planId], ["Vault", result.vault], ["vmem", result.vmemVersion]]);
+  report.section("Notes", String(result.items.length));
+  for (const item of result.items) {
+    report.bullet(RESULT_MARK[item.state], `${item.prefix} ${item.state}: ${item.title ?? "(untitled)"}`);
+    report.kv([["ID", item.id], ["Action", item.action === "link" ? "link an existing note" : "create a note"], ["Path", item.path ?? "none"],
+      ["Note", `${LINE[item.note]}${item.edited ? ", changed after it was written" : item.hashCompared === false ? ", found by its origin; its content could not be compared" : ""}`], ["Link", LINE[item.link]], ["Log", LINE[item.log]]], 4);
+    for (const issue of item.issues) report.bullet(issue.severity === "error" ? "fail" : "warn", `${issue.code}: ${issue.message}`, true);
+    if (item.reason) report.note(item.reason);
+    for (const command of item.next ?? []) report.next(command);
+  }
+  report.section("Result");
+  report.note(`${result.items.filter(item => item.state === "done" || item.state === "already-linked").length} of ${plural(result.items.length, "note")} complete.${result.checkedOnly ? " This was a check only: the command itself wrote nothing." : ""}`);
   report.note(RETENTION);
   return done(report, s);
 }

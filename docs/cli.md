@@ -227,17 +227,18 @@ vmem log append example-vault LEARN example-project \
 
 Replace `decision` with the kind that `amem show` prints. The new line has the time of the repair. A note linked with `--link-to` has no log line, so add none.
 
-### Preview several notes at once
+### Preserve several notes at once
 
-`amem vault-promote` selects candidates by short ID and previews up to 20 of them through `vmem`. It needs vmem 0.26.2 or later on `PATH` and works only with personal vaults, not organization vaults. It only previews: to write a note, use the steps above.
+`amem vault-promote` selects candidates by short ID and previews up to 20 of them through `vmem`. After you confirm the plan, vmem writes the notes and amem checks each one. It needs vmem 0.26.2 or later on `PATH` and works only with personal vaults, not organization vaults.
 
 ```sh
 amem vault-promote
 amem vault-promote --select 0123abcd,4567cdef --vault example-vault \
   --domain research --topics example-topic --log-project example-project
+amem vault-promote --confirm vp-0123456789ab
 ```
 
-The first command lists the candidates, the registered vaults and suggested values. Suggestions are never filled in for you. The second shows each note's action, path and issues. Warnings about other notes in the vault appear only as a count. Add `--json` to read the full text.
+The first command lists the candidates, the registered vaults and suggested values. Suggestions are never filled in for you. The second shows each note's action, path and issues. Warnings about other notes in the vault appear only as a count. Add `--json` to read the full text. The third writes exactly the notes of the plan the preview saved; the preview prints this command with its plan ID.
 
 | Option | Use |
 | --- | --- |
@@ -247,8 +248,10 @@ The first command lists the candidates, the registered vaults and suggested valu
 | `--item <id>:<key>=<value>` | A value for one note; repeat as needed. Keys are `domain`, `topics`, `type`, `stem`, `log-project` and `action`. Give each key once per note. `action=link:<note>` uses the existing note as it is, so it takes no other key for that note. |
 | `--project <key>` | Select from another project. Agent-marked sessions can select only from their own project. |
 | `--all-projects` | List every project's candidates. Not valid with `--select`. |
+| `--confirm <plan-id>` | Write the plan's notes, then check each note, link and log event. Takes no other values. |
+| `--result <plan-id>` | Check a confirmed plan again. Writes nothing. |
 
-| State | Meaning |
+| Preview state | Meaning |
 | --- | --- |
 | `ready` | vmem accepts the preview. |
 | `already-linked` | The entry already has its vault note. |
@@ -256,6 +259,23 @@ The first command lists the candidates, the registered vaults and suggested valu
 | `refused` | vmem or amem refused the note. The message keeps vmem's code from the table above, shows `vmem` when vmem gave none, or shows `amem` when amem could not store a link to the note. |
 
 A plan is saved only when every note is `ready` or `already-linked`; otherwise the command exits 1. The plan is a private file under `vault-plans/` in the memory home. It holds note IDs, digests and the values you chose, including the existing note you name for a link, which can be a vault path. It never holds note text, a note title or a path taken from vmem's output. It expires after one hour or at local midnight, whichever is first. An expired plan stays on disk until the next plan is saved, and `amem purge` does not visit `vault-plans/`.
+
+`--confirm` previews every note again and writes it only if nothing differs from the plan. One note's failure does not stop the others. The command exits 0 only when every note is `done` or `already-linked`.
+
+| Result state | Meaning |
+| --- | --- |
+| `done` | The note, its link and its log event were read back. A note linked with `action=link` has no log event. |
+| `already-linked` | The entry already had its vault note. |
+| `partial` | Some parts exist and others do not. The report shows each part and the next command. |
+| `refused` | vmem or amem's policy refused the note. The report gives the reason. |
+| `changed` | The entry, vault or preview no longer matches the plan. Preview again. |
+| `failed` | The note could not be previewed again, or no part of it was found after the confirm. |
+| `not-started` | The note was not sent. The plan had expired, vmem had changed version, or the run stopped earlier. |
+| `unknown` | vmem has not finished or a part could not be read. Check with `--result` before you do anything else. |
+
+If you edit a note before the first complete check, it stays `partial`, because amem can no longer confirm the text vmem wrote. Your change is kept. If amem's link to a note is gone, the note is reported as not checked, not as missing. While vmem may still be working, missing parts are `unknown`.
+
+If a run is interrupted, run the same `--confirm` again. It first reads back what exists, then does only the missing step, and never creates a second note. Closing amem does not stop a vmem that is already writing. A started plan can be finished after it expires, but no new note is created from it. amem never writes the vault log: if a log event is missing, the report prints the commands to check for it and add it. The plan and its result stay for 30 days after the last `--confirm`.
 
 ## Compiled hook setup
 
