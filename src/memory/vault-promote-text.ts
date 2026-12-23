@@ -51,7 +51,7 @@ function itemLines(report: Report, item: VaultPlanItem): void {
     ...(offered(item).length ? [["Similar notes", choices(offered(item))] as const] : []),
     ...(item.conflictsWith.length ? [["Conflicts", `same path or title as ${item.conflictsWith.join(", ")}`] as const] : [])], 4);
   for (const issue of item.issues) report.bullet(issue.severity === "error" ? "fail" : "warn", `${issue.code}: ${issue.message}`, true);
-  if (item.state === "refused" && item.issues.some(issue => issue.code === "V04")) report.note(`Give the note a file name with --item ${item.prefix}:stem=<name>.`);
+  if (item.state === "refused" && item.issues.some(issue => issue.code === "V04" && /\bstem\b/.test(issue.message))) report.note(`Give the note a file name with --item ${item.prefix}:stem=<name>.`);
   if (item.state === "needs-choice") report.note(item.conflictsWith.length
     ? `Give one of them another file name with --item ${item.prefix}:stem=<name>, or leave one out. The same title needs separate plans.`
     : `Choose with --item ${item.prefix}:action=create or --item ${item.prefix}:action=link:<note>. If the file name is taken, use --item ${item.prefix}:stem=<name>.`);
