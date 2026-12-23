@@ -91,6 +91,10 @@ test("AC3: missing and invalid values are refused with their choices before any 
   expect(missing[2]!.message).toContain("/fixture/registry.yaml"); expect(missing[2]!.message).toContain("use - for no project");
   expect((await problems(["--vault", "example", "--domain", "nope", "--topics", "nope", "--log-project", "-"])).map(row => row.value)).toEqual(["--domain", "--topics"]);
   expect(f.calls().some(call => call.args[0] === "promote-from-amem")).toBe(false); expect(f.plans()).toEqual([]);
+  // One wrong value for one note: the text names that note, and where the choices come from even when vmem could not list them.
+  const both = ["--select", `${f.ids[0]},${f.ids[1]}`, ...GOOD], one = await f.run([...both, "--item", `${f.ids[1]}:domain=nope`]);
+  expect(one).toContain("(1 note)"); expect(one).toContain(f.ids[1]!.slice(0, 8)); expect(one).not.toContain(f.ids[0]!.slice(0, 8));
+  f.configure({ fail: "graph snapshot" }); expect(await f.run([...select, "--vault", "example", "--domain", "research", "--log-project", "-"])).toContain("vmem could not list the topic notes"); f.configure({});
   for (const args of [["--domain=-x"], ["--log-project", "Bad Name"], ["--item", `${f.ids[0]}:topics=-x`], ["--item", `${f.ids[1]}:domain=research`], ["--item", `${f.ids[0]}:title=x`]])
     await expect(f.run([...select, "--vault", "example", ...args])).rejects.toMatchObject({ exitCode: 2 });
 }, 30_000);
