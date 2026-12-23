@@ -17,7 +17,7 @@ Observed in a scratch `HOME`/`GEMINI_CLI_HOME` with 0.61.0: `gemini mcp add --sc
 
 ## Setup decision
 
-`amem setup gemini` uses the native registration path, like Claude, Codex, Pi and Qwen:
+The [standalone release executable](cli.md#release-executable) registers its absolute path with the argument `mcp` and leaves hooks unchanged. The following describes `amem setup gemini` from the npm package.
 
 - The native `gemini mcp add --scope user` runs in a private staging directory used as `HOME` and `GEMINI_CLI_HOME`, with the system settings paths redirected into it. A prior `amem` entry is removed with `gemini mcp remove --scope user amem` first. Only the produced server record is taken; every unrelated setting comes from the original file, and setup refuses if the native run changed any other MCP server.
 - It owns `mcpServers.amem` and, from Gemini CLI 0.67.0, one `SessionEnd` and one `BeforeAgent` command hook (see [Hooks](#hooks)). Preview by default; `--apply`/`--undo` with a private receipt in `<memory-home>/setup/gemini.json`; idempotent re-apply; undo restores the original bytes when the file is untouched; otherwise it restores the prior `mcpServers.amem` value (or removes the entry), removes only managed hooks and puts back any hook that apply replaced, keeps unrelated settings and hooks, and refuses if a managed hook was changed but still runs the same command; a hook whose command was edited is left in place.
