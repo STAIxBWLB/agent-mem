@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Added
 
 - Select vault candidates by short ID and preview up to 20 of them at once with `amem vault-promote`. It lists valid vaults, domains and topic notes, reports conflicts between the selected notes, and saves a private plan that expires within an hour. It needs vault-mem 0.26.2 or later and writes nothing to a vault. Refs #1165.
+- Write a previewed plan with `amem vault-promote --confirm <plan-id>`. vmem writes the notes, and amem checks each note, link and log event and reports them separately. Run the same command again to finish an interrupted plan without duplicate notes, or use `--result <plan-id>` to check it without writing. Refs #1165.
 - Library hosts can use `declaredRowScreen` to check a stable policy revision every 64 rows and reuse unchanged placement sync results across restarts. Refs #1167.
 - In the console Settings panel, inspect effective values and their sources, preview a change and confirm it for the memory home. Refs #1129.
 - Set console inbox limits and refresh timing, undo and prune confirmation windows, MCP session capacity and skill package limits in `settings.json`. Refs #1129.
@@ -22,7 +23,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
-- `amem vault-candidates` now names the next command, `vmem promote-from-amem`, and the values you must supply. The CLI reference has the full steps, where to find each value and what to do when one is refused. `--json` output is unchanged. Refs #1165.
+- `amem vault-candidates` now names the next command, `amem vault-promote`. The CLI reference has the full steps, where to find each value and what to do when one is refused. `--json` output is unchanged. Refs #1165.
 
 ## 0.66.0
 

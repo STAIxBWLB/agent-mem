@@ -1959,7 +1959,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const confirmed = options["--confirm"] ?? options["--result"];
     if (confirmed !== undefined) {
       const reading = options["--result"] !== undefined;
-      if (Object.keys(options).some(key => !["--confirm", "--result", "--json", "--color", "--ascii"].includes(key)) || reading && options["--confirm"] !== undefined) throw new CommandUsageError("--confirm and --result take one plan ID and no other vault-promote option. The plan already holds every value.");
+      if (Object.keys(options).some(key => !["--confirm", "--result", "--json", "--color", "--ascii"].includes(key)) || reading && options["--confirm"] !== undefined) throw new CommandUsageError("--confirm and --result take one plan ID and no other vault-promote option. The plan already holds every value. To change one, make a new plan with amem vault-promote --select.");
       const { confirmVaultPlan, readVaultPlanResult } = await import("./memory/vault-confirm.ts"), { vaultResultText } = await import("./memory/vault-promote-text.ts");
       const { bindHostPolicyFloor } = await import("./memory/host-policy-floor.ts");
       const open = (project: string) => { assertProjectActive(base, project); return openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: newReadDeadline(base) }); };
