@@ -445,3 +445,22 @@ test("the hash of a linked note is accepted only for exactly the previewed path"
     await expect(f.run(args)).rejects.toThrow(/unexpected linked note/);
   }
 });
+
+test("a note whose path amem or the policy cannot record is refused before a plan exists; an already linked one stays as it is", async () => {
+  const f = await rig(), [a, b] = f.ids as [string, string];
+  const only = async (id: string, extra: string[] = []) => { const plan = JSON.parse(await f.run(["--select", id, ...GOOD, ...extra, "--json"])); expect(plan.planId === null).toBe(plan.state !== "ready"); return plan.items[0]; };
+  for (const path of ["notes/2025: Review.md", "notes/a\\b.md", `notes/${"x".repeat(520)}.md`]) {
+    f.configure({ previews: { [a]: { action: "link", path, text: undefined, alreadyLinked: false, linked: null } } });
+    // Chosen by the caller, and offered by vmem because the note was made from this entry earlier.
+    for (const extra of [["--item", `${a}:action=link:legacy`], [], ["--item", `${a}:action=create`]]) {
+      const item = await only(a, extra); expect(item).toMatchObject({ state: "refused", issues: [{ code: "amem", severity: "error" }] }); expect(item.issues).toHaveLength(1);
+      expect(item.issues[0].message).toContain("link another one");
+    }
+  }
+  f.configure({ previews: { [a]: { action: "link", path: "notes/2025: Review.md", text: undefined, alreadyLinked: true, linked: "notes/2025: Review.md" } } });
+  expect((await only(a)).state).toBe("already-linked");
+  // The policy also decides about the path of a new note; another file name is accepted.
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["withheld-name"] }), { mode: 0o600 }); f.configure({});
+  const item = await only(b, ["--item", `${b}:stem=withheld-name`]); expect(item.state).toBe("refused"); expect(item.issues[0].message).toContain("stem=<name>");
+  expect((await only(b, ["--item", `${b}:stem=plain-name`])).state).toBe("ready");
+}, 60_000);

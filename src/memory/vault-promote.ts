@@ -1,4 +1,4 @@
-import { hashJSON } from "./generation.ts";
+import { hashJSON, validVaultPath } from "./generation.ts";
 import type { View } from "./store.ts";
 import type { VaultCandidatesAll } from "./cross-project.ts";
 import { resolveSelection, shownPrefixes } from "./vault-selection.ts";
@@ -96,6 +96,10 @@ export function noteHeading(source: string): string {
   }
   return "";
 }
+/** The refusal for a path that amem's link record or the policy does not accept. */
+export const unrecordable = (link: boolean): VmemIssue => ({ code: "amem", severity: "error", message: link
+  ? "amem cannot store a link to this note, because its path has a character amem does not accept or the policy withholds it. Rename the note in the vault, link another one or leave this one out"
+  : "amem cannot store a link to the new note, because the policy withholds its path. Choose another file name with stem=<name> or leave this one out" });
 const promotedAt = (source: string) => /^---\r?\n[\s\S]*?^"?promoted_at"?:[ \t]*"?(\d{4}-\d{2}-\d{2})/m.exec(source)?.[1] ?? "";
 const vaultIdentity = (vault: VmemVault | undefined) => vault && hashJSON([vault.path, vault.policyDigestInput]);
 /** Everything a confirm would write or rely on, for one item. vmem's own fingerprint covers every note in the vault, so it is not kept.
@@ -112,7 +116,7 @@ function stateOf(preview: VmemPreview, chosen: boolean): VaultItemState {
   return preview.action === "create" && open && !chosen ? "needs-choice" : "ready";
 }
 
-export function buildVaultPlan(base: string, request: VaultPlanRequest, candidates: readonly View[], client: VmemClient, options: { now: () => number; remaining: () => number; admit?: (report: VaultPlanReport) => void }): VaultPlanReport {
+export function buildVaultPlan(base: string, request: VaultPlanRequest, candidates: readonly View[], client: VmemClient, options: { now: () => number; remaining: () => number; admit?: (report: VaultPlanReport) => void; /** False when amem could not store a vault link to this path. */ recordable?: (view: View, path: string) => boolean }): VaultPlanReport {
   // Every report passes `admit` in its final form; a policy that withholds it must leave no plan behind.
   const admitted = (report: VaultPlanReport) => { options.admit?.(report); return report; };
   const tokens = request.select.split(",").map(token => token.trim()).filter(Boolean);
@@ -168,6 +172,8 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
       preview = { ok: false, action: own.linkTo === undefined ? "create" : "link", path: null, text: null, issues: [{ code: "vmem", severity: "error", message: error.declined }], otherWarnings: 0,
         possibleDuplicates: [], choices: [], linked: null, alreadyLinked: false, targetHash: null };
     }
+    // vmem would write first and amem's own link step would fail last, so an unusable path is refused here.
+    if (preview.ok && !preview.alreadyLinked && !(validVaultPath(preview.path) && (options.recordable?.(view, preview.path) ?? true))) preview = { ...preview, ok: false, issues: [...preview.issues, unrecordable(preview.action === "link")] };
     digests.set(view.id, vaultContentDigest(preview));
     report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: stateOf(preview, chosen), values: own,
       action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, otherWarnings: preview.otherWarnings, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
