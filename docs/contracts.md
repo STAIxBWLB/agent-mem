@@ -531,7 +531,7 @@ The installed compiled-hook check uses the same verdict on pull requests, main a
 
 A hook receipt can be gone while the capture store still holds the row in its own spool. During queued replay and JIT fallback verification, the checker drains that spool before counting rows. Each recovery read allows up to one second for a busy or locked store or pending segments to clear. A timeout fails the check and reports the last state and the last observed segment count, or `unknown` if unavailable. Check for a live capture writer. The checker still requires every expected row exactly once. This wait leaves the hook deadline, measured wall time and initial snapshot diagnostics unchanged.
 
-The installed check runs and logs seeded warm-ups (-3 through -1) without comparing them. Every measured seeded call is compared. If a JIT host reference reports `work: deadline exhausted`, the check repeats that reference once and compares the rerun strictly (#1093).
+The installed check runs and logs seeded warm-ups (-3 through -1) without comparing them. Every measured seeded call is compared. If an otherwise clean SessionStart call loses its whole brief to the deadline, or its header reports `deadline exhausted` for the work, curated, capture or repo section, the check repeats that call. Each comparison allows one repeat for the compiled call and one for the JIT reference, and logs both timings (#1093, #1146). The repeated result is compared strictly. If the compiled result still reports an exhausted section, the comparison is incomplete even when both outputs match.
 
 ### Capture admission
 
