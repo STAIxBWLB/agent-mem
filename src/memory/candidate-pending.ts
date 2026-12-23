@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { constants, Database } from "bun:sqlite";
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { candidateLifecycle, readSettingValues } from "./settings-file.ts";
-import { effectiveAliases } from "./aliases.ts";
+import { aliasLogPath, foldAliases, parseAliases } from "./aliases.ts";
+import { recordTextHash } from "./capture-input.ts";
 import { realPath } from "./platform.ts";
 
 /**
@@ -119,57 +121,101 @@ export function readCandidates<T>(path: string, read: (db: Database) => T): { ok
   finally { try { db?.close(); } catch { /* nothing to close */ } }
 }
 
-/** Use the same project set for a canonical writer and for GC of an older physical shard. */
-export function holdProjects(base: string, key: string): string[] {
-  const aliases = effectiveAliases(base), canonical = aliases.get(key) ?? key;
+/** The same project set covers a canonical writer and GC of an older physical shard. */
+function holdProjects(base: string, key: string): string[] | null {
+  const file = aliasLogPath(base), stat = lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return [key];
+  if (!stat.isFile()) return null;
+  const aliases = foldAliases(parseAliases(readFileSync(file, "utf8"))), canonical = aliases.get(key) ?? key;
   return [canonical, ...[...aliases].filter(([, target]) => target === canonical).map(([alias]) => alias).sort()];
 }
 
-/** A read mark in shared memory can change without a commit. Keep the same identity checks as readCandidates. */
-export function heldCacheEvidence(file: string): string {
-  const { db, wal, shm, journal } = sidecarEvidence(file);
-  const shared = shm && shm !== "other" ? [shm.dev, shm.ino, shm.size] : shm;
-  return JSON.stringify([db, wal, shared, journal], (_, value) => typeof value === "bigint" ? String(value) : value);
+export type HoldTiming = ReturnType<typeof candidateLifecycle>;
+type Binding = [session: string, at: string, textHash: string, until: number | null];
+export type HoldSnapshot = { stamp: string; bindings: Binding[] };
+export type HoldScope = { file: string; projects: string[]; stamp: string; absent: boolean };
+
+/** Read marks in shared memory may move without a commit. Compare the same evidence as readCandidates. */
+export function holdScope(base: string, key: string, timing: HoldTiming): HoldScope | null {
+  try {
+    const projects = holdProjects(base, key), file = join(base, "candidates.db");
+    if (!projects) return null;
+    const { db, wal, shm, journal } = sidecarEvidence(file);
+    if (db === null && (wal || shm || journal)) return null;
+    const shared = shm && shm !== "other" ? [shm.dev, shm.ino, shm.size] : shm;
+    const stamp = createHash("sha256").update(JSON.stringify([projects, timing.ageMs, timing.graceMs, db, wal, shared, journal],
+      (_, value) => typeof value === "bigint" ? String(value) : value)).digest("hex");
+    return { file, projects, stamp, absent: db === null };
+  } catch { return null; }
 }
 
-export function heldClause(held: ReadonlySet<string> | null) {
+export function heldClause(held: ReadonlySet<number> | null) {
   if (held === null) return { where: "event != 'Record'", bindings: [] };
   if (!held.size) return null;
-  return { where: "NOT (event = 'Record' AND session IS NOT NULL AND session || char(10) || at IN (SELECT value FROM json_each(?)))", bindings: [JSON.stringify([...held])] };
+  return { where: "id NOT IN (SELECT value FROM json_each(?))", bindings: [JSON.stringify([...held])] };
 }
 
-/**
- * #1115: `session\nat` keys of capture `Record` rows quoted by a pending (or accepting) candidate of any of
- * `projects`, still inside its effective expiry. Read-only, never throws: no candidates.db means no holds, a
- * file that cannot be read gives `held: null` (the caller holds every Record row for that call), including unreadable candidate payloads. Shown state comes from the `shown_at` column, absent on old
- * databases, which means never shown and never expired by age.
- */
-export function pendingRecordHolds(base: string, projects: readonly string[], now: number, timing: typeof defaults): { held: ReadonlySet<string> | null; earliestExpiry: number | null } {
-  const file = join(base, "candidates.db");
-  try { if (!lstatSync(file, { throwIfNoEntry: false })) return { held: new Set(), earliestExpiry: null }; } catch { return { held: null, earliestExpiry: null }; }
-  type Read = { held: ReadonlySet<string>; earliestExpiry: number | null };
-  const result = readCandidates(file, (db): Read => {
+/** Walk metadata so even a long run of unrelated projects yields to the hook deadline. */
+export function pendingRecordHolds(base: string, key: string, timing: HoldTiming, deadline?: number,
+  scope = holdScope(base, key, timing)): HoldSnapshot | null {
+  if (!scope || (deadline !== undefined && performance.now() >= deadline)) return null;
+  const { file, projects, stamp } = scope;
+  if (scope.absent) return { stamp, bindings: [] };
+  const result = readCandidates(file, db => {
     const shown = hasShownColumn(db);
-    const rows = db.query(`SELECT at, ${shown ? "shown_at" : "NULL AS shown_at"}, payload FROM candidates WHERE status IN ('pending', 'accepting') AND project IN (SELECT value FROM json_each(?))`)
-      .all(JSON.stringify([...projects])) as { at: number; shown_at: number | null; payload: string }[];
-    const held = new Set<string>(); let earliestExpiry: number | null = null;
-    for (const row of rows) {
-      // Unshown grace moves with now. Only a write (including first display) can start its countdown.
-      if (row.shown_at !== null) {
-        const expiry = expiresAt(row.at, row.shown_at, now, timing);
-        if (expiry <= now) continue;
-        if (earliestExpiry === null || expiry < earliestExpiry) earliestExpiry = expiry;
-      }
-      const parsed: unknown = JSON.parse(row.payload);
-      const sources = (parsed as { record?: { sources?: unknown } } | null)?.record?.sources;
-      if (!Array.isArray(sources)) continue;
-      for (const source of sources as { session?: unknown; at?: unknown }[]) {
-        if (typeof source?.session === "string" && typeof source?.at === "string") held.add(`${source.session}\n${source.at}`);
+    const rows = db.query<{ at: number; shown_at: number | null; payload: string | null }, [string]>(
+      `SELECT at, ${shown ? "shown_at" : "NULL AS shown_at"},
+        CASE WHEN status IN ('pending','accepting') AND project IN (SELECT value FROM json_each(?)) THEN payload END AS payload FROM candidates`);
+    const bindings: Binding[] = [];
+    let count = 0;
+    for (const row of rows.iterate(JSON.stringify(projects))) {
+      if (deadline !== undefined && performance.now() >= deadline) return null;
+      if (row.payload === null) continue;
+      if (deadline !== undefined && ++count > 5000) return null;
+      const until = row.shown_at === null ? null : expiresAt(row.at, row.shown_at, 0, timing);
+      const sources = JSON.parse(row.payload)?.record?.sources;
+      if (sources === undefined) continue;
+      if (!Array.isArray(sources)) return null;
+      for (const source of sources) {
+        if (typeof source?.session !== "string" || typeof source.at !== "string" || typeof source.textHash !== "string") return null;
+        bindings.push([source.session, source.at, source.textHash, until]);
       }
     }
-    return { held, earliestExpiry };
+    return bindings;
   });
-  return result.ok ? result.value : { held: null, earliestExpiry: null };
+  if (!result.ok || !result.value || holdScope(base, key, timing)?.stamp !== stamp) return null;
+  return { stamp, bindings: result.value };
+}
+
+/** Map exact source identities to this physical database. Same-turn siblings may have different text. */
+export type HoldRow = { id: number; session: string | null; at: string; excerpt: string; event: string };
+export function matchHeldRows(db: Database, snapshot: HoldSnapshot | null, now: number,
+  hook?: { deadline: number; before?: string; remaining: number }, deleted: readonly HoldRow[] = []): Set<number> | null {
+  if (!snapshot) return null;
+  const turns = new Map<string, Set<string>>();
+  for (const [session, at, hash, until] of snapshot.bindings) {
+    if ((until !== null && until <= now) || (hook?.before && at >= hook.before)) continue;
+    const sources = turns.get(at) ?? new Set<string>();
+    sources.add(session + "\n" + hash);
+    turns.set(at, sources);
+  }
+  const held = new Set<number>();
+  if (!turns.size) return held;
+  // During a GC recheck the selected rows are already absent inside the transaction.
+  for (const row of deleted) {
+    if (row.event === "Record" && turns.get(row.at)?.has(row.session + "\n" + recordTextHash(row.excerpt))) held.add(row.id);
+  }
+  const lookup = db.query<Omit<HoldRow, "at">, [string]>(
+    "SELECT id, session, excerpt, event FROM rows WHERE at = ?");
+  for (const [at, sources] of turns) {
+    if (hook && (hook.remaining <= 0 || performance.now() >= hook.deadline)) return null;
+    if (hook) hook.remaining--;
+    for (const row of lookup.iterate(at)) {
+      if (hook && (--hook.remaining < 0 || performance.now() >= hook.deadline)) return null;
+      if (row.event === "Record" && sources.has(row.session + "\n" + recordTextHash(row.excerpt))) held.add(row.id);
+    }
+  }
+  return held;
 }
 
 /** The first-shown column, added in place: an old database gets it when a `CandidateStore` opens, a reader treats its absence as "never shown". */

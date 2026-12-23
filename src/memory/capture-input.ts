@@ -257,3 +257,6 @@ export function normalizeCaptureFields(input: CaptureFields, now: () => number =
 /** Shared by every capture reader: the #173 columns are optional, so a shard without them reads unchanged. */
 export const captureAttribution = (r: { session?: string | null; subagent?: number | null }): { session?: string; subagent?: true } =>
   ({ ...(typeof r.session === "string" && SESSION_KEY.test(r.session) ? { session: r.session } : {}), ...(r.subagent === 1 ? { subagent: true as const } : {}) });
+
+/** The stored line's identity, so acceptance can tell an edited row from a pruned one. */
+export const recordTextHash = (line: string): string => createHash("sha256").update(`agent-mem.record-text/v1\n${line}`).digest("hex");

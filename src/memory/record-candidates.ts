@@ -1,3 +1,5 @@
+import { recordTextHash } from "./capture-input.ts";
+export { recordTextHash } from "./capture-input.ts";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -46,8 +48,6 @@ export interface RecordCandidateCounts {
 export interface RecordCandidateResult { proposals: RecordProposal[]; counts: RecordCandidateCounts }
 
 const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-/** The stored line's identity, so acceptance can tell an edited row from a pruned one. */
-export const recordTextHash = (line: string): string => createHash("sha256").update(`agent-mem.record-text/v1\n${line}`).digest("hex");
 /** Kind plus anchors, or kind plus text when the Record carries none, so the same lesson is not queued twice. */
 const groupKey = (record: ParsedRecord): string => digest(record.anchors.length
   ? { schema: "agent-mem.record-group/v1", kind: record.kind, anchors: record.anchors }

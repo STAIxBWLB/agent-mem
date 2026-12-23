@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, type CaptureOptions } from "./capture.ts";
 import { CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_HOLDS, CAPTURE_HOLD_COUNTS, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
-import { heldClause, holdProjects, pendingRecordHolds } from "./candidate-pending.ts";
+import { heldClause, matchHeldRows, pendingRecordHolds, type HoldSnapshot } from "./candidate-pending.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindows } from "./capture-windows.ts";
@@ -16,7 +16,7 @@ import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindo
  * shard, in the same bounded batches the capture path uses (R2): one `evict()` call is at most CAPTURE_EVICT_MAX_BATCHES batches of 256 rows and 25 ms, so a
  * cap shrink never takes a shard in one pass. The caller repeats it (the report says `remainingOverCap`) until every shard is under its bound.
  *
- * The capture store is the only database gc opens. Retired derived indexes are inspected by stat.
+ * GC reads candidates.db read-only to protect quoted Records and writes only the capture store. Retired derived indexes are inspected by stat.
  * Gc never opens a curated store, a goal or a work list, so none of their authoritative data can be evicted
  * or rewritten (#13 AC5, #15 D7). An archived project is still bounded (cold shards shrink first); a forgotten one is skipped, never opened.
  */
@@ -38,7 +38,7 @@ function planWith(base: string, now: number, values: ReadonlyMap<string, number>
   for (const shard of walkShards(base)) {
     const state = stateOf(shard.key);
     if (state === "forgotten") continue;
-    const { held } = pendingRecordHolds(base, holdProjects(base, shard.key), now, candidateLifecycle(values));
+    const held = pendingRecordHolds(base, shard.key, candidateLifecycle(values));
     let heldLoss = 0, rows = 0, bytes = 0, expiredRows = 0, capMb = 0, retentionDays = 0, trimRows = 0, heldRows = 0, heldTrimRows = 0;
     for (const dir of shard.machineDirs) {
       const config = readCaptureWindows(dir, base, settings);
@@ -46,7 +46,7 @@ function planWith(base: string, now: number, values: ReadonlyMap<string, number>
       const stats = captureShardStats(dir, waitMs), cut = captureCutoffs(now, config.tool, config.authored);
       rows += stats.rows; bytes += stats.bytes;
       if (!cut) continue;
-      const eviction = planEviction(dir, cut, config.capMb * 1024 * 1024, captureOffloadHold(dir, base), waitMs, held);
+      const eviction = planEviction(dir, cut, config.capMb * 1024 * 1024, captureOffloadHold(dir, base), waitMs, held, now);
       heldLoss += eviction.heldLoss ?? 0;
       expiredRows += eviction.expiredRows; trimRows += eviction.trimRows; heldRows += eviction.heldRows; heldTrimRows += eviction.heldTrimRows ?? 0;
     }
@@ -59,7 +59,7 @@ function planWith(base: string, now: number, values: ReadonlyMap<string, number>
 const EXPIRED = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
 
 /** Read-only: rows age eviction would take (per class, behind the offload watermark under a hold) and the cap trim after them. */
-function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean, waitMs: number, held: ReadonlySet<string> | null): { expiredRows: number; trimRows: number; heldRows: number; heldTrimRows?: number; heldLoss?: number; failed?: true } {
+function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean, waitMs: number, snapshot: HoldSnapshot | null, now: number): { expiredRows: number; trimRows: number; heldRows: number; heldTrimRows?: number; heldLoss?: number; failed?: true } {
   const empty = { expiredRows: 0, trimRows: 0, heldRows: 0 };
   const file = join(dir, "capture.db");
   if (!existsSync(file)) return empty;
@@ -68,6 +68,7 @@ function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: 
     try {
       db.run(`PRAGMA busy_timeout = ${waitMs}`);
       return db.transaction(() => {
+        const held = matchHeldRows(db, snapshot, now);
         let watermark = 0;
         if (hold) {
           try { watermark = captureMetaCount(db, CAPTURE_OFFLOAD_WATERMARK) ?? 0; }
@@ -116,12 +117,12 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
     if (stateOf(shard.key) === "forgotten") { result.skipped.push({ key: shard.key, reason: "forgotten" }); continue; }
     let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0, unknown = false, heldTrimmed = 0, heldLoss = 0, held = 0;
     try {
-      const holds = pendingRecordHolds(base, holdProjects(base, shard.key), instant, candidateLifecycle(values)).held;
+      let heldUnknown = false;
       for (const dir of shard.machineDirs) {
         const machine = dir.slice(dir.lastIndexOf("/") + 1);
         // `ignore`: gc must reach an archived shard, and it never appends.
         // The enumerated physical shard exactly once, as planGc reads it, never an alias destination (#1104).
-        const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore", [CAPTURE_PHYSICAL_SHARD]: true, [CAPTURE_SETTINGS]: settings, [CAPTURE_HOLDS]: holds } as CaptureOptions);
+        const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore", [CAPTURE_PHYSICAL_SHARD]: true, [CAPTURE_SETTINGS]: settings, [CAPTURE_HOLDS]: candidateLifecycle(values) } as CaptureOptions);
         try {
           for (let call = 0; call < maxBatches; call++) {
             // #1104 Design 6: the gc-only age pass (each class past its own window) first, then evict() (authored window, cap trim).
@@ -141,9 +142,10 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
           const counts = store[CAPTURE_HOLD_COUNTS]();
           heldLoss += counts.loss;
           held += counts.held;
+          heldUnknown ||= !!counts.unknown;
         } finally { store.close(); }
       }
-      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown || holds === null ? { remainingUnknown: true as const } : {}), ...(holds === null ? { heldUnknown: true } : {}), ...(heldTrimmed ? { heldTrimmed } : {}), ...(heldLoss ? { heldLoss } : {}), ...(held ? { held } : {}) });
+      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown || heldUnknown ? { remainingUnknown: true as const } : {}), ...(heldUnknown ? { heldUnknown: true } : {}), ...(heldTrimmed ? { heldTrimmed } : {}), ...(heldLoss ? { heldLoss } : {}), ...(held ? { held } : {}) });
     } catch (error) {
       // #1104 AC5: rows already deleted in this shard (any call, any machine directory) stay in the receipt, with the remainder
       // unknown; only a shard that committed nothing is reported as skipped.

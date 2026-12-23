@@ -2,6 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { CAPTURE_HELD_TRIM_LOSS, captureMetaCount } from "./capture-internal.ts";
 import { CaptureStore } from "./capture.ts";
 import { CandidateStore } from "./candidates.ts";
 import { canonicalJSON, fsyncDirectory, hashJSON } from "./generation.ts";
@@ -110,7 +111,10 @@ export function buildPurgeSidecar(stage: string, source: VerifiedPurgeSidecar): 
           for (const [matchTable, removed] of purgeMatchRows(old, source.store, source.matches)) copyRows(old, next, matchTable, removed);
           if (source.store === "capture") {
             if (!names.has("sqlite_sequence") || !names.has("meta")
-              || old.query("SELECT 1 FROM meta WHERE key <> 'bytes' LIMIT 1").get()) return unavailable();
+              || old.query("SELECT 1 FROM meta WHERE key NOT IN ('bytes','record-holds-v1',?) LIMIT 1").get(CAPTURE_HELD_TRIM_LOSS)) return unavailable();
+            // The derived bindings may cite a removed candidate. Carry only the validated loss count.
+            const loss = captureMetaCount(old, CAPTURE_HELD_TRIM_LOSS);
+            if (loss !== undefined) next.run("INSERT INTO meta(key,value) VALUES (?,?)", [CAPTURE_HELD_TRIM_LOSS, String(loss)]);
             const sequence = old.query("SELECT name,seq FROM sqlite_sequence ORDER BY name").all() as SqlRow[];
             if (sequence.some(row => row.name !== "rows" || typeof row.seq !== "number" || !Number.isSafeInteger(row.seq))) return unavailable();
             for (const { name, seq } of sequence) {

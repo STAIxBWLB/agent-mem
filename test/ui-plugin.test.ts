@@ -900,7 +900,7 @@ test("#1115: console GC distinguishes held losses from total trims and reports h
     expect(preview.warnings).toContainEqual(expect.stringContaining("over: Trimming would remove 2 held Record(s)"));
     expect(preview.preview[1]).toContain("waiting: 3 held for pending candidates");
     expect(preview.preview[2]).toBe("unreadable: held count unknown");
-    expect(preview.warnings).toContainEqual(expect.stringContaining("All Records stay"));
+    expect(preview.warnings).toContainEqual(expect.stringContaining("candidate store or alias log reliably. All Records stay"));
     shards[0]!.heldTrimRows = 3;
     expect(await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint })).toMatchObject({ needsConfirm: true });
   } finally { plan.mockRestore(); }

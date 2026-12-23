@@ -449,7 +449,7 @@ export const plugin = {
             }
             if (heldUnknown) {
               details.push("held count unknown");
-              warnings.push(`${key}: The held count is unknown. All Records stay, so the shard may remain over cap.`);
+              warnings.push(`${key}: Could not read the candidate store or alias log reliably. All Records stay, so the shard may remain over cap. Check both and retry gc.`);
             }
             const note = details.join(", ");
             if (note) view.preview.push(`${key}: ${note}`);
@@ -461,6 +461,7 @@ export const plugin = {
           if (blocked) return blocked;
           // #1104 AC5: a remainder that could not be counted is a failure; the receipt keeps every project and the retry command.
           const result = runGc(base), unknown = result.shards.filter(row => row.remainingUnknown);
+          if (unknown.some(row => row.heldUnknown)) return { ok: false, error: gcText(result) };
           if (unknown.length) return { ok: false, error: [...gcText(result).split("\n"), `next: amem gc --confirm (could not count the expired rows left in ${unknown.map(row => row.key).join(", ")})`].join("; ") };
           return { ok: true, message: gcText(result).split("\n").slice(0, 3).join("; ") };
         }
