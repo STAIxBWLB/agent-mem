@@ -448,6 +448,8 @@ test("AC7: a link to the note of an already linked entry conflicts, and the alre
 test("the hash of a linked note is accepted only for exactly the previewed path", async () => {
   const f = await rig(), a = f.ids[0]!, args = ["--select", a, "--vault", "example", "--item", `${a}:action=link:shared`, "--json"], hash = "c".repeat(64);
   expect(JSON.parse(await f.run(args)).state).toBe("ready");
+  // vmem refuses a window smaller than the first character, for example a byte order mark.
+  const show = f.calls().find(call => call.args[0] === "show")!.args; expect(Number(show[show.indexOf("--max-bytes") + 1])).toBeGreaterThanOrEqual(4);
   // An alias of the asked path, the path with its folder, and no path at all.
   for (const answer of [{ path: "renamed.md", hash }, { path: "notes/shared.md", hash }, { hash }]) {
     f.configure({ raw: { show: JSON.stringify(answer) } });
