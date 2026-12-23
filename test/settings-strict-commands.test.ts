@@ -86,7 +86,7 @@ test("a command that looks at an invalid settings file refuses it", async () => 
 test("a command that looks at an invalid repository settings file refuses it before its first effect", async () => {
   const served: string[] = [], refused: string[] = [], wrote: string[] = [];
   for (const line of CASES) {
-    const r = await run(line, "{}", undefined, JSON.stringify({ "capture.max_excerpt": 5, unknown: 1 }));
+    const r = await run(line, "{}", undefined, JSON.stringify({ "capture.max_excerpt": 0, unknown: 1 }));
     if (r.error?.includes("settings.json")) { refused.push(line); if (r.changed.length) wrote.push(`${line} -> ${r.changed.join(", ")}`); } else if (r.looked) served.push(`${line} -> ${r.error ?? "ran"}`);
   }
   expect(served).toEqual([]);

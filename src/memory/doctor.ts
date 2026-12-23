@@ -25,7 +25,7 @@ import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { walkShards } from "./catalog.ts";
 import { countEmptyShards } from "./empty-shards.ts";
 import { SESSION_BRIEF_TOKENS } from "../brief-result.ts";
-import { DOCTOR_SETTINGS, builtInSettings, candidateLifecycle, captureSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
+import { ignoredSettingsWarning, DOCTOR_SETTINGS, builtInSettings, candidateLifecycle, captureSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
@@ -68,6 +68,7 @@ export const LIST_ALL = 100_000;
 const MAX_IDS = 10;
 
 export interface DoctorOptions {
+  includeSettingNames?: boolean;
   /** #732: process-table and PATH discovery for live library-host writers; without it doctor reports no live roots. */
   writerDiscovery?: import("./sync-placement-writer-listing.ts").PlacementWriterDiscovery;
   home: string; homeSource: string; cwd: string; project: string; aliases: readonly string[]; now: number;
@@ -109,6 +110,7 @@ function sessionCoverage(setting: SettingReader, options: DoctorOptions, store: 
 }
 
 export interface DoctorReport {
+  settingsWarning?: string;
   schema: typeof DOCTOR_SCHEMA;
   status: SectionStatus;
   home: { path: string; source: string };
@@ -506,7 +508,7 @@ function captureSection(setting: SettingReader, options: DoctorOptions, suiteMan
  */
 function doctorSettings(base: string) {
   const values = readSettingValues(base);
-  return { setting: settingsReader(values), timing: candidateLifecycle(values), capture: captureSettingsFrom(values) };
+  return { values, setting: settingsReader(values), timing: candidateLifecycle(values), capture: captureSettingsFrom(values) };
 }
 
 async function briefSection(settings: ReturnType<typeof doctorSettings>, options: DoctorOptions, curated: MemoryStore | undefined, workBase: string | undefined, copyFailed: string | undefined): Promise<Section> {
@@ -837,6 +839,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);
-  return { schema: DOCTOR_SCHEMA, status: worst(Object.values(sections).map(section => section.status)),
+  const settingsWarning = ignoredSettingsWarning([settings.values], options.includeSettingNames);
+  return { schema: DOCTOR_SCHEMA, ...(settingsWarning && { settingsWarning }), status: settingsWarning ? "attention" : worst(Object.values(sections).map(section => section.status)),
     ...(peerPurge ? { peerPurge: { ...peerPurge, ...(peerPurge.status === "pending" ? { next: [PEER_PURGE_NEXT, REBIND_PURGE_NEXT] } : peerPurge.status === "advertised" ? { next: ["Run amem purge remote --peer --out <file> to verify the advertised announcement."] } : {}) } } : {}), home: { path: options.home, source: options.homeSource }, project: options.project, sections };
 }

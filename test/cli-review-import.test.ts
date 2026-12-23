@@ -61,7 +61,7 @@ test("host intake isolates pending private data and preserves privacy through ac
     expect(candidate.input).toEqual(proposed("first", { text: marker }));
     expect(JSON.parse(await cli(["review", "show", candidate.id, "--json"])).input.text).toBe(marker);
     // #1163: a host proposal reads no capture limits, so its preview ignores an invalid repository settings file.
-    const limits = join(f.cwd, ".amem", "settings.json"); mkdirSync(join(f.cwd, ".amem"), { recursive: true }); writeFileSync(limits, JSON.stringify({ unknown: 1 }));
+    const limits = join(f.cwd, ".amem", "settings.json"); mkdirSync(join(f.cwd, ".amem"), { recursive: true }); writeFileSync(limits, JSON.stringify({ "capture.max_excerpt": 0 }));
     expect(JSON.parse(await cli(["review", "decide", candidate.id, "accept", "--json"]))).toMatchObject({ id: candidate.id, decision: "accept" });
     await expect(cli(["review", "decide", "f".repeat(64), "accept"])).rejects.toThrow("settings.json");
     writeFileSync(limits, "{}");

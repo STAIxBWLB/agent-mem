@@ -169,6 +169,7 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   const entries = Object.entries(report.sections) as [keyof DoctorReport["sections"], Section & { hint?: string; reason?: string }][];
   const count = (status: SectionStatus) => entries.filter(([, section]) => section.status === status).length;
   const findings: Finding[] = [];
+  if (report.settingsWarning) findings.push({ text: report.settingsWarning, next: ["amem config show"] });
   const retireReceipts = report.sections.writers?.retireReceipts;
   const retiring = new Set(Array.isArray(retireReceipts) ? retireReceipts.map(row => row.target) : []);
   for (const [name, item] of entries) {
@@ -217,6 +218,6 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   });
   stateRows(out, rows, s);
   if (count("skipped")) { out.line(""); out.note(`${count("skipped")} skipped: nothing to check here`); }
-  out.summary({ warnings: count("attention"), unknown: count("unavailable"), ok: count("ok") });
+  out.summary({ warnings: count("attention") + (report.settingsWarning ? 1 : 0), unknown: count("unavailable"), ok: count("ok") });
   return out.render(s.color).join("\n");
 }

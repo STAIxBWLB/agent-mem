@@ -49,7 +49,7 @@ test("logs: a configured metrics bound trims sooner and the kept text fits insid
 test("D7: lifecycle reads ignore settings and refuse the whole log above 8 MiB", () => {
   const base = home({ "lifecycle_log.max_bytes": 64 * KIB });
   expect(GROUP_C.find(row => row.name === "MAX_LOG_BYTES")?.value).toBe(8 * 1024 * KIB);
-  expect(() => machineSettings(base)).toThrow(MemoryConfigError);
+  expect(machineSettings(base)("lifecycle_log.max_bytes", 8 * 1024 * KIB)).toBe(8 * 1024 * KIB);
   writeFileSync(lifecyclePath(base), "x".repeat(70 * KIB) + "\n");
   expect(listLifecycle(base)).toEqual([]);
   writeFileSync(lifecyclePath(base), Buffer.alloc(8 * 1024 * KIB + 1));

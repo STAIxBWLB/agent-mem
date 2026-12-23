@@ -2,8 +2,8 @@
  * #1129 R2/R3: the one settings resolver. `resolveSetting` returns the effective value and where it came from; every reader
  * converts to it in the family tasks (settings-coverage.test.ts tracks the remaining direct reads).
  *
- * D1: the machine settings live in `<memoryHome()>/settings.json`, a file no released amem parses, so older readers on a
- * shared home never refuse it. `amem.config.json` gains no keys and no reader floor is raised. A repository may narrow
+ * D1: the machine settings live in `<memoryHome()>/settings.json`, which 0.66.0 refuses for unknown keys.
+ * D14 keeps those keys on write and ignores them on read. `amem.config.json` gains no keys and no reader floor is raised. A repository may narrow
  * repository-scoped keys through `<repo>/.amem/settings.json` (lower only), for the same reason kept apart from `.amem/config`.
  */
 import { join } from "node:path";
@@ -12,7 +12,7 @@ import { MemoryConfigError, MAX_CONFIG_BYTES, loadAmemConfig, readPlain, repoCon
 import { hashJSON, withProfileLock, writeProfileJSON } from "./generation.ts";
 import { canonicalPath } from "./platform.ts";
 import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
-import { authoredFloorDays, captureSettingsFrom, checkRelations, checkedSetting, validateSettingsObject, type ValidationSource, MemorySettingsError } from "./settings-file.ts";
+import { ignoredSettingsWarning, unknownSettings, authoredFloorDays, captureSettingsFrom, checkRelations, checkedSetting, validateSettingsObject, type ValidationSource, MemorySettingsError } from "./settings-file.ts";
 import { GROUP_C, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
 import { forgetScopedSettings, withoutSettingsScope } from "./settings-scope.ts";
@@ -182,7 +182,14 @@ export function validateCaptureUpdate(snapshot: SettingsSnapshot, splitFile: str
   checkRelations(next, retry("--retention-days and --tool-retention-days"));
 }
 
+export const AFTER_066: ReadonlySet<string> = new Set([
+  "mcp.max_sessions", "skills.max_files", "skills.max_file_bytes", "ui.inbox.max_items", "ui.inbox.max_bytes",
+  "ui.inbox.max_backoff_ms", "ui.inbox.min_start_ms", "ui.inbox.work_ms", "ui.plan_ms", "ui.undo_ms",
+]);
+
 interface SettingUpdate {
+  settingsWarning?: string;
+  compatibilityWarning?: string;
   key: string;
   current: ResolvedSetting;
   proposed: ResolvedSetting;
@@ -206,16 +213,31 @@ function prepareSettingUpdate(ctx: SettingsContext, key: string, raw: string) {
   const value = checked(def, numeric ? Number(raw) : raw, retry);
   const home = new Map(snapshot.home).set(key, value);
   checkRelations(home, retry);
-  const before = Object.fromEntries(snapshot.home), next = Object.fromEntries(home);
+  const before = Object.fromEntries([...unknownSettings(snapshot.home), ...snapshot.home]);
+  const next = { ...before, [key]: value };
+  // Key sorting in writeProfileJSON preserves byte length. Its trailing newline counts too.
+  const serialized = JSON.stringify(next, (_, item) => {
+    // JSON.parse accepts exponents that overflow to Infinity, which would serialize as null.
+    if (typeof item === "number" && !Number.isFinite(item))
+      throw new Error("A number in settings.json cannot be preserved. Check its exponent and rerun amem config set without --confirm.");
+    return item;
+  });
+  if (Buffer.byteLength(serialized) + 1 > MAX_CONFIG_BYTES)
+    throw new Error(`The updated settings.json would exceed ${MAX_CONFIG_BYTES} bytes. Shorten the file and rerun amem config set without --confirm.`);
   const current = resolveWith(key, bound, snapshot);
   const proposed = resolveWith(key, bound, { ...snapshot, home });
-  const fingerprint = hashJSON({ bound, revision, before, repo: Object.fromEntries(snapshot.repo), key, value, current, proposed });
+  const fingerprint = hashJSON({ bound, revision, before, repo: Object.fromEntries([...unknownSettings(snapshot.repo), ...snapshot.repo]), key, value, current, proposed });
   const preview: SettingUpdate = { key, current, proposed, value, fingerprint };
-  return { preview, path: snapshot.homePath, next };
+  return { preview, path: snapshot.homePath, next, snapshot };
 }
 
-export function previewSettingUpdate(ctx: SettingsContext, key: string, raw: string): SettingUpdate {
-  return prepareSettingUpdate(ctx, key, raw).preview;
+export function previewSettingUpdate(ctx: SettingsContext, key: string, raw: string, includeNames = false): SettingUpdate {
+  const { preview, snapshot } = prepareSettingUpdate(ctx, key, raw);
+  const warning = ignoredSettingsWarning([snapshot.home, snapshot.repo], includeNames);
+  if (warning) preview.settingsWarning = warning;
+  if (AFTER_066.has(key))
+    preview.compatibilityWarning = `amem 0.66.0 refuses a settings.json containing ${key}. Upgrade every amem sharing this memory home first.`;
+  return preview;
 }
 
 export async function applySettingUpdate(ctx: SettingsContext, key: string, raw: string, fingerprint: string,
@@ -243,12 +265,14 @@ export interface SettingReportRow {
   key: string; family: string; unit: string; value: number | null; source: SettingSource;
   default: number | null; min: number; max: number; scope: SettingScope; group: "A" | "B";
 }
-export interface SettingsReport { settings: SettingReportRow[]; fixed: FixedValue[]; files: { home: string; repository: string | null } }
+export interface SettingsReport { settingsWarning?: string; settings: SettingReportRow[]; fixed: FixedValue[]; files: { home: string; repository: string | null } }
 
 /** Every registry key with its effective value, source, range and scope, plus the fixed (group C) values. Backs `amem config show`. */
-export function settingsReport(ctx: SettingsContext): SettingsReport {
+export function settingsReport(ctx: SettingsContext, includeNames = false): SettingsReport {
   const snapshot = loadSettings(ctx.base, ctx.repoRoot);
+  const settingsWarning = ignoredSettingsWarning([snapshot.home, snapshot.repo], includeNames);
   return {
+    ...(settingsWarning && { settingsWarning }),
     settings: SETTINGS.map(def => {
       const { value, source } = resolveWith(def.key, ctx, snapshot);
       return { key: def.key, family: def.family, unit: def.unit, value, source, default: def.default, min: def.min, max: def.max, scope: def.scope, group: def.group };
@@ -263,6 +287,7 @@ export function settingsRepoRoot(cwd: string): string | undefined { return repoC
 
 export function settingsReportText(report: SettingsReport): string {
   const lines = [`settings: ${report.files.home}${report.files.repository ? ` (repository: ${report.files.repository})` : ""}`, ""];
+  if (report.settingsWarning) lines.push(report.settingsWarning, "");
   let family = "";
   for (const row of report.settings) {
     if (row.family !== family) { family = row.family; lines.push(`${family}:`); }

@@ -162,7 +162,7 @@ test("#1129 D12: review decide refuses an invalid repository settings file befor
   const id = f.candidates.put({ project, kind: "memory", text: "cited turn" } as CandidateInput, "public", { session: SESSION });
   const shownAt = () => { const db = new Database(join(f.candidates.dir, "candidates.db"), { readonly: true }); try { return (db.query("SELECT shown_at FROM candidates WHERE id = ?").get(id) as { shown_at: number | null }).shown_at; } finally { db.close(); } };
   mkdirSync(join(f.root, ".amem")); const settings = join(f.root, ".amem", "settings.json");
-  writeFileSync(settings, JSON.stringify({ "capture.max_excerpt": 5, unknown: 1 }));
+  writeFileSync(settings, JSON.stringify({ "capture.max_excerpt": 0 }));
   for (const argv of [["review", "decide", id, "accept"], ["review", "decide", id, "accept", "--json"]]) await expect(runCli(argv, ctx)).rejects.toThrow("settings.json");
   expect(shownAt()).toBeNull();
   writeFileSync(settings, JSON.stringify({ "capture.max_excerpt": 5 })); mkdirSync(join(shard, "config.json")); // the read-only open refuses this shard
@@ -180,7 +180,7 @@ test("#1163: a refused review decide preview leaves the candidate queue unpruned
   const db = new Database(join(f.candidates.dir, "candidates.db")); cleanup.push(() => db.close());
   db.run("UPDATE candidates SET at = ? WHERE id = ?", [Date.now() - 90 * 86400_000, decided]);
   const ids = () => (db.query("SELECT id FROM candidates ORDER BY id").all() as { id: string }[]).map(row => row.id);
-  mkdirSync(join(f.root, ".amem")); const settings = join(f.root, ".amem", "settings.json"); writeFileSync(settings, JSON.stringify({ unknown: 1 }));
+  mkdirSync(join(f.root, ".amem")); const settings = join(f.root, ".amem", "settings.json"); writeFileSync(settings, JSON.stringify({ "capture.max_excerpt": 0 }));
   await expect(runCli(["review", "decide", live, "accept"], ctx)).rejects.toThrow("settings.json");
   expect(ids()).toEqual([live, decided].sort());
   // `review list` and `review show` read no repository limits, so they go on as before.

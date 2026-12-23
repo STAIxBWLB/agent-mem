@@ -62,6 +62,14 @@ test("the fixed unsettled horizon expires a short note after 180 days", () => {
   expect(s.get(id)).toBeUndefined();
 });
 
+test("D14 a misspelled goal lease key leaves the built-in four-hour lease in effect", () => {
+  const clock = { t: Date.parse("2026-10-01T00:00:00Z") };
+  const s = store(temp("goal-lease-typo"), clock);
+  const id = s.goal({ project: "work/app", scope: "project", title: "claim", milestones: [], dependsOn: [], actor: "person" });
+  writeFileSync(join(s.profile.home, "settings.json"), JSON.stringify({ "goal.leas_ms": 60_000 }));
+  expect(s.take(id, "person")).toEqual({ ok: true, until: new Date(clock.t + 4 * 3_600_000).toISOString() });
+});
+
 test("machine goal lease applies to new claims without changing an existing deadline", () => {
   const clock = { t: Date.parse("2026-10-01T00:00:00Z") };
   const s = store(temp("goal-lease-settings"), clock);
@@ -78,7 +86,6 @@ test("machine goal lease applies to new claims without changing an existing dead
   const segment = join(base, "log", `${s.machine.id}.jsonl`);
   const before = readFileSync(segment, "utf8");
   for (const invalid of [
-    { "goal.leas_ms": 60_000 },
     { "goal.lease_ms": 59_999 },
     { "goal.lease_ms": 60_000, "decay.days": 0 },
     { "goal.lease_ms": 60_000, "capture.tool_retention_days": 80 },
