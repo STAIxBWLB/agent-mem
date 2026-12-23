@@ -1,0 +1,158 @@
+import { hashJSON } from "./generation.ts";
+import type { View } from "./store.ts";
+import type { VaultCandidatesAll } from "./cross-project.ts";
+import { resolveSelection, shownPrefixes } from "./vault-selection.ts";
+import { expireVaultPlans, saveVaultPlan, vaultPlanExpiry, type VaultPlanValues } from "./vault-plan-store.ts";
+import { VaultPromoteRefusal, type VmemClient, type VmemIssue, type VmemPreview, type VmemVault } from "./vmem-client.ts";
+
+/** #1165 T2: select screened candidates and preview them through vmem. This module writes one private plan record and nothing else. */
+export const VAULT_PLAN_MAX_ITEMS = 20;
+export const VAULT_PLAN_BUDGET_MS = 120_000;
+const MAX_TOPICS = 20;
+
+export type VaultItemState = "ready" | "already-linked" | "needs-choice" | "refused";
+export interface VaultPlanItem {
+  id: string; prefix: string; project: string; kind: string; title: string | null; state: VaultItemState; values: VaultPlanValues;
+  action: "create" | "link"; path: string | null; text: string | null; issues: VmemIssue[]; possibleDuplicates: string[]; choices: string[]; conflictsWith: string[];
+}
+export interface VaultValueProblem { value: string; items: string[]; message: string; choices?: string[]; source?: string }
+export interface VaultRow { id: string; writable: boolean; domains: string[]; registry: string | null }
+export interface VaultListing {
+  state: "select"; vmemVersion: string; candidates: { id: string; prefix: string; project: string; kind: string; title: string | null; at: string }[];
+  skipped?: VaultCandidatesAll["skipped"]; vaults: VaultRow[];
+  suggested: { vault: string; source: string; topics: string[] | null } | null;
+}
+export interface VaultPlanReport {
+  state: "ready" | "not-ready"; planId: string | null; expiresAt: string | null; vmemVersion: string; vault: VaultRow | null;
+  /** vmem 0.26.2 does not check a log project at preview. */
+  logProject: "unverified"; problems: VaultValueProblem[]; items: VaultPlanItem[];
+}
+export interface VaultPlanRequest { select: string; vault?: string; domain?: string; topics?: string; logProject?: string; items: readonly string[] }
+
+const row = (vault: VmemVault): VaultRow => ({ id: vault.id, writable: vault.write !== "none", domains: vault.domains, registry: vault.registry });
+const usage = (message: string): never => { throw new VaultPromoteRefusal(message, 2); };
+/** Values become vmem arguments, so none may look like an option. */
+function plain(value: string, option: string, max = 512): string {
+  const text = value.trim();
+  return text && text.length <= max && !text.startsWith("-") && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text) ? text : usage(`${option} takes a plain value of at most ${max} characters that does not start with "-".`);
+}
+const topicList = (value: string, option: string): string[] => {
+  const topics = [...new Set(value.split(",").map(item => item.trim()).filter(Boolean))].map(item => plain(item, option, 200));
+  return topics.length && topics.length <= MAX_TOPICS ? topics : usage(`${option} takes 1 to ${MAX_TOPICS} topic notes, separated by commas.`);
+};
+const logProjectOf = (value: string, option: string): string =>
+  value === "-" || /^[a-z0-9][a-z0-9-]{0,63}$/.test(value) ? value : usage(`${option} takes a project ID from the vault's registry (lower-case letters, digits and hyphens), or - for no project.`);
+
+function overridesOf(entries: readonly string[], selected: readonly View[]): Map<string, VaultPlanValues & { create?: true }> {
+  const out = new Map<string, VaultPlanValues & { create?: true }>();
+  for (const entry of entries) {
+    const match = /^((?:mem:)?[A-Fa-f0-9]{6,32}):([a-z-]+)=(.+)$/.exec(entry);
+    if (!match) return usage("--item takes <id or prefix>:<key>=<value>, with key domain, topics, type, stem, log-project or action.");
+    const found = resolveSelection([match[1]!], selected);
+    if ("refusal" in found) return usage(`--item must name one note given in --select. ${found.refusal}`);
+    const id = found.selected[0]!.id, values = out.get(id) ?? {}, key = match[2]!, value = match[3]!, option = `--item ${key}`;
+    if (key === "domain") values.domain = plain(value, option, 200);
+    else if (key === "topics") values.topics = topicList(value, option);
+    else if (key === "type") values.type = plain(value, option, 100);
+    else if (key === "stem") values.stem = plain(value, option, 200);
+    else if (key === "log-project") values.logProject = logProjectOf(value.trim(), option);
+    else if (key === "action" && value === "create") { values.create = true; delete values.linkTo; }
+    else if (key === "action" && value.startsWith("link:")) { values.linkTo = plain(value.slice(5), option); delete values.create; }
+    else return usage("--item keys are domain, topics, type, stem, log-project and action. action takes create or link:<note>.");
+    out.set(id, values);
+  }
+  return out;
+}
+
+export function vaultListing(candidates: readonly View[], client: VmemClient, vaultId?: string, skipped?: VaultCandidatesAll["skipped"]): VaultListing {
+  const vaults = client.vaults(), writable = vaults.filter(vault => vault.write !== "none");
+  if (vaultId !== undefined && !writable.some(vault => vault.id === vaultId)) usage(`--vault must name a registered vault that accepts writes: ${writable.map(vault => vault.id).join(", ") || "none is registered"}.`);
+  const chosen = vaultId ?? (writable.length === 1 ? writable[0]!.id : undefined), prefixes = shownPrefixes(candidates.map(view => view.id));
+  return { state: "select", vmemVersion: client.version,
+    candidates: candidates.map(view => ({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, at: view.at })),
+    ...(skipped?.length ? { skipped } : {}), vaults: vaults.map(row),
+    suggested: chosen === undefined ? null : { vault: chosen, source: vaultId !== undefined ? "--vault" : "the only registered vault that accepts writes", topics: client.topicNotes(chosen) ?? null } };
+}
+
+const fold = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[-_\s]+/g, " ").trim();
+const heading = (preview: VmemPreview, view: View) => /^# (.+)$/m.exec(preview.text ?? "")?.[1] ?? view.title ?? "";
+/** Everything a confirm would write or rely on, for one item. vmem's own fingerprint covers every note in the vault, so it is not kept. */
+export const vaultContentDigest = (preview: VmemPreview): string => hashJSON({ action: preview.action, path: preview.path, text: preview.text, issues: preview.issues,
+  possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, linked: preview.linked, alreadyLinked: preview.alreadyLinked, targetHash: preview.targetHash });
+
+function stateOf(preview: VmemPreview, chosen: boolean): VaultItemState {
+  if (preview.ok && preview.alreadyLinked) return "already-linked";
+  const errors = preview.issues.filter(issue => issue.severity === "error");
+  if (!preview.ok) return !chosen && errors.length > 0 && errors.every(issue => issue.code === "V08") ? "needs-choice" : "refused";
+  // A note already promoted from this entry is offered as link only; there is nothing to choose.
+  const open = preview.possibleDuplicates.length > 0 || preview.issues.some(issue => issue.code === "V08") || preview.choices.some(choice => choice.startsWith("link-existing "));
+  return preview.action === "create" && open && !chosen ? "needs-choice" : "ready";
+}
+
+export function buildVaultPlan(base: string, request: VaultPlanRequest, candidates: readonly View[], client: VmemClient, options: { now: number; remaining: () => number; admit?: (report: VaultPlanReport) => void }): VaultPlanReport {
+  const tokens = request.select.split(",").map(token => token.trim()).filter(Boolean);
+  if (!tokens.length) usage("--select takes one or more note IDs or prefixes, separated by commas.");
+  const found = resolveSelection(tokens, candidates);
+  if ("refusal" in found) return usage(found.refusal);
+  const selected = found.selected;
+  if (selected.length > VAULT_PLAN_MAX_ITEMS) usage(`One plan takes at most ${VAULT_PLAN_MAX_ITEMS} notes; ${selected.length} were selected. Select fewer with --select.`);
+  const overrides = overridesOf(request.items, selected), prefixes = shownPrefixes(candidates.map(view => view.id));
+  const shared: VaultPlanValues = {
+    ...(request.domain === undefined ? {} : { domain: plain(request.domain, "--domain", 200) }), ...(request.topics === undefined ? {} : { topics: topicList(request.topics, "--topics") }),
+    ...(request.logProject === undefined ? {} : { logProject: logProjectOf(request.logProject, "--log-project") }) };
+  const chosenValues = new Map(selected.map(view => {
+    const { create, ...own } = overrides.get(view.id) ?? {};
+    // A link to an existing note writes no note and no log event, so the shared create values do not apply to it.
+    return [view.id, { values: own.linkTo === undefined ? { ...shared, ...own } : { linkTo: own.linkTo }, chosen: create === true || own.linkTo !== undefined }];
+  }));
+
+  const vaults = client.vaults(), writable = vaults.filter(vault => vault.write !== "none"), vault = vaults.find(entry => entry.id === request.vault);
+  const report: VaultPlanReport = { state: "not-ready", planId: null, expiresAt: null, vmemVersion: client.version, vault: vault ? row(vault) : null, logProject: "unverified", problems: [], items: [] };
+  const all = selected.map(view => view.id);
+  if (!vault || vault.write === "none") {
+    report.problems.push({ value: "--vault", items: all, message: request.vault === undefined ? "missing" : vault ? "this vault does not accept writes" : "not a registered vault",
+      choices: writable.map(entry => entry.id), source: "vmem vaults list" });
+    return report;
+  }
+  const topics = client.topicNotes(vault.id), creates = all.filter(id => chosenValues.get(id)!.values.linkTo === undefined);
+  const values = (id: string) => chosenValues.get(id)!.values;
+  const problem = (value: string, items: string[], message: string, choices?: string[], source?: string) => { if (items.length) report.problems.push({ value, items, message, ...(choices ? { choices } : {}), ...(source ? { source } : {}) }); };
+  problem("--domain", creates.filter(id => values(id).domain === undefined), "missing", vault.domains, "the vault's domains");
+  problem("--domain", creates.filter(id => values(id).domain !== undefined && !vault.domains.includes(values(id).domain!)), "not a domain of this vault", vault.domains, "the vault's domains");
+  const topicSource = topics ? "the vault's topic (moc) notes" : "vmem could not list the topic notes; name an existing moc note";
+  problem("--topics", creates.filter(id => values(id).topics === undefined), "missing", topics, topicSource);
+  if (topics) problem("--topics", creates.filter(id => values(id).topics?.some(topic => !topics.includes(topic))), "not a topic note of this vault", topics, topicSource);
+  problem("--log-project", creates.filter(id => values(id).logProject === undefined), `missing; vmem cannot list the choices, so ${vault.registry ? `take a project ID from ${vault.registry}` : "this vault has no registry file"}, or use - for no project`);
+  if (report.problems.length) return report;
+
+  const digests = new Map<string, string>(), previews = new Map<string, VmemPreview>();
+  for (const view of selected) {
+    const outOfTime = () => new VaultPromoteRefusal(`The preview reached its ${VAULT_PLAN_BUDGET_MS / 1000}-second limit after ${report.items.length} of ${selected.length} notes. No plan was saved. Select fewer notes with amem vault-promote --select.`);
+    if (options.remaining() <= 0) throw outOfTime();
+    const { values: own, chosen } = chosenValues.get(view.id)!;
+    let preview: VmemPreview;
+    try { preview = client.preview({ id: view.id, project: view.project, vault: vault.id, ...own }); }
+    catch (error) { if (options.remaining() <= 0) throw outOfTime(); throw error; }
+    previews.set(view.id, preview); digests.set(view.id, vaultContentDigest(preview));
+    report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: stateOf(preview, chosen), values: own,
+      action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
+  }
+  // vmem previews one note at a time, so two new notes with one path or title both look clean to it.
+  const open = report.items.filter(item => item.state !== "already-linked");
+  for (const a of open) for (const b of open) {
+    if (a === b) continue;
+    const samePath = a.path !== null && b.path !== null && a.path.normalize("NFC").toLowerCase() === b.path.normalize("NFC").toLowerCase();
+    const title = (item: VaultPlanItem) => fold(heading(previews.get(item.id)!, selected.find(view => view.id === item.id)!));
+    if (samePath || a.action === "create" && b.action === "create" && title(a) !== "" && title(a) === title(b)) a.conflictsWith.push(b.id);
+  }
+  for (const item of open) if (item.conflictsWith.length && item.state === "ready") item.state = "needs-choice";
+  if (report.items.some(item => item.state !== "ready" && item.state !== "already-linked")) { options.admit?.(report); return report; }
+
+  report.state = "ready"; report.expiresAt = new Date(vaultPlanExpiry(options.now)).toISOString();
+  options.admit?.(report); // a policy that withholds the output must leave no plan behind
+  expireVaultPlans(base, options.now);
+  report.planId = saveVaultPlan(base, { createdAt: new Date(options.now).toISOString(), expiresAt: report.expiresAt, vmemVersion: client.version,
+    vault: { id: vault.id, rootDigest: hashJSON(vault.path), policyDigest: hashJSON(vault.policyDigestInput) },
+    items: report.items.map(item => ({ id: item.id, project: item.project, values: item.values, state: item.state as "ready" | "already-linked", action: item.action, contentDigest: digests.get(item.id)! })) });
+  return report;
+}

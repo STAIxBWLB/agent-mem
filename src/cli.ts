@@ -7,7 +7,7 @@ import { assertFormatFloor, compiledPackageVersion } from "./memory/formats.ts";
 import { placementRuntimeRefusal, readPlacementRuntimeMarkers } from "./memory/sync-placement-guard.ts";
 import { readActivePlacementBinding } from "./memory/sync-placement-active.ts";
 import { activatePublicPruneView } from "./memory/public-prune-activation.ts";
-import { AgentReadAmbiguous, AgentReadFailure, AgentUsageError, agentCliRead } from "./cli-agent-reads.ts";
+import { AgentReadAmbiguous, AgentReadFailure, AgentUsageError, agentCliRead, agentVaultCandidates } from "./cli-agent-reads.ts";
 import { cliAttribution, withCliAttribution } from "./memory/cli-attribution.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Writable } from "node:stream";
@@ -27,6 +27,7 @@ import { MCP_SESSION_ENV, mcpSessionOptions, stdioMcpSessionOptions } from "./mc
 import { createStandalonePolicy, screenDoctorRead } from "./memory/policy.ts";
 import { configuredPolicy, configuredPolicyOptions, loadAmemConfig, policyVersionReader, repoConfigRoot } from "./memory/config.ts";
 import { deterministicRowScreen } from "./memory/sync-screen.ts";
+import { VaultPromoteRefusal } from "./memory/vmem-client.ts";
 import { vaultCandidates, vaultCandidatesText, vaultCandidatesAllText } from "./memory/vault.ts";
 import type { IngestKind, IngestReceipt } from "./ingest.ts";
 import { KIMI_DISCOVERY_HINTS, kimiRetry } from "./memory/kimi-ingest.ts";
@@ -580,6 +581,12 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // #1048: a NoTransitionRefusal follows a state lookup in projectTransition, unlike the argv-word usage errors above; it names no
     // path, key or row, and its exit code is the command's documented outcome, so a marked session keeps both.
     if (marked && error instanceof NoTransitionRefusal) throw error;
+    // #1165: a vault-promote refusal can quote vmem or a candidate title, so a marked session sees it only when the policy admits it.
+    if (marked && error instanceof VaultPromoteRefusal) {
+      let readable = false;
+      try { readable = configuredPolicy(memoryHome(), context.cwd ?? process.cwd()).screenStandalone(error.message); } catch { /* Withhold if policy is unavailable. */ }
+      throw readable ? error : new ReadPolicyWithheld();
+    }
     // #1129: configured defaults are read before the marked read itself; the client text names file, key and range, never a value.
     if (marked && error instanceof MemorySettingsError) throw new AgentReadFailure(error.clientText);
     if (marked && error instanceof RemoteRealmRefusal) throw error;
@@ -1941,6 +1948,37 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const result = await vaultCandidatesAll(memoryHome(), { policy: policyOf(), ...(options["--project"] !== undefined ? { project: resolveAlias(memoryHome(), String(options["--project"])) } : {}), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) });
     if (result.skipped) administrative(result.skipped);
     return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesAllText(result, outputStyle(context, options)), reports.vaultReportText(result.projects, result.crossedProjects, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }, result.skipped));
+  }
+  if (sub === "vault-promote") {
+    const { buildVaultPlan, vaultListing, VAULT_PLAN_BUDGET_MS } = await import("./memory/vault-promote.ts"), { openVmem } = await import("./memory/vmem-client.ts");
+    const { vaultListingText, vaultPlanText } = await import("./memory/vault-promote-text.ts");
+    const select = options["--select"], named = options["--project"], base = memoryHome();
+    if (options["--all-projects"] === true && (named !== undefined || select !== undefined)) throw new CommandUsageError("--all-projects only lists candidates; use --project <key> with --select");
+    if (select === undefined && ["--domain", "--topics", "--log-project", "--item"].some(key => options[key] !== undefined)) throw new CommandUsageError("--domain, --topics, --log-project and --item need --select");
+    if (actor === "agent" && (named !== undefined || options["--all-projects"] === true)) throw new AgentUsageError("agent-marked vault-promote reads only this project's candidates; run it from the project's directory.");
+    let candidates: Awaited<ReturnType<typeof vaultCandidates>>, skipped: Awaited<ReturnType<typeof vaultCandidatesAll>>["skipped"];
+    if (actor === "agent") candidates = await agentVaultCandidates(context);
+    else if (named !== undefined || options["--all-projects"] === true) {
+      const found = await vaultCandidatesAll(base, { policy: policyOf(), limit: 200, ...(named !== undefined ? { project: resolveAlias(base, String(named)) } : {}) });
+      candidates = found.projects.flatMap(group => group.candidates); skipped = found.skipped;
+    } else {
+      const project = boundProject(); assertProjectActive(base, project);
+      const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: newReadDeadline(base) });
+      try { candidates = store ? await vaultCandidates(store, { project, policy: policyOf(), limit: 200 }) : []; } finally { store?.close(); }
+    }
+    const started = performance.now(), remaining = () => VAULT_PLAN_BUDGET_MS - (performance.now() - started);
+    const client = openVmem(base, { env: { ...process.env, ...context.env }, remaining }), layout = { columns: reportWidth(context) ?? 80 }, value = (key: string) => options[key] === undefined ? undefined : String(options[key]);
+    if (select === undefined) {
+      const listing = vaultListing(candidates, client, value("--vault"), skipped);
+      administrative(listing);
+      return options["--json"] ? JSON.stringify(listing, null, 2) : vaultListingText(listing, outputStyle(context, options), layout);
+    }
+    const vault = value("--vault"), domain = value("--domain"), topics = value("--topics"), logProject = value("--log-project");
+    const plan = buildVaultPlan(base, { select: String(select), items: repeated(argv, "--item"), ...(vault === undefined ? {} : { vault }), ...(domain === undefined ? {} : { domain }),
+      ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) }, candidates, client, { now: (context.now ?? Date.now)(), remaining, admit: administrative });
+    administrative(plan);
+    if (plan.state !== "ready") context.onExitCode?.(EXIT.fail);
+    return options["--json"] ? JSON.stringify(plan, null, 2) : vaultPlanText(plan, outputStyle(context, options), layout);
   }
   if (sub === "vault-candidates") {
     const project = boundProject(), base = memoryHome();

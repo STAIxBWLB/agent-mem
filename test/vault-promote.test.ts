@@ -1,0 +1,202 @@
+import { afterEach, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
+import { migrateShards } from "../src/memory/shard-migration.ts";
+import { MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
+import { createStandalonePolicy } from "../src/memory/policy.ts";
+import { recordVaultLink, vaultCandidates } from "../src/memory/vault.ts";
+import { buildVaultPlan, vaultContentDigest } from "../src/memory/vault-promote.ts";
+import { readVaultPlan, vaultPlanExpiry } from "../src/memory/vault-plan-store.ts";
+import { openVmem } from "../src/memory/vmem-client.ts";
+import type { FakeVmem } from "./fixtures/fake-vmem.ts";
+
+const cleanup: (() => void)[] = [], prior = process.env.AMEM_HOME;
+afterEach(() => { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; for (const fn of cleanup.splice(0).reverse()) fn(); });
+const GOOD = ["--vault", "example", "--domain", "research", "--topics", "pipelines", "--log-project", "data-tools"];
+const NOON = new Date(2026, 11, 23, 12).getTime();
+
+async function rig(config: FakeVmem = {}, texts = ["First durable lesson about exports.", "Second durable lesson about queues.", "Third durable lesson about cursors."]) {
+  const root = mkdtempSync(join(tmpdir(), "amem-vault-promote-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const base = join(root, "memory"), cwd = join(root, "repo"), bin = join(root, "bin"), vmemHome = join(root, "vmem");
+  for (const dir of [cwd, bin, vmemHome]) mkdirSync(dir);
+  const project = memoryProjectKey(cwd);
+  new MemoryStore({ home: root, screen: () => "keep" }).close();
+  await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
+  const store = openShardStore({ memoryDir: base, project, screen: () => "promote" });
+  const add = (text: string, extra: Partial<NoteInput> = {}) => store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", title: text.replace(/\.$/, ""), text, about: [], ...extra });
+  const ids = texts.map(text => add(text)); cleanup.push(() => store.close());
+  writeFileSync(join(bin, "vmem"), `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fixtures/fake-vmem.ts")}" "$@"\n`); chmodSync(join(bin, "vmem"), 0o755);
+  const configure = (next: FakeVmem) => writeFileSync(join(vmemHome, "fake.json"), JSON.stringify(next));
+  configure({ titles: Object.fromEntries(ids.map((id, i) => [id, texts[i]!.replace(/\.$/, "")])), ...config });
+  process.env.AMEM_HOME = base;
+  const env: Record<string, string> = { PATH: `${bin}:/usr/bin:/bin`, VMEM_HOME: vmemHome, HOME: root, SECRET_FOR_TEST: "not-for-vmem" };
+  let exit = 0;
+  const run = async (args: string[], marked = false, now = NOON) => { exit = 0; return runCli(["vault-promote", ...args], { cwd, env: marked ? { ...env, CODEX_THREAD_ID: "fixture" } : env, stdinTTY: false, now: () => now, onExitCode: code => { exit = code; } }); };
+  const plans = () => existsSync(join(base, "vault-plans")) ? readdirSync(join(base, "vault-plans")) : [];
+  const calls = () => existsSync(join(vmemHome, "calls.jsonl")) ? readFileSync(join(vmemHome, "calls.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { args: string[]; env: Record<string, string> }) : [];
+  return { root, base, cwd, project, store, add, ids, env, configure, run, plans, calls, exit: () => exit };
+}
+
+test("listing shows screened candidates, vaults and labelled suggestions, and saves nothing", async () => {
+  const f = await rig({ topics: ["pipelines", "queues"] }), listing = JSON.parse(await f.run(["--json"]));
+  expect(listing.candidates.map((row: { id: string }) => row.id).sort()).toEqual([...f.ids].sort());
+  expect(listing.candidates.every((row: { id: string; prefix: string }) => row.prefix.length >= 8 && row.id.startsWith(row.prefix))).toBe(true);
+  expect(listing.vaults).toEqual([{ id: "example", writable: true, domains: ["research", "projects"], registry: "/fixture/registry.yaml" }]);
+  expect(listing.suggested).toEqual({ vault: "example", source: "the only registered vault that accepts writes", topics: ["pipelines", "queues"] });
+  expect(f.plans()).toEqual([]);
+  const text = await f.run([]);
+  expect(text).toContain("suggestions are never");
+}, 30_000);
+
+test("AC1, AC2, AC11: prefixes give one saved plan without a write command, and text and JSON agree", async () => {
+  const f = await rig(), select = f.ids.map(id => id.slice(0, 8)).join(",");
+  const plan = JSON.parse(await f.run(["--select", select, ...GOOD, "--json"]));
+  expect(f.exit()).toBe(0);
+  expect([plan.state, plan.logProject, plan.items.map((item: { id: string }) => item.id)]).toEqual(["ready", "unverified", f.ids]);
+  expect(f.calls().some(call => call.args.includes("--confirm") || call.args.includes("--fingerprint"))).toBe(false);
+  expect(f.store.vaultLinks(f.project)).toEqual([]);
+  const file = join(f.base, "vault-plans", `${plan.planId}.json`), raw = readFileSync(file, "utf8"), stored = JSON.parse(raw);
+  expect(statSync(file).mode & 0o777).toBe(0o600); expect(statSync(join(f.base, "vault-plans")).mode & 0o777).toBe(0o700);
+  expect(Object.keys(stored).sort()).toEqual(["createdAt", "expiresAt", "items", "nonce", "schema", "vault", "vmemVersion"]);
+  expect(Object.keys(stored.items[0]).sort()).toEqual(["action", "contentDigest", "id", "project", "state", "values"]);
+  expect(raw).not.toMatch(/durable|lesson|notes\//i);
+  expect(readVaultPlan(f.base, plan.planId, NOON).items.map(item => item.id)).toEqual(f.ids);
+  const text = await f.run(["--select", select, ...GOOD]);
+  for (const item of plan.items) { expect(text).toContain(`${item.prefix} ${item.state}`); expect(text).toContain(item.id); }
+  expect(text).toContain("(unverified)"); expect(text).toContain("Capture retention does not"); expect(text).not.toContain("--confirm");
+}, 30_000);
+
+test("the child gets only vmem's declared environment and the memory home amem resolved", async () => {
+  const f = await rig();
+  await f.run([]);
+  const allowed = new Set(["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL"]);
+  for (const { env } of f.calls()) {
+    expect(env.AMEM_HOME).toBe(f.base);
+    // The wrapper shell and the runtime may add their own names; nothing of the caller's may pass.
+    expect(Object.keys(env).filter(key => !allowed.has(key) && !["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"].includes(key))).toEqual([]);
+  }
+}, 30_000);
+
+test("AC3: missing and invalid values are refused with their choices before any preview", async () => {
+  const f = await rig(), select = ["--select", f.ids[0]!];
+  const problems = async (args: string[]) => { const plan = JSON.parse(await f.run([...select, ...args, "--json"])); expect(f.exit()).toBe(1); expect(plan.planId).toBeNull(); return plan.problems as { value: string; message: string; choices?: string[] }[]; };
+  expect((await problems([]))[0]).toMatchObject({ value: "--vault", message: "missing", choices: ["example"] });
+  expect((await problems(["--vault", "other"]))[0]).toMatchObject({ value: "--vault", message: "not a registered vault", choices: ["example"] });
+  const missing = await problems(["--vault", "example"]);
+  expect(missing.map(row => [row.value, row.choices])).toEqual([["--domain", ["research", "projects"]], ["--topics", ["pipelines"]], ["--log-project", undefined]]);
+  expect(missing[2]!.message).toContain("/fixture/registry.yaml"); expect(missing[2]!.message).toContain("use - for no project");
+  expect((await problems(["--vault", "example", "--domain", "nope", "--topics", "nope", "--log-project", "-"])).map(row => row.value)).toEqual(["--domain", "--topics"]);
+  expect(f.calls().some(call => call.args[0] === "promote-from-amem")).toBe(false); expect(f.plans()).toEqual([]);
+  for (const args of [["--domain=-x"], ["--log-project", "Bad Name"], ["--item", `${f.ids[0]}:topics=-x`], ["--item", `${f.ids[1]}:domain=research`], ["--item", `${f.ids[0]}:title=x`]])
+    await expect(f.run([...select, "--vault", "example", ...args])).rejects.toMatchObject({ exitCode: 2 });
+}, 30_000);
+
+test("selection refuses project names and ambiguous or unknown prefixes", async () => {
+  const { resolveSelection, shownPrefixes } = await import("../src/memory/vault-selection.ts");
+  const a = { id: "abcdef12" + "0".repeat(24), title: "A" }, b = { id: "abcdef12" + "1".repeat(24), title: "B" };
+  expect(resolveSelection(["mem:ABCDEF120"], [a, b])).toEqual({ selected: [a] });
+  const refusal = (token: string) => (resolveSelection([token], [a, b]) as { refusal: string }).refusal;
+  expect(refusal("abcdef")).toContain(a.id); expect(refusal("abcdef")).toContain(b.id);
+  expect(refusal("export-tool")).toContain("--project"); expect(refusal("123456")).toContain("No listed candidate");
+  expect([...shownPrefixes([a.id, b.id]).values()]).toEqual(["abcdef120", "abcdef121"]);
+});
+
+test("duplicates need a choice, a choice resolves them, and vmem refusals keep their codes", async () => {
+  const f = await rig(), [a, b, c] = f.ids as [string, string, string];
+  f.configure({ previews: { [a]: { possibleDuplicates: ["notes/old.md"], choices: ["create", "link-existing notes/old.md"], issues: [{ code: "V08", severity: "warning", message: "possible\u001b[31m duplicate\nline" }] },
+    [b]: { ok: false, issues: [{ code: "V04", severity: "error", message: "cannot derive an ASCII stem from the title; pass --stem" }] }, [c]: { action: "link", alreadyLinked: true, linked: "notes/c.md" } } });
+  const plan = JSON.parse(await f.run(["--select", f.ids.join(","), ...GOOD, "--json"]));
+  expect(plan.items.map((item: { state: string }) => item.state)).toEqual(["needs-choice", "refused", "already-linked"]);
+  expect(plan.items[1].issues[0].code).toBe("V04"); expect(f.plans()).toEqual([]); expect(f.exit()).toBe(1);
+  const text = await f.run(["--select", f.ids.join(","), ...GOOD]);
+  expect(text).not.toContain("\u001b[31m"); expect(text).toContain(`--item ${a.slice(0, 8)}:action=create`);
+  const chosen = JSON.parse(await f.run(["--select", `${a},${c}`, ...GOOD, "--item", `${a.slice(0, 8)}:action=create`, "--json"]));
+  expect([chosen.state, chosen.items[0].state]).toEqual(["ready", "ready"]);
+  f.configure({});
+  const linked = JSON.parse(await f.run(["--select", a, "--vault", "example", `--item=${a}:action=link:old`, "--json"]));
+  expect(linked.items[0]).toMatchObject({ state: "ready", action: "link", values: { linkTo: "old" } });
+}, 30_000);
+
+test("AC7: items that share a path or a title conflict before a plan exists", async () => {
+  const f = await rig(), [a, b] = f.ids as [string, string];
+  const same = JSON.parse(await f.run(["--select", `${a},${b}`, ...GOOD, "--item", `${a}:stem=same`, "--item", `${b}:stem=Same`, "--json"]));
+  expect(same.items.map((item: { state: string; conflictsWith: string[] }) => [item.state, item.conflictsWith])).toEqual([["needs-choice", [b]], ["needs-choice", [a]]]);
+  f.configure({ titles: { [a]: "Same Title", [b]: "same-title" } });
+  const title = JSON.parse(await f.run(["--select", `${a},${b}`, ...GOOD, "--item", `${a}:stem=one`, "--item", `${b}:stem=two`, "--json"]));
+  expect(title.items.every((item: { state: string }) => item.state === "needs-choice")).toBe(true);
+  expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("AC4, dependency 4: the content digest ignores the vault-wide fingerprint and notices everything it covers", async () => {
+  const f = await rig(), id = f.ids[0]!, client = openVmem(f.base, { env: f.env });
+  const request = { id, project: f.project, vault: "example", domain: "research", topics: ["pipelines"], logProject: "data-tools" };
+  const fingerprint = () => JSON.parse(Bun.spawnSync([join(f.root, "bin/vmem"), "promote-from-amem", "example", `mem:${id}`], { env: f.env }).stdout.toString()).fingerprint;
+  f.configure({ revision: "r1" }); const before = vaultContentDigest(client.preview(request)), first = fingerprint();
+  f.configure({ revision: "r2" }); expect(fingerprint()).not.toBe(first); expect(vaultContentDigest(client.preview(request))).toBe(before);
+  for (const change of [{ text: "# Changed\n" }, { path: "notes/other.md" }, { possibleDuplicates: ["notes/new.md"] }, { linked: "notes/x.md" }]) {
+    f.configure({ previews: { [id]: change } }); expect(vaultContentDigest(client.preview(request))).not.toBe(before);
+  }
+}, 30_000);
+
+test("AC8: a missing, old or prerelease vmem refuses with a next step while vault-candidates still works", async () => {
+  const f = await rig();
+  for (const version of ["0.26.1", "0.27.0-beta.1", "nonsense"]) { f.configure({ version }); await expect(f.run([])).rejects.toThrow(/not supported. Install vault-mem 0\.26\.2/); }
+  f.env.PATH = "relative:/usr/bin:/bin";
+  await expect(f.run([])).rejects.toThrow(/not installed or not on PATH/);
+  expect(JSON.parse(await runCli(["vault-candidates", "--json"], { cwd: f.cwd, env: f.env }))).toHaveLength(3);
+}, 30_000);
+
+test("malformed, applied, slow and oversized vmem answers are refused and save nothing", async () => {
+  const f = await rig(), id = f.ids[0]!, args = ["--select", id, ...GOOD];
+  for (const raw of [{ "vaults list": "not json" }, { "vaults list": "{}" }, { "promote-from-amem": "[]" }]) { f.configure({ raw: raw as unknown as Record<string, string> }); await expect(f.run(args)).rejects.toThrow(/vmem/); }
+  for (const change of [{ applied: true }, { id: "0".repeat(32) }, { fingerprint: "short" }, { path: 7 }, { preview: false }]) { f.configure({ previews: { [id]: change } }); await expect(f.run(args)).rejects.toThrow(/unexpected preview|unexpected note path/); }
+  f.configure({ raw: { "vaults list": "x".repeat(5 * 1024 * 1024) } }); await expect(f.run(args)).rejects.toThrow(/more output/);
+  f.configure({ sleepMs: 5000 }); expect(() => openVmem(f.base, { env: f.env, remaining: () => 200 })).toThrow(/did not answer in time/);
+  expect(f.plans()).toEqual([]);
+}, 60_000);
+
+test("the item bound and the time limit save no plan, and the limit names how far it got", async () => {
+  const f = await rig(), candidates = await vaultCandidates(f.store, { project: f.project, policy: createStandalonePolicy() }), client = openVmem(f.base, { env: f.env });
+  const request = { select: f.ids.join(","), vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [] };
+  let left = 2;
+  expect(() => buildVaultPlan(f.base, request, candidates, client, { now: NOON, remaining: () => left-- })).toThrow(/after 2 of 3 notes. No plan was saved/);
+  const many = Array.from({ length: 21 }, (_, i) => ({ ...candidates[0]!, id: i.toString(16).padStart(32, "a") }));
+  expect(() => buildVaultPlan(f.base, { ...request, select: many.map(row => row.id).join(",") }, many, client, { now: NOON, remaining: () => 1000 })).toThrow(/at most 20 notes; 21/);
+  expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("plans expire after an hour or at local midnight, refuse edits, and only expired plan files are removed", async () => {
+  const f = await rig(), late = new Date(2026, 11, 23, 23, 50).getTime();
+  expect(vaultPlanExpiry(NOON)).toBe(NOON + 3600_000); expect(vaultPlanExpiry(late)).toBe(new Date(2026, 11, 24).getTime());
+  const make = async (now: number) => JSON.parse(await f.run(["--select", f.ids[0]!, ...GOOD, "--json"], false, now)).planId as string;
+  const old = await make(NOON), dir = join(f.base, "vault-plans");
+  expect(() => readVaultPlan(f.base, old, NOON + 3600_000)).toThrow(/expired/); expect(() => readVaultPlan(f.base, "../machine", NOON)).toThrow(/No such/);
+  writeFileSync(join(dir, "keep.json"), "{}");
+  const next = await make(NOON + 3600_000);
+  expect(f.plans().sort()).toEqual(["keep.json", `${next}.json`].sort());
+  const file = join(dir, `${next}.json`); writeFileSync(file, readFileSync(file, "utf8").replace("data-tools", "other-tool"));
+  expect(() => readVaultPlan(f.base, next, NOON + 3600_000)).toThrow(/changed/);
+  chmodSync(dir, 0o755); await expect(make(NOON)).rejects.toThrow(/not a private directory/);
+}, 30_000);
+
+test("AC9: a marked session keeps the candidate screen and cannot tell unknown, withheld and linked IDs apart", async () => {
+  const f = await rig(), [open, linked] = f.ids as [string, string];
+  const withheld = f.add("Token sk-" + "a".repeat(48));
+  await recordVaultLink(f.store, linked, "notes/linked.md", { project: f.project, policy: createStandalonePolicy() });
+  const message = async (id: string) => { try { await f.run(["--select", id, ...GOOD], true); return "accepted"; } catch (error) { return (error as Error).message.replaceAll(id, "<id>"); } };
+  const unknown = await message("0".repeat(32));
+  expect(unknown).toContain("No listed candidate matches <id>");
+  expect(await message(withheld)).toBe(unknown); expect(await message(linked)).toBe(unknown);
+  for (const args of [["--project", f.project], ["--all-projects"]]) await expect(f.run(args, true)).rejects.toThrow(/only this project's candidates/);
+  const candidates = JSON.parse(await runCli(["vault-candidates", "--json"], { cwd: f.cwd, env: { ...f.env, CODEX_THREAD_ID: "fixture" } }));
+  expect(JSON.parse(await f.run(["--json"], true)).candidates.map((row: { id: string }) => row.id)).toEqual(candidates.map((row: { id: string }) => row.id));
+  expect(JSON.parse(await f.run(["--select", open, ...GOOD, "--json"], true)).state).toBe("ready");
+  // Output the policy withholds must leave no plan behind, whether vmem put it in a preview or in an error.
+  const saved = f.plans();
+  f.configure({ previews: { [open]: { text: `# T\n\nsk-${"b".repeat(48)}\n` } } });
+  await expect(f.run(["--select", open, ...GOOD], true)).rejects.toThrow(/policy_withheld/);
+  expect(f.plans()).toEqual(saved);
+}, 30_000);

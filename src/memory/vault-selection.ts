@@ -7,3 +7,35 @@ export function validateVaultSelection(options: VaultSelection): void {
     "invalid startup-bound vault selection",
   );
 }
+
+/** The shortest prefix length accepted for a candidate, and the length shown when it is unique. */
+export const MIN_ID_PREFIX = 6;
+const SHOWN_PREFIX = 8;
+
+export type SelectionResult<T> = { selected: T[] } | { refusal: string };
+/**
+ * Resolve ID prefixes only inside the caller's screened candidate list. An unknown, withheld, linked or ineligible ID gives one
+ * identical message, so a prefix never reveals a note the list does not show.
+ */
+export function resolveSelection<T extends { id: string; title: string | null }>(tokens: readonly string[], candidates: readonly T[]): SelectionResult<T> {
+  const selected = new Map<string, T>();
+  for (const token of tokens) {
+    const prefix = token.replace(/^mem:/, "").toLowerCase();
+    if (!new RegExp(`^[a-f0-9]{${MIN_ID_PREFIX},32}$`).test(prefix))
+      return { refusal: `--select takes note IDs or unique prefixes of at least ${MIN_ID_PREFIX} hex characters, separated by commas, not "${token.slice(0, 80)}". A project key goes in --project. Run amem vault-promote to list the candidates.` };
+    const matches = candidates.filter(row => row.id.startsWith(prefix));
+    if (!matches.length) return { refusal: `No listed candidate matches ${prefix}. Run amem vault-promote to list the candidates.` };
+    if (matches.length > 1) return { refusal: `${prefix} matches ${matches.length} candidates: ${matches.slice(0, 10).map(row => `${row.id} (${(row.title ?? "untitled").slice(0, 60)})`).join(", ")}. Use a longer prefix.` };
+    selected.set(matches[0]!.id, matches[0]!);
+  }
+  return { selected: [...selected.values()] };
+}
+
+/** The shortest unique prefix of at least eight characters for each listed ID. */
+export function shownPrefixes(ids: readonly string[]): Map<string, string> {
+  return new Map(ids.map(id => {
+    let length = SHOWN_PREFIX;
+    while (length < id.length && ids.some(other => other !== id && other.startsWith(id.slice(0, length)))) length++;
+    return [id, id.slice(0, length)];
+  }));
+}

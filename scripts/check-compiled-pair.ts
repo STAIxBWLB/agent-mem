@@ -16,7 +16,7 @@ const probes: Record<string, string[]> = {
 };
 export const pairCases = [
   "consolidate", "setup", "skills", "skills status", "skills remove", "skills export", "mcp", "manifest",
-  "hook", "ingest", "vault-candidates", "list", "search", "brief", "projects", "usage", "eval", "eval audit",
+  "hook", "ingest", "vault-candidates", "vault-promote", "list", "search", "brief", "projects", "usage", "eval", "eval audit",
   "eval audit sample", "eval audit score", "spool", "spool replay", "gc", "capture", "capture export",
   "capture prune", "capture compact", "capture offload", "project", "project export", "project import",
   "project archive", "project unarchive", "project forget", "project keep-separate", "show", "graph",

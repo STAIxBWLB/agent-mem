@@ -1,0 +1,79 @@
+import { Report } from "@staix/cli-output";
+import { PLAIN, singleLine, type Style } from "./style.ts";
+import type { VaultListing, VaultPlanItem, VaultPlanReport } from "./vault-promote.ts";
+
+interface RenderOptions { columns?: number }
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const frame = (s: Style, state: string, opts: RenderOptions) => new Report(opts.columns ?? 80, s.ascii, { sanitize: singleLine }).header("amem", "Vault promote", state);
+const done = (report: Report, s: Style) => report.render(s.color).join("\n");
+const choices = (values: readonly string[]) => values.length ? `${values.slice(0, 30).join(", ")}${values.length > 30 ? ` and ${values.length - 30} more (use --json)` : ""}` : "none";
+const RETENTION = "The original notes stay in amem. Capture retention does not change.";
+
+export function vaultListingText(listing: VaultListing, s: Style = PLAIN, opts: RenderOptions = {}): string {
+  const report = frame(s, plural(listing.candidates.length, "candidate"), opts);
+  if (listing.skipped?.length) {
+    report.section("Skipped projects", String(listing.skipped.length));
+    for (const row of listing.skipped) report.bullet("warn", `${row.project}: ${row.cause}. ${row.remedy}`);
+  }
+  if (listing.candidates.length) {
+    const crossed = new Set(listing.candidates.map(row => row.project)).size > 1;
+    report.section("Candidates", String(listing.candidates.length));
+    report.table([...(crossed ? ["Project"] : []), "ID", "Kind", "Date", "Title"], listing.candidates.map(row => [...(crossed ? [row.project] : []), row.prefix, row.kind, row.at.slice(0, 10), row.title ?? "(untitled)"]), crossed ? 4 : 3);
+    if (!crossed) report.note(`Project: ${listing.candidates[0]!.project}`);
+  }
+  report.section("Vaults", String(listing.vaults.length));
+  for (const vault of listing.vaults) {
+    report.bullet(vault.writable ? "ok" : "absent", `${vault.id}: ${vault.writable ? "accepts writes" : "read-only"}`);
+    report.kv([["Domains", choices(vault.domains)], ["Registry", vault.registry ?? "none"]], 4);
+  }
+  if (listing.suggested) {
+    report.section("Suggestion");
+    report.kv([["Vault", `${listing.suggested.vault} (${listing.suggested.source})`], ["Topics", listing.suggested.topics ? choices(listing.suggested.topics) : "vmem could not list them"]]);
+  }
+  if (listing.candidates.length) {
+    report.section("Next");
+    report.note("Preview the notes you choose. Give every value yourself; suggestions are never filled in:");
+    report.next("amem vault-promote --select <id>,<id> --vault <vault> --domain <domain> --topics <topic> --log-project <id>");
+    report.note("vmem cannot list or check log projects at preview. Take the ID from the vault's registry file, or use - for no project.");
+  }
+  return done(report, s);
+}
+
+const MARK = { ready: "ok", "already-linked": "absent", "needs-choice": "warn", refused: "fail" } as const;
+function itemLines(report: Report, item: VaultPlanItem): void {
+  report.bullet(MARK[item.state], `${item.prefix} ${item.state}: ${item.title ?? "(untitled)"}`);
+  const v = item.values;
+  report.kv([["ID", item.id], ["Project", item.project], ["Action", item.state === "already-linked" ? "none, already linked" : item.action === "link" ? "link an existing note" : "create a note"], ["Path", item.path ?? "none"],
+    ...(v.domain ? [["Domain", v.domain] as const] : []), ...(v.topics ? [["Topics", v.topics.join(", ")] as const] : []), ...(v.type ? [["Type", v.type] as const] : []),
+    ...(v.logProject ? [["Log project", `${v.logProject} (unverified)`] as const] : []),
+    ...(item.possibleDuplicates.length ? [["Duplicates", choices(item.possibleDuplicates)] as const] : []),
+    ...(item.conflictsWith.length ? [["Conflicts", `same path or title as ${item.conflictsWith.join(", ")}`] as const] : [])], 4);
+  for (const issue of item.issues) report.bullet(issue.severity === "error" ? "fail" : "warn", `${issue.code}: ${issue.message}`, true);
+  if (item.state === "needs-choice") report.note(item.conflictsWith.length
+    ? `Give one of them another file name with --item ${item.prefix}:stem=<name>, or leave one out. The same title needs separate plans.`
+    : `Choose with --item ${item.prefix}:action=create or --item ${item.prefix}:action=link:<note>. If the file name is taken, use --item ${item.prefix}:stem=<name>.`);
+}
+
+export function vaultPlanText(plan: VaultPlanReport, s: Style = PLAIN, opts: RenderOptions = {}): string {
+  const report = frame(s, plan.state === "ready" ? "preview ready" : "preview not ready", opts);
+  if (plan.vault) { report.section("Vault"); report.kv([["Vault", plan.vault.id], ["vmem", plan.vmemVersion], ["Registry", plan.vault.registry ?? "none"]]); }
+  if (plan.problems.length) {
+    report.section("Missing or invalid values", String(plan.problems.length));
+    for (const problem of plan.problems) {
+      report.bullet("fail", `${problem.value}: ${problem.message} (${plural(problem.items.length, "note")})`);
+      if (problem.choices) report.kv([["Choices", choices(problem.choices)], ...(problem.source ? [["Source", problem.source] as const] : [])], 4);
+    }
+  }
+  if (plan.items.length) {
+    report.section("Notes", String(plan.items.length));
+    for (const item of plan.items) itemLines(report, item);
+    if (plan.items.some(item => item.text !== null)) report.note("Use --json to read the full text of each new note.");
+    if (plan.items.some(item => item.values.logProject !== undefined)) report.note("The log project is unverified: vmem checks it only when it writes the note.");
+  }
+  report.section("Result");
+  if (plan.planId) report.kv([["Plan", plan.planId], ["Expires", plan.expiresAt]]);
+  else report.note("No plan was saved. Correct the values above and preview again.");
+  report.note("Nothing was written to the vault, its log or the vault links.");
+  report.note(RETENTION);
+  return done(report, s);
+}
