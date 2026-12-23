@@ -23,7 +23,7 @@ import { capacityReport } from "../memory/capacity.ts";
 import { readCaptureConfigFile } from "../memory/capture.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "../memory/capture-windows.ts";
 import { withSettingsScope } from "../memory/settings-scope.ts";
-import { decayDays, machineSettings, MemorySettingsError, strictAuthoredFloorDays } from "../memory/settings-file.ts";
+import { decayDays, machineSettings, MemorySettingsError, settingRangeText, strictAuthoredFloorDays } from "../memory/settings-file.ts";
 import { UI_PLAN_MS, UI_UNDO_MS } from "../memory/settings-ui-defaults.ts";
 import { type CatalogScanOptions, catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { strictSettings } from "../memory/wait-settings.ts";
@@ -65,7 +65,7 @@ const VERSION = (JSON.parse(asset("../../package.json")) as { version: string })
 /** agent-mem#143: actions from the console are the person's; the console is never an agent session's surface. */
 const ACTOR = "person" as const;
 const PLAN_MAX = 16;
-const ACTIONS = ["accept", "reject", "edit_accept", "accept_undo", "reject_undo", "gc", "capacity_apply", "project_forget", "decay_apply", "prune"];
+const ACTIONS = ["accept", "reject", "edit_accept", "accept_undo", "reject_undo", "gc", "capacity_apply", "config_set", "project_forget", "decay_apply", "prune"];
 const str = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v : undefined;
 const sha = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0]!;
@@ -105,6 +105,7 @@ export const plugin = {
       { id: "work", title: "Work lists", order: 5 },
       { id: "goals", title: "Goals", order: 6 },
       { id: "capacity", title: "Capacity", order: 7, maxAgeMs: 15_000 },
+      { id: "settings", title: "Settings", order: 8 },
     ],
     commands: [
       { id: "gc", title: "Evict expired capture rows", hint: "amem gc", action: "gc" },
@@ -387,6 +388,47 @@ export const plugin = {
       return key;
     }
     async function destructive(input: Args): Promise<ActionResult> {
+      if (input.action === "config_set") {
+        const { previewSettingUpdate, applySettingUpdate, settingsPath } = await import("../memory/settings.ts");
+        const { settingDef } = await import("../memory/settings-registry.ts");
+        const key = str(input.key);
+        if (!key || !settingDef(key)) return { ok: false, error: "Unknown or read-only setting. Run amem config show to list editable keys." };
+        const raw = typeof input.value === "string" ? input.value.trim() : "";
+        const fingerprint = str(input.fingerprint);
+        const range = `${key} requires ${settingRangeText(key)}.`;
+        const file = settingsPath(base);
+        const preview = async (request: Args) => {
+          const update = previewSettingUpdate({ base }, key, raw);
+          const p = policy();
+          if (!await p.screen(update)) return refusal(update, p);
+          const { current, proposed, value, fingerprint } = update;
+          return gate(request, fingerprint, {
+            verb: "Save setting", changes: [{ op: existsSync(file) ? "modify" : "create", target: "settings.json" }],
+            preview: [`Write ${key} to settings.json with value ${value}`,
+              `Current effective value is ${current.value ?? "unset"} (${current.source})`,
+              `Effective value after saving is ${proposed.value} (${proposed.source})`],
+          });
+        };
+        try {
+          const blocked = await preview({ confirmed: input.confirmed, fingerprint });
+          if (blocked) return blocked;
+          const saved = await applySettingUpdate({ base }, key, raw, fingerprint!, update => {
+            // The locked preflight is synchronous. Recheck machine policy after the awaited preview.
+            if (!policy().screenStandalone(update)) throw Error("Privacy policy changed. Run amem config show and preview again.");
+          });
+          return { ok: true, message: `Saved ${key} = ${saved.value} in settings.json. Running servers may need a restart.` };
+        } catch (error) {
+          if (error instanceof MemorySettingsError) return { ok: false, error: error.clientText };
+          if (errorText(error).startsWith("settings preview changed")) {
+            // An edit landed after the preview, during the awaited screen or lock acquisition.
+            return await withSettingsScope(() => preview({}), true) ?? { ok: false, error: range };
+          }
+          const detail = errorText(error);
+          // Invalid input can contain arbitrary text. Only echo the registry key and bounds in that case.
+          if (detail.startsWith(`${key} is `)) return { ok: false, error: range };
+          return { ok: false, error: policy().screenStandalone(detail) ? detail : range };
+        }
+      }
       if (!existsSync(base)) return { ok: false, error: "no memory home yet" };
       switch (input.action) {
         case "gc": {
@@ -495,6 +537,12 @@ export const plugin = {
       // #525: every payload that lists projects carries the class of the ones whose memory panels cannot open.
       const framed = (extra: Args): Args => ({ projects: list, ...(Object.keys(gaps).length ? { gaps } : {}), ...extra });
       try {
+        if (input.panel === "settings") {
+          const { settingsReport } = await import("../memory/settings.ts");
+          const { settings, fixed } = settingsReport({ base });
+          if (!await policy().screen({ settings, fixed })) return framed({ error: "Settings withheld by the privacy screen." });
+          return framed({ settings, fixed });
+        }
         if (input.panel === "timeline" || input.panel === "work") {
           const requested = str(args.project), selected = requested ? resolveAlias(base, requested) : chosen;
           const bindingOf = (key: string) => canonicalJSON([key, readSelector(base).revision, aliasedKeys(base, key)]);
@@ -576,7 +624,7 @@ export const plugin = {
         const result = await withSettingsScope(() => performAction(input), true);
         if (result.ok) {
           const id = str(input.id);
-          const hard = ["capacity_apply", "project_forget", "prune", "decay_apply", "accept_undo"].includes(input.action);
+          const hard = ["config_set", "capacity_apply", "project_forget", "prune", "decay_apply", "accept_undo"].includes(input.action);
           const removes = ["accept", "reject", "edit_accept"].includes(input.action);
           inboxCache.invalidate({ hard, capacity: hard || input.action === "gc", ...(removes && id ? { removeIds: [id] } : {}), ...(input.action === "reject_undo" ? { added: 1 } : {}) });
         }
@@ -616,7 +664,7 @@ export const plugin = {
               if (entry.reopen) withCandidates(entry.project, c => c.reopen(entry.id, { project: entry.project, actor: ACTOR, ...(entry.candidate ? { restore: entry.candidate } : {}) }));
               return { ok: true, message: entry.reopen ? "Undone; the note is forgotten and the candidate is pending again" : "Undone; the accepted note is forgotten" };
             }
-            case "gc": case "capacity_apply": case "project_forget": case "decay_apply": case "prune": return await destructive(args);
+            case "config_set": case "gc": case "capacity_apply": case "project_forget": case "decay_apply": case "prune": return await destructive(args);
             default: return { ok: false, error: `unknown action ${input.action}` };
           }
         } catch (e) {

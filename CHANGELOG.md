@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- In the console Settings panel, inspect effective values and their sources, preview a change and confirm it for the memory home. Refs #1129.
 - Set console inbox limits and refresh timing, undo and prune confirmation windows, MCP session capacity and skill package limits in `settings.json`. Refs #1129.
 
 ### Fixed

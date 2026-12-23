@@ -13,3 +13,12 @@
 .amem-diff { display: flex; flex-direction: column; gap: var(--acon-space-1); }
 .amem-pre { margin: 0 0 var(--acon-space-2); padding: var(--acon-space-3); max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--acon-surface-2); border: 1px solid var(--acon-line); border-radius: var(--acon-radius-2); font: var(--acon-text-sm)/1.5 var(--acon-font-mono); }
 @media (max-width: 600px) { .amem-inline { width: 100%; } .amem-inline .amem-input { flex: 1; } }
+.amem-settings h3 { margin: 0 0 var(--acon-space-2); font-size: var(--acon-text-lg); }
+.amem-setting { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; align-items: center; gap: var(--acon-space-2); padding: var(--acon-space-3) 0; border-top: 1px solid var(--acon-line); overflow-wrap: anywhere; }
+.amem-setting-editor { grid-column: 1 / -1; }
+.amem-setting-editor .ui-form { flex-flow: row wrap; align-items: end; }
+.amem-setting-editor .ui-field { flex: 1 1 16rem; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .amem-setting { grid-template-columns: minmax(0, 1fr) auto; }
+  .amem-setting > :first-child { grid-column: 1 / -1; }
+}
