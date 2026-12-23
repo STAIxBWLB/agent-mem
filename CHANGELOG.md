@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- Library hosts can use `declaredRowScreen` to check a stable policy revision every 64 rows and reuse unchanged placement sync results across restarts. Refs #1167.
 - Set console inbox limits and refresh timing, undo and prune confirmation windows, MCP session capacity and skill package limits in `settings.json`. Refs #1129.
 
 ### Fixed

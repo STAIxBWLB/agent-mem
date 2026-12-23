@@ -1307,6 +1307,13 @@
         }
       }
     },
+    "declaredRowScreen": {
+      "type": "(screen: RowScreen, { identity }: { identity: () => string; }) => RowScreen",
+      "calls": [
+        "(screen: (row: Record<string, unknown>) => boolean, { identity }: { identity: () => string; }): (row: Record<string, unknown>) => boolean"
+      ],
+      "constructors": []
+    },
     "BoundProfile": {
       "type": "BoundProfile",
       "calls": [],

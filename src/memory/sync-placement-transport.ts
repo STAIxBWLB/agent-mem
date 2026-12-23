@@ -320,6 +320,7 @@ class PlacementTransport {
     for (const target of this.targets) for (const check of target.selectorChecks ?? []) check();
     // #656: a reused proof runs no file or host callout between the two reads, so the opening metadata() covers it.
     if (complete) this.metadata();
+    this.assertScreen();
     if (started !== undefined) this.timing!(complete ? "complete" : "fence", performance.now() - started);
   }
   /** Fence check inside a proof scope: reuses a complete proof no older than PLACEMENT_PROOF_REUSE_MS. */
@@ -341,12 +342,25 @@ class PlacementTransport {
     if(!this.syncLockHeld||!this.rootMutation||!this.homeMutation||!this.targets.length||this.targets.some(target=>!target.mutation))return false;
     try{this.metadata();return true;}catch{return false;}
   }
+  // null means no extra screen. Only an undeclared callback has undefined identity.
+  private screenIdentity: string | null | undefined;
+  private currentScreenIdentity() {
+    return this.opts.screen === undefined ? null : rowScreenIdentity(this.opts.screen);
+  }
+  private assertScreen(): void {
+    if (this.screenIdentity === undefined) return;
+    try {
+      if (this.currentScreenIdentity() === this.screenIdentity) return;
+    } catch { /* Report only the category, even if an attempt already exists. */ }
+    this.refusal = "policy";
+    refuse("policy");
+  }
   /** #612: the no-op reuse key over this run's captured and freshly read inputs; undefined when any input is missing. */
   noopSlot(): string { return digest(canonicalJSON({epochHash:this.epochHash,realms:this.targets.map(physical)})); }
   noopKey(): string|undefined {
     const capture=this.capture,version=amemReaderVersion();if(!capture||!version||!this.writerInventory||!this.epochHash)return undefined;
-    // An arbitrary host screen has no cross-run identity, so it always takes the full path; only the package's deterministic screen binds.
-    const screenIdentity=this.opts.screen===undefined?null:rowScreenIdentity(this.opts.screen);if(screenIdentity===undefined)return undefined;
+    const screenIdentity = this.screenIdentity;
+    if (screenIdentity === undefined) return undefined;
     return placementNoopKey({version,screenIdentity,writersHash:hashJSON({writers:this.writerInventory.writers,revision:this.writerInventory.revisionHash??null}),
       policyHash:capture.context.policyHash,sourceHash:capture.context.sourceHash,aliasesHash:capture.context.aliasesHash,contextHash:placementCaptureContextHash(capture),
       markerHash:capture.markerHash,remoteHash:digest(this.url),journal:{sequence:this.journal.sequence,headHash:this.journal.headHash},
@@ -602,6 +616,7 @@ class PlacementTransport {
       // Time only the extra screen body. Identity and fence selection still see the original screen.
       const { screen } = this.opts, timing = this.timing;
       this.evaluator = outboundPolicyEvaluator(this.home, screen && timing ? row => {
+        if (this.phaseNow !== "policy-evaluation") return screen(row);
         const started = performance.now();
         const accepted = screen(row);
         timing("callback", performance.now() - started);
@@ -610,9 +625,8 @@ class PlacementTransport {
       this.prove();
     }
     const evaluate = this.evaluator;
-    // #656: no screen or a package-owned deterministic screen is pure and in memory, so the fence is checked once per 64-row
-    // slice; the closing prove() in materialize still binds every verdict before planning. A host callback keeps the per-row pair.
-    if (this.opts.screen === undefined || rowScreenIdentity(this.opts.screen) !== undefined) {
+    // Only known pure screens use slices. The closing proof also checks the final partial slice.
+    if (this.screenIdentity !== undefined) {
       if (this.evaluated++ % 64 === 0) this.check();
       return evaluate(structuredClone(value) as Record<string, unknown>);
     }
@@ -920,6 +934,7 @@ class PlacementTransport {
         }
       }
       this.enter("source-capture");
+      this.screenIdentity = this.currentScreenIdentity();
       try { await yieldTurn();await this.preflight();for(const target of this.targets)if(existsSync(join(target.store.dir,"local",`publisher-boundary-${this.machineId}.json`)))assertPublisherBoundary(target.store.profile,target.mutation!);await yieldTurn();await this.startCapture(); }
       catch(error) { if(error instanceof ReintroducedPurgeRow)throw error;if(retained)return await this.terminalUnknown(retained);if(placementSyncBoundReceipt(error))throw error;throw new PlacementSyncRefusal(placementRefusalCategoryOf(error)??classifyPlacementError(error)??"other"); }
       if(retained){
@@ -957,7 +972,7 @@ class PlacementTransport {
       await yieldTurn();const applications=await this.applicationCoordinator();await applications.prepare();
       if(!retained&&!material.events.length&&!changed&&!this.importsNeeded()){
         this.attemptHash=undefined;
-        if(noopKey&&this.decisionCounts&&noopKey===this.noopKey()){writePlacementNoopCache(this.home,this.noopSlot(),noopKey,this.decisionCounts);this.noopKept=true;}
+        if(noopKey&&this.decisionCounts&&noopKey===this.noopKey()){this.assertScreen();writePlacementNoopCache(this.home,this.noopSlot(),noopKey,this.decisionCounts);this.noopKept=true;}
         return this.result(true,"not-needed");
       }
       if(!retained){await this.observe("before-plan-fsync");await yieldTurn();this.prove();preparePlacementPublication(this.home,material.bundle,this.storage());await this.observe("plan-fsynced");await yieldTurn();this.prove();}

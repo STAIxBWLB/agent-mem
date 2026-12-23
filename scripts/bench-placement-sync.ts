@@ -2,7 +2,7 @@
  * #417 AC1/AC3, #418 AC6: synthetic first placement sync. Counts complete writer attestations and policy
  * evaluations and records wall/CPU time; no real memory records, no network (a local bare remote).
  *
- *   bun scripts/bench-placement-sync.ts --rows 1000 --roots 4 [--row-bytes 300] [--progress] [--batch-floor] [--deterministic | --host-screen] [--advanced-prune] [--phase-timer]
+ *   bun scripts/bench-placement-sync.ts --rows 1000 --roots 4 [--row-bytes 300] [--progress] [--batch-floor] [--deterministic | --host-screen | --declared-host-screen] [--advanced-prune] [--phase-timer]
  *
  * #656 AC1: --advanced-prune advances the home's public prune view with one neutral prune input before planning (the
  * same public API the live-advance tests use) and asserts that pruneInputSetHash moved; it implies --phase-timer, which
@@ -10,7 +10,7 @@
  * `progressEvents` then counts that reporter's snapshots. Without either option the
  * output is unchanged.
  *
- * #1167: --host-screen uses the deterministic policy through an unregistered callback. Both modes
+ * #1167: --host-screen uses the deterministic policy through an unregistered callback. Add --declared-host-screen instead to declare the same callback. All three modes
  * report policyCosts for the row loop only. Complete includes its own fence work, and otherMs includes
  * the built-in policy, projection, cloning, yields and progress reporting.
  *
@@ -46,8 +46,9 @@ import { publicPruneGraph } from "../test/fixtures/public-prune-graph.ts";
 
 const arg = (name: string, fallback: number) => { const at = process.argv.indexOf(name); return at < 0 ? fallback : Number(process.argv[at + 1]); };
 const deterministic = process.argv.includes("--deterministic"), hostScreen = process.argv.includes("--host-screen");
-if (hostScreen && deterministic) throw Error("Choose either --host-screen or --deterministic");
-const timed = deterministic || hostScreen;
+const declared = process.argv.includes("--declared-host-screen");
+if ([declared, hostScreen, deterministic].filter(Boolean).length > 1) throw Error("Choose only one screen mode");
+const timed = deterministic || hostScreen || declared;
 const advancedPrune = process.argv.includes("--advanced-prune"), phaseTimer = timed || advancedPrune || process.argv.includes("--phase-timer");
 const rows = arg("--rows", 1000), roots = arg("--roots", 4), rowBytes = arg("--row-bytes", 300), withProgress = process.argv.includes("--progress");
 const PROJECT = "example.test/placement/bench", json = (value: unknown) => canonicalJSON(value) + "\n";
@@ -102,8 +103,10 @@ try {
   };
   // #656 AC1: --deterministic wires the CLI's own pair, a package-owned deterministicRowScreen and a config-reading policyVersion.
   const config = await import("../src/memory/config.ts") as typeof import("../src/memory/config.ts") & { policyVersionReader?: (home: () => string, cwd: string) => () => string };
-  const { configuredPolicyOptions } = config, { deterministicRowScreen } = await import("../src/memory/sync-screen.ts");
-  const screen = deterministicRowScreen(configuredPolicyOptions(home, base));
+  const { configuredPolicyOptions } = config, { deterministicRowScreen, declaredRowScreen } = await import("../src/memory/sync-screen.ts");
+  const policy = configuredPolicyOptions(home, base), screen = deterministicRowScreen(policy);
+  const host = (row: Record<string, unknown>) => screen(row);
+  const revision = JSON.stringify(["bench-v1", policy]);
   // The CLI's own policyVersion: the cached reader where this tree has it (#656), else the per-call read it replaced.
   const cliPolicyVersion = config.policyVersionReader ? config.policyVersionReader(() => home, base) : () => JSON.stringify(configuredPolicyOptions(home, base));
   // #656: phase entry times from the package's own progress reporter; policy-evaluation spans its row loop over evaluate().
@@ -111,7 +114,7 @@ try {
   const timer = phaseTimer ? new SyncProgress({ intervalMs: 0, sink: snapshot => { if (withProgress) progressEvents++; if (phaseEntered.at(-1)?.phase !== snapshot.phase) phaseEntered.push({ phase: snapshot.phase, at: performance.now() }); } }) : undefined;
   const options = { remote, visibility: async () => "private", placementAttestation: port.attest,
     policyVersion: timed ? cliPolicyVersion : port.policyVersion,
-    screen: deterministic ? screen : hostScreen ? (row: Record<string, unknown>) => screen(row) : () => { evaluations++; return true; }, ...(withProgress ? { progress: () => { progressEvents++; } } : {}), ...(timer ? { progress: timer } : {}) } as SyncOptions;
+    screen: deterministic ? screen : declared ? declaredRowScreen(host, { identity: () => revision }) : hostScreen ? host : () => { evaluations++; return true; }, ...(withProgress ? { progress: () => { progressEvents++; } } : {}), ...(timer ? { progress: timer } : {}) } as SyncOptions;
   attestations = 0; measureMs = 0; for (const key of Object.keys(byPhase)) delete byPhase[key];
   let failure: unknown;
   const cpu = process.cpuUsage(), started = performance.now();
@@ -122,7 +125,7 @@ try {
   phaseEntered.forEach((entry, index) => { phaseMs[entry.phase] = Math.round(((phaseMs[entry.phase] ?? 0) + (phaseEntered[index + 1]?.at ?? ended) - entry.at) * 100) / 100; });
   store.close();
   const policyCosts = timed ? {
-    mode: hostScreen ? "undeclared" : "deterministic", ...costs,
+    mode: declared ? "declared" : hostScreen ? "undeclared" : "deterministic", ...costs,
     otherMs: (phaseMs["policy-evaluation"] ?? 0) - costs.complete.ms - costs.fence.ms - costs.callback.ms,
   } : undefined;
   const epochDir = join(home, "sync-placement", "epochs", epochHash);
