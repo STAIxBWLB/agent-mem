@@ -50,6 +50,16 @@ export interface CaptureSettings {
  * table against the registry key by key; a family task that adds a registry key adds its bounds here too.
  */
 export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number; integer: boolean }>> = {
+  "ui.inbox.max_items": { min: 1, max: 50, integer: true },
+  "ui.inbox.max_bytes": { min: 4_096, max: 65_536, integer: true },
+  "ui.inbox.work_ms": { min: 1_000, max: 30_000, integer: true },
+  "ui.inbox.min_start_ms": { min: 30_000, max: 300_000, integer: true },
+  "ui.inbox.max_backoff_ms": { min: 30_000, max: 900_000, integer: true },
+  "ui.undo_ms": { min: 1_000, max: 60_000, integer: true },
+  "ui.plan_ms": { min: 1_000, max: 120_000, integer: true },
+  "mcp.max_sessions": { min: 1, max: 64, integer: true },
+  "skills.max_files": { min: 1, max: 256, integer: true },
+  "skills.max_file_bytes": { min: 1_024, max: 1_048_576, integer: true },
   "mcp.idle_exit_ms": { min: 0, max: 2_147_483_647, integer: true },
   "capacity.disk_share": { min: Number.MIN_VALUE, max: 1, integer: false },
   "gc.batches": { min: 1, max: 1000, integer: true },

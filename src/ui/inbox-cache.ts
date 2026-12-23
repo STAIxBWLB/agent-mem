@@ -5,15 +5,15 @@ import { resolve } from "node:path";
 import { compiledBuild, RELEASE_NPM_REMEDY } from "../compiled-build.ts";
 import { configuredPolicy } from "../memory/config.ts";
 import { processGroupLiveness, processSignatureAsync, realPath, type Liveness } from "../memory/platform.ts";
-import { INBOX_MAX_BYTES, INBOX_MAX_ITEMS, boundedInboxRows, inboxPolicyDefaults, inboxPolicyVersion, inboxSourceChange, type CapacityMemo, type InboxComputation, type InboxItem, type InboxSources } from "./inbox.ts";
+import { boundedInboxRows, inboxLimits, inboxPolicyDefaults, inboxPolicyVersion, inboxSourceChange, inboxRowsFit, type CapacityMemo, type InboxComputation, type InboxItem, type InboxLimits, type InboxSources } from "./inbox.ts";
 import { inboxWorkerHash } from "./inbox-worker-version.ts";
 
 export const INBOX_WORKER_HASH = inboxWorkerHash();
 export interface InboxJobResult { computation: InboxComputation; sources: InboxSources }
 export interface InboxJob { result: Promise<InboxJobResult>; cancel(): Promise<void>; observeCleanup?(): Liveness }
-export type InboxRunner = (base: string, capacity?: CapacityMemo) => InboxJob;
+export type InboxRunner = (base: string, capacity?: CapacityMemo, limits?: InboxLimits) => InboxJob;
 export interface InboxSnapshot { items: InboxItem[]; more: number; complete: boolean; refreshing: boolean; generatedAt?: string }
-const WORK_MS = 30_000, REAP_MS = 2000, MIN_START_MS = 30_000, MAX_BACKOFF_MS = 300_000;
+const REAP_MS = 2000;
 export class InboxCleanupError extends Error {
   readonly group: number | undefined;
   constructor(group?: number) {
@@ -35,7 +35,8 @@ async function waitForGroupGone(group: number | undefined): Promise<void> {
   }
 }
 /** Native child handle plus verified detached group: no retired group is ever signalled. */
-export const runInboxJob: InboxRunner = (base, capacity) => {
+export const runInboxJob: InboxRunner = (base, capacity, limits = inboxLimits(base)) => {
+  const bounds = { maxItems: limits.maxItems, maxBytes: limits.maxBytes };
   if (compiledBuild()) throw new InboxRuntimeError("The inbox worker needs the npm console plugin. " + RELEASE_NPM_REMEDY);
   if (!existsSync(process.execPath)) throw new InboxRuntimeError("bun moved; restart acon serve");
   if (!INBOX_WORKER_HASH || inboxWorkerHash() !== INBOX_WORKER_HASH) throw new InboxRuntimeError("inbox worker changed; restart acon serve");
@@ -64,7 +65,7 @@ export const runInboxJob: InboxRunner = (base, capacity) => {
     terminating = true; kill("SIGTERM");
     if (!exited) { force = setTimeout(() => kill("SIGKILL"), 250); force.unref(); }
   };
-  const deadline = setTimeout(() => { terminate(); fail(new InboxDeadlineError(child.pid)); }, WORK_MS); deadline.unref();
+  const deadline = setTimeout(() => { terminate(); fail(new InboxDeadlineError(child.pid)); }, limits.workMs); deadline.unref();
   child.on("message", (value: unknown) => {
     const message = value as { type?: unknown; pid?: unknown; group?: unknown; signature?: unknown; workerHash?: unknown; computation?: InboxComputation; sources?: InboxSources };
     if (message?.type === "ready" && !ready && !readyProbe) {
@@ -75,7 +76,7 @@ export const runInboxJob: InboxRunner = (base, capacity) => {
         const signature = await processSignatureAsync(child.pid);
         if (exited || terminating) return;
         if (signature !== message.signature) { terminate(); return; }
-        ready = true; child.send({ type: "run", base, capacity, defaults });
+        ready = true; child.send({ type: "run", base, capacity, defaults, bounds });
       })().catch(() => terminate());
     } else if (ready && message?.type === "result" && message.computation && message.sources) payload = { computation: message.computation, sources: message.sources };
     else if (ready && message?.type === "changed") changed = true;
@@ -110,6 +111,7 @@ export interface InboxInvalidation { hard?: boolean; capacity?: boolean; removeI
 export class InboxCache {
   private readonly base: string; private readonly runner: InboxRunner; private readonly log: (line: string) => void;
   private readonly now: () => number; private readonly clock: () => number;
+  private limits: InboxLimits;
   private cache?: InboxJobResult; private capacity?: CapacityMemo; private observed?: InboxSources;
   private task?: InboxJob; private blockedTask?: InboxJob; private blockedGroup?: number; private request?: Promise<InboxSnapshot>;
   private generation = 0; private closed = false; private pending = true; private stale = false;
@@ -119,6 +121,7 @@ export class InboxCache {
   private state = ""; private stateAt = 0;
   constructor(base: string, options: { runner?: InboxRunner; log?: (line: string) => void; now?: () => number; monotonicNow?: () => number } = {}) {
     const absolute = resolve(base); this.base = existsSync(absolute) ? realPath(absolute) : absolute;
+    this.limits = inboxLimits(this.base);
     this.runner = options.runner ?? runInboxJob; this.log = options.log ?? (() => {}); this.now = options.now ?? Date.now;
     this.clock = options.monotonicNow ?? (options.now ? options.now : () => performance.now());
   }
@@ -131,12 +134,12 @@ export class InboxCache {
       const removed = new Set(change.removeIds ?? []), shown = actual.filter(item => !removed.has(item.id));
       const total = Math.max(shown.length, actual.length + old.more - removed.size + (change.added ?? 0));
       const hint = old.items.find(item => item.id === "inbox:more");
-      Object.assign(old, boundedInboxRows(hint ? [...shown, hint] : shown, total));
+      Object.assign(old, boundedInboxRows(hint ? [...shown, hint] : shown, total, this.limits));
     }
     if (change.capacity) this.capacity = undefined;
   }
   private allowed(): boolean {
-    return this.clock() >= Math.max(this.retryAt, this.lastStart === undefined ? 0 : this.lastStart + Math.max(MIN_START_MS, this.lastDuration));
+    return this.clock() >= Math.max(this.retryAt, this.lastStart === undefined ? 0 : this.lastStart + Math.max(this.limits.minStartMs, this.lastDuration));
   }
   private recover(): void {
     if (!this.blockedTask) return;
@@ -147,7 +150,7 @@ export class InboxCache {
   private failed(error: unknown, job?: InboxJob): void {
     if (error instanceof InboxChangedError) { this.pending = true; return; }
     this.failureCount = Math.min(20, this.failureCount + 1);
-    this.retryAt = this.clock() + Math.min(MAX_BACKOFF_MS, 1000 * 2 ** Math.min(19, this.failureCount - 1));
+    this.retryAt = this.clock() + Math.min(this.limits.maxBackoffMs, 1000 * 2 ** Math.min(19, this.failureCount - 1));
     this.pending = true; this.error = error instanceof InboxRuntimeError ? "runtime" : error instanceof InboxCleanupError ? "cleanup" : "failure";
     if (error instanceof InboxCleanupError && job && error.group !== undefined) { this.blockedTask = job; this.blockedGroup = error.group; }
     if (error instanceof InboxRuntimeError) { this.cache = undefined; this.errorDetail = error.message; }
@@ -156,16 +159,16 @@ export class InboxCache {
   }
   private refresh(): void {
     if (this.closed || this.task || this.blockedTask || !this.pending || !this.allowed()) return;
-    const generation = this.generation, started = this.clock(); this.lastStart = started; this.pending = false; this.error = undefined; this.errorDetail = undefined;
+    const generation = this.generation, started = this.clock(), limits = this.limits; this.lastStart = started; this.pending = false; this.error = undefined; this.errorDetail = undefined;
     let job: InboxJob;
-    try { job = this.runner(this.base, this.capacity); } catch (error) { this.lastDuration = Math.max(0, this.clock() - started); this.failed(error); return; }
+    try { job = this.runner(this.base, this.capacity, limits); } catch (error) { this.lastDuration = Math.max(0, this.clock() - started); this.failed(error); return; }
     this.task = job;
     void job.result.then(result => {
       const revision = inboxPolicyVersion(this.base), computation = result.computation;
       if (generation !== this.generation || computation.policy !== revision || inboxSourceChange(this.base, result.sources).changed) { this.pending = true; return; }
       if (computation.expiresAt !== null && (!Number.isFinite(computation.expiresAt) || computation.expiresAt < 0)) throw Error("invalid inbox expiry");
       if (computation.expiresAt !== null && this.now() >= computation.expiresAt) { this.invalidate({ hard: true }); return; }
-      if (computation.items.length > INBOX_MAX_ITEMS || Buffer.byteLength(JSON.stringify(computation.items)) > INBOX_MAX_BYTES || !Number.isSafeInteger(computation.more) || computation.more < 0) throw Error("invalid inbox result");
+      if (!inboxRowsFit(computation, limits) || !Number.isSafeInteger(computation.more) || computation.more < 0) throw Error("invalid inbox result");
       const screen = configuredPolicy(this.base);
       if (computation.items.some(item => item.id !== "inbox:more" && !screen.screenStandalone(item))) throw Error("inbox result declined");
       this.cache = structuredClone(result); this.observed = this.cache.sources; this.capacity = this.cache.computation.capacity;
@@ -193,6 +196,8 @@ export class InboxCache {
       if (this.closed) throw Error("inbox provider is closed");
       try {
         this.recover(); const revision = inboxPolicyVersion(this.base);
+        const currentLimits = inboxLimits(this.base);
+        if (JSON.stringify(currentLimits) !== JSON.stringify(this.limits)) { this.limits = currentLimits; this.invalidate({ hard: true, capacity: true }); }
         if (this.policy !== undefined && this.policy !== revision) this.invalidate({ hard: true, capacity: true });
         this.policy = revision;
         if (this.cache) {

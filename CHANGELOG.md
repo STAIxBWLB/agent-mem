@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Set console inbox limits and refresh timing, undo and prune confirmation windows, MCP session capacity and skill package limits in `settings.json`. Refs #1129.
+
 ### Fixed
 
 - Capture offload now advances the watermark through the published rows when a hook appends after manifest publication. The next preview starts with the new rows. Refs #1116.
