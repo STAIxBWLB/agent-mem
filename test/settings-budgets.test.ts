@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +28,8 @@ import { memoryProjectKey } from "../src/memory/project.ts";
 import { captureLimit, machineSettings, readCaptureSettings, REPOSITORY_NARROW } from "../src/memory/settings-file.ts";
 import { SETTINGS, settingDef } from "../src/memory/settings-registry.ts";
 import { MemoryStore, readContention, RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
+import { hookSettings, repositoryHookSettings } from "../src/memory/hook-settings.ts";
+import * as settingsFile from "../src/memory/settings-file.ts";
 import { newReadDeadline } from "../src/memory/wait-settings.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { computeInbox } from "../src/ui/inbox.ts";
@@ -147,6 +150,45 @@ test("a held lock is given up after the configured wait", () => {
     expect(() => store.put({ kind: "memory", project: f.project, text: "a held write", noteKind: "decision", evidenceRefs: ["file:a.ts"], origin: "manual" } as unknown as Parameters<CandidateStore["put"]>[0], "public")).toThrow(/lock|busy/i);
     expect(performance.now() - started).toBeLessThan(1500);
   } finally { held.run("ROLLBACK"); held.close(); store.close(); }
+});
+
+for (const repository of [false, true]) test(`hook settings see a same-tick rewrite of the ${repository ? "repository" : "home"} file`, () => {
+  const f = rig(), file = join(repository ? join(f.root, ".amem") : f.base, "settings.json");
+  const write = repository ? f.setRepo : f.set;
+  const key = repository ? "capture.max_excerpt" : "read.budget_ms";
+  const read = () => (repository ? repositoryHookSettings(f.base, f.root) : hookSettings(f.base))(key, 500);
+  write({ [key]: 100 });
+  // The bytes change while all five fields of the cache stamp stay identical.
+  const stat = fs.lstatSync, stamp = stat(file, { bigint: true });
+  const clock = spyOn(Date, "now").mockReturnValue(Number(stamp.ctimeMs));
+  const probe = spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof stat>) =>
+    args[0] === file && args[1]?.bigint ? stamp : stat(...args)) as typeof stat);
+  try {
+    expect(read()).toBe(100);
+    write({ [key]: repository ? 200 : 501 });
+    expect(read()).toBe(repository ? 200 : 500);
+    clock.mockReturnValue(Number(stamp.ctimeMs) - 1000);
+    write({ [key]: 300 });
+    expect(read()).toBe(300);
+    // After the margin, the first stable read must see this final edit.
+    write({ [key]: 400 });
+    clock.mockReturnValue(Number(stamp.ctimeMs) + 1000);
+    expect(read()).toBe(400);
+  } finally { probe.mockRestore(); clock.mockRestore(); }
+});
+
+test("hook settings stat a missing file once and reuse an older unchanged file", () => {
+  const f = rig(), file = join(f.base, "settings.json");
+  const stat = spyOn(fs, "lstatSync"), reads = spyOn(settingsFile, "readSettingValues");
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 10000);
+  try {
+    expect(hookSettings(f.base)("read.budget_ms", 500)).toBe(500);
+    expect(stat.mock.calls.filter(([path]) => path === file)).toHaveLength(1);
+    expect(reads).not.toHaveBeenCalled();
+    f.set({ "read.budget_ms": 100 });
+    for (let n = 0; n < 2; n++) expect(hookSettings(f.base)("read.budget_ms", 500)).toBe(100);
+    expect(reads).toHaveBeenCalledTimes(1);
+  } finally { clock.mockRestore(); reads.mockRestore(); stat.mockRestore(); }
 });
 
 test("the read budget sets a display read's deadline; an invalid file gives the built-in", () => {
