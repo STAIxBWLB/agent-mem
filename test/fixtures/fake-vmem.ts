@@ -13,6 +13,7 @@ export interface FakeVmem {
   /** Where a live confirm stops: killed (`die`), failing (`fail`) or waiting (`waitAt`, until the file `go` exists). `only` limits it to one entry. */
   die?: "start" | "note" | "log" | "link"; failAt?: "log" | "link"; waitAt?: "lock" | "start" | "note" | "log" | "link"; only?: string;
   refuse?: Record<string, { code: string; message: string }>; warnings?: string[];
+  /** A shell command run after a live confirm wrote everything and before it answers, to break something in amem's home. */ afterWrite?: string;
 }
 export interface FakeState { notes: Record<string, string>; log: string[] }
 if (import.meta.main) {
@@ -74,6 +75,7 @@ if (import.meta.main) {
     }
     if (config.failAt === "link" && (config.only ?? id) === id) { unlinkSync(join(home, "mutation.lock")); out({ ...base, ok: false, applied: true, linked: null, issues: [{ code: "LINK", severity: "error", message: "note created but the agent-mem link failed" }], note: { changes: [{ path, sha256: sha(body) }] } }, 1); }
     await record(); await at("link"); unlinkSync(join(home, "mutation.lock"));
+    if (config.afterWrite !== undefined && (config.only ?? id) === id) Bun.spawnSync(["/bin/sh", "-c", config.afterWrite]);
     out({ ...base, ok: logged, applied: true, linked: path, issues: logged ? [] : [{ code: "LOG_IO", severity: "error", message: "log append failed after successful mutation" }], ...(target ? {} : { note: { changes: [{ path, sha256: sha(body) }] } }) }, logged ? 0 : 1);
   }
   if (command === "show") out({ path: args[2]!.replace(/^notes\//, ""), hash: "c".repeat(64), content: "-", truncated: true });
