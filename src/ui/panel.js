@@ -68,6 +68,7 @@ export default (host) => {
   const origin = (o) => o === "unknown" ? "Origin unknown: this candidate was proposed before origin was recorded."
     : o && typeof o === "object" ? `Origin: session ${o.session ?? "unavailable"}, proposed by ${o.peer ?? "unavailable"}${o.at ? ` at ${o.at}` : ""}.`
     : "Origin unavailable: the proposer supplied no session or agent.";
+  let editing = null, latestSnapshot;
   const views = {
     review(s) {
       const rows = s.rows ?? [], picked = rows.find((r) => r.id === s.selected);
@@ -104,6 +105,44 @@ export default (host) => {
     goals(s) {
       return [ui.rows(s.goals ?? [], (g) => ui.row({ title: g.title, sub: [g.milestones.length ? `${g.milestones.length} milestones` : "", g.links.length ? `${g.links.length} linked tasks` : "", day(g.at)].filter(Boolean).join(" · "),
         chip: { text: g.state, tone: g.state === "done" ? "ok" : g.state === "blocked" ? "err" : "neutral" } })) ?? ui.empty("No goals", "Create one with amem goal add.")];
+    },
+    settings(s) {
+      const row = (item) => {
+        const key = item.key;
+        let editor = null;
+        const toggle = btn(editing === key ? "Cancel" : "Edit", () => {
+          editing = editing === key ? null : key;
+          render(s);
+          if (editing) root.querySelector(".amem-setting-editor input")?.focus();
+        });
+        toggle.setAttribute("aria-label", `${editing === key ? "Cancel editing" : "Edit"} ${key}`);
+        if (editing === key) {
+          const name = `setting-${key}`;
+          editor = h("div", { class: "amem-setting-editor" }, ui.form([{ name, label: `New value for ${key}`, required: true }],
+            { label: "Preview change", primary: true }, async (values) => {
+              const result = await host.action({ action: "config_set", key, value: values[name] });
+              if (result?.ok && editing === key) {
+                editing = null;
+                // An unchanged report produces no snapshot event.
+                render(latestSnapshot);
+              }
+            }));
+        }
+        return h("div", { class: "amem-setting" },
+          h("div", {}, h("code", { text: key }), h("p", { class: "amem-sub", text: `${item.min} to ${item.max} ${item.unit} · ${item.scope}` })),
+          h("div", {}, h("strong", { text: String(item.value ?? "unset") }), h("p", { class: "amem-sub", text: item.source })),
+          toggle, editor);
+      };
+      return [
+        ui.notice("These settings apply to this memory home. Repository narrowing does not apply in the console."),
+        ...[["A", "Machine settings"], ["B", "Limits you can lower"]].map(([group, label]) =>
+          h("section", { class: "card amem-settings" }, h("h3", { text: `${group} · ${label}` }),
+            s.settings.filter(item => item.group === group).map(row))),
+        h("section", { class: "card amem-settings" }, h("h3", { text: "C · Fixed values (read-only)" }),
+          s.fixed.map(item => h("div", { class: "amem-setting" },
+            h("div", {}, h("code", { text: item.name }), h("p", { class: "amem-sub", text: item.reason })),
+            h("strong", { text: String(item.value) })))),
+      ];
     },
     capacity(s) {
       if (s.withheld) return [ui.notice("The capacity report is withheld by the privacy screen.", "warn")];
@@ -157,18 +196,23 @@ export default (host) => {
     },
   };
 
-  host.onSnapshot((s) => {
+  function render(s) {
+    latestSnapshot = s;
     project = s.project ?? null;
     // A poll re-renders the view: carry typed values and focus over by field name.
     const values = new Map([...root.querySelectorAll("input[name], textarea[name]")].map((el) => [el.name, el.value]));
     const focused = root.contains(document.activeElement) ? document.activeElement.getAttribute("name") : null;
-    const body = s.error ? [ui.notice(s.error, "err")] : !s.projects?.length && panel !== "capacity" ? [ui.empty("No memory yet", "Projects appear once an agent captures or proposes memory.")] : views[panel]?.(s) ?? [ui.empty("Unknown panel")];
-    root.replaceChildren(...[picker(s), ...body].filter(Boolean));
+    const needsProject = panel !== "settings" && panel !== "capacity";
+    const body = s.error ? [ui.notice(s.error, "err")]
+      : needsProject && !s.projects?.length ? [ui.empty("No memory yet", "Projects appear once an agent captures or proposes memory.")]
+      : views[panel]?.(s) ?? [ui.empty("Unknown panel")];
+    root.replaceChildren(...[panel !== "settings" && picker(s), ...body].filter(Boolean));
     for (const el of root.querySelectorAll("input[name], textarea[name]")) if (values.has(el.name) && el.name !== "q") el.value = values.get(el.name);
     if (focused) root.querySelector(`[name="${focused}"]`)?.focus();
-  });
+  }
+  host.onSnapshot(render);
   return {
-    show(id, p = {}) { panel = id; params = p; root.replaceChildren(); },
+    show(id, p = {}) { editing = null; panel = id; params = p; root.replaceChildren(); },
     hide() {},
     destroy() { root.remove(); },
   };
