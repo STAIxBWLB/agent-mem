@@ -22,7 +22,7 @@ export class VaultPromoteRefusal extends Error {
   constructor(message: string, readonly exitCode: 1 | 2 = 1, readonly declined?: string) { super(singleLine(message)); this.name = "VaultPromoteRefusal"; }
 }
 
-export interface VmemVault { id: string; path: string; write: "mcp" | "cli" | "none"; domains: string[]; registry: string | null; policyDigestInput: unknown }
+export interface VmemVault { id: string; path: string; kind: "personal" | "org"; write: "mcp" | "cli" | "none"; domains: string[]; registry: string | null; policyDigestInput: unknown }
 export interface VmemIssue { code: string; severity: string; message: string }
 export interface VmemPreview {
   ok: boolean; action: "create" | "link"; path: string | null; text: string | null; issues: VmemIssue[];
@@ -107,10 +107,11 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
       return list(json(["vaults", "list"], "vault list"), 1000, "vault list", entry => {
         const row = record(entry) ?? malformed("vault list");
         const write = row.write === "mcp" || row.write === "cli" || row.write === "none" ? row.write : malformed("vault write policy");
-        return { id: text(row.id, 200, "vault ID"), path: text(row.path, 4096, "vault path"), write,
+        const kind = row.kind === "personal" || row.kind === "org" ? row.kind : malformed("vault kind");
+        return { id: text(row.id, 200, "vault ID"), path: text(row.path, 4096, "vault path"), kind, write,
           domains: list(row.domains, 1000, "domain list", value => text(value, 200, "domain")),
           registry: optional(row.registry, value => text(value, 4096, "registry path")),
-          policyDigestInput: { kind: row.kind ?? null, write, domains: row.domains, registry: row.registry ?? null, pii: row.pii ?? null, piiPolicy: row.piiPolicy ?? null } };
+          policyDigestInput: { kind, write, domains: row.domains, registry: row.registry ?? null, pii: row.pii ?? null, piiPolicy: row.piiPolicy ?? null } };
       });
     },
     topicNotes(vault) {

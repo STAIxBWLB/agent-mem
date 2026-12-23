@@ -16,7 +16,8 @@ export interface VaultPlanItem {
   action: "create" | "link"; path: string | null; text: string | null; issues: VmemIssue[]; possibleDuplicates: string[]; choices: string[]; conflictsWith: string[];
 }
 export interface VaultValueProblem { value: string; items: string[]; message: string; choices?: string[]; source?: string }
-export interface VaultRow { id: string; writable: boolean; domains: string[]; registry: string | null }
+/** `eligible`: a personal vault that accepts writes. Promotion to an organization vault is outside #1165. */
+export interface VaultRow { id: string; kind: "personal" | "org"; eligible: boolean; domains: string[]; registry: string | null }
 export interface VaultListing {
   state: "select"; vmemVersion: string; candidates: { id: string; prefix: string; project: string; kind: string; title: string | null; at: string }[];
   skipped?: VaultCandidatesAll["skipped"]; vaults: VaultRow[];
@@ -29,7 +30,8 @@ export interface VaultPlanReport {
 }
 export interface VaultPlanRequest { select: string; vault?: string; domain?: string; topics?: string; logProject?: string; items: readonly string[] }
 
-const row = (vault: VmemVault): VaultRow => ({ id: vault.id, writable: vault.write !== "none", domains: vault.domains, registry: vault.registry });
+const eligible = (vault: VmemVault) => vault.kind === "personal" && vault.write !== "none";
+const row = (vault: VmemVault): VaultRow => ({ id: vault.id, kind: vault.kind, eligible: eligible(vault), domains: vault.domains, registry: vault.registry });
 const usage = (message: string): never => { throw new VaultPromoteRefusal(message, 2); };
 /** Values become vmem arguments, so none may look like an option. */
 function plain(value: string, option: string, max = 512): string {
@@ -65,13 +67,13 @@ function overridesOf(entries: readonly string[], selected: readonly View[]): Map
 }
 
 export function vaultListing(candidates: readonly View[], client: VmemClient, vaultId?: string, skipped?: VaultCandidatesAll["skipped"]): VaultListing {
-  const vaults = client.vaults(), writable = vaults.filter(vault => vault.write !== "none");
-  if (vaultId !== undefined && !writable.some(vault => vault.id === vaultId)) usage(`--vault must name a registered vault that accepts writes: ${writable.map(vault => vault.id).join(", ") || "none is registered"}.`);
-  const chosen = vaultId ?? (writable.length === 1 ? writable[0]!.id : undefined), prefixes = shownPrefixes(candidates.map(view => view.id));
+  const vaults = client.vaults(), offered = vaults.filter(eligible);
+  if (vaultId !== undefined && !offered.some(vault => vault.id === vaultId)) usage(`--vault must name a registered personal vault that accepts writes: ${offered.map(vault => vault.id).join(", ") || "none is registered"}.`);
+  const chosen = vaultId ?? (offered.length === 1 ? offered[0]!.id : undefined), prefixes = shownPrefixes(candidates.map(view => view.id));
   return { state: "select", vmemVersion: client.version,
     candidates: candidates.map(view => ({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, at: view.at })),
     ...(skipped?.length ? { skipped } : {}), vaults: vaults.map(row),
-    suggested: chosen === undefined ? null : { vault: chosen, source: vaultId !== undefined ? "--vault" : "the only registered vault that accepts writes", topics: client.topicNotes(chosen) ?? null } };
+    suggested: chosen === undefined ? null : { vault: chosen, source: vaultId !== undefined ? "--vault" : "the only registered personal vault that accepts writes", topics: client.topicNotes(chosen) ?? null } };
 }
 
 const fold = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[-_\s]+/g, " ").trim();
@@ -87,6 +89,7 @@ export function noteHeading(source: string): string {
   }
   return "";
 }
+const promotedAt = (source: string) => /^---\r?\n[\s\S]*?^"?promoted_at"?:[ \t]*"?(\d{4}-\d{2}-\d{2})/m.exec(source)?.[1] ?? "";
 const vaultIdentity = (vault: VmemVault | undefined) => vault && hashJSON([vault.path, vault.policyDigestInput]);
 /** Everything a confirm would write or rely on, for one item. vmem's own fingerprint covers every note in the vault, so it is not kept. */
 export const vaultContentDigest = (preview: VmemPreview): string => hashJSON({ action: preview.action, path: preview.path, text: preview.text, issues: preview.issues,
@@ -120,12 +123,12 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
     return [view.id, { values: own.linkTo === undefined ? { ...shared, ...own } : { linkTo: own.linkTo }, chosen: create === true || own.linkTo !== undefined }];
   }));
 
-  const vaults = client.vaults(), writable = vaults.filter(vault => vault.write !== "none"), vault = vaults.find(entry => entry.id === request.vault);
+  const vaults = client.vaults(), offered = vaults.filter(eligible), vault = vaults.find(entry => entry.id === request.vault);
   const report: VaultPlanReport = { state: "not-ready", planId: null, expiresAt: null, vmemVersion: client.version, vault: vault ? row(vault) : null, logProject: "unverified", problems: [], items: [] };
   const all = selected.map(view => view.id);
-  if (!vault || vault.write === "none") {
-    report.problems.push({ value: "--vault", items: all, message: request.vault === undefined ? "missing" : vault ? "this vault does not accept writes" : "not a registered vault",
-      choices: writable.map(entry => entry.id), source: "vmem vaults list" });
+  if (!vault || !eligible(vault)) {
+    report.problems.push({ value: "--vault", items: all, message: request.vault === undefined ? "missing" : !vault ? "not a registered vault" : vault.kind === "org" ? "an organization vault; choose a personal vault" : "this vault does not accept writes",
+      choices: offered.map(entry => entry.id), source: "vmem vaults list" });
     return admitted(report);
   }
   const creates = all.filter(id => chosenValues.get(id)!.values.linkTo === undefined);
@@ -162,7 +165,11 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   if (options.remaining() <= 0) throw outOfTime();
   // Each preview resolved the vault ID again. Listing the vaults once more finds a change without `--expected-root`, whose registry lock
   // would stay behind if a slow preview had to be killed.
-  if (vaultIdentity(client.vaults().find(entry => entry.id === vault.id)) !== vaultIdentity(vault))
+  let listed: VmemVault | undefined;
+  try { listed = client.vaults().find(entry => entry.id === vault.id); }
+  catch (error) { if (options.remaining() <= 0) throw outOfTime(); throw error; }
+  if (options.remaining() <= 0) throw outOfTime();
+  if (vaultIdentity(listed) !== vaultIdentity(vault))
     throw new VaultPromoteRefusal("The vault's path or write policy changed during the preview. No plan was saved. Check vmem vaults list, then run amem vault-promote again.");
   // vmem previews one note at a time, so two new notes with one path or title both look clean to it.
   const open = report.items.filter(item => item.state !== "already-linked");
@@ -176,7 +183,9 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   if (report.items.some(item => item.state !== "ready" && item.state !== "already-linked")) return admitted(report);
 
   // The previewed text holds the local date, so a batch that crosses midnight mixes two dates and its plan is already stale.
-  if (options.now() >= expires) throw new VaultPromoteRefusal("Local midnight passed during the preview, so it is already out of date. No plan was saved. Run the same amem vault-promote command again.");
+  // vmem does not receive the caller's TZ, so its own dates are compared as well.
+  const dates = new Set(report.items.flatMap(item => item.action === "create" ? [promotedAt(item.text ?? "")] : []));
+  if (dates.size > 1 || options.now() >= expires) throw new VaultPromoteRefusal("Midnight passed during the preview, so it is already out of date. No plan was saved. Run the same amem vault-promote command again.");
   report.state = "ready"; report.expiresAt = new Date(expires).toISOString();
   const prepared = prepareVaultPlan({ createdAt: new Date(started).toISOString(), expiresAt: report.expiresAt, vmemVersion: client.version,
     vault: { id: vault.id, rootDigest: hashJSON(vault.path), policyDigest: hashJSON(vault.policyDigestInput) },

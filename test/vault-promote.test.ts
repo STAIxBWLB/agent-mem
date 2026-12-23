@@ -45,8 +45,8 @@ test("listing shows screened candidates, vaults and labelled suggestions, and sa
   const f = await rig({ topics: ["pipelines", "queues"] }), listing = JSON.parse(await f.run(["--json"]));
   expect(listing.candidates.map((row: { id: string }) => row.id).sort()).toEqual([...f.ids].sort());
   expect(listing.candidates.every((row: { id: string; prefix: string }) => row.prefix.length >= 8 && row.id.startsWith(row.prefix))).toBe(true);
-  expect(listing.vaults).toEqual([{ id: "example", writable: true, domains: ["research", "projects"], registry: "/fixture/registry.yaml" }]);
-  expect(listing.suggested).toEqual({ vault: "example", source: "the only registered vault that accepts writes", topics: ["pipelines", "queues"] });
+  expect(listing.vaults).toEqual([{ id: "example", kind: "personal", eligible: true, domains: ["research", "projects"], registry: "/fixture/registry.yaml" }]);
+  expect(listing.suggested).toEqual({ vault: "example", source: "the only registered personal vault that accepts writes", topics: ["pipelines", "queues"] });
   expect(f.plans()).toEqual([]);
   const text = await f.run([]);
   expect(text).toContain("suggestions are never");
@@ -113,7 +113,7 @@ test("duplicates need a choice, a choice resolves them, and vmem refusals keep t
   expect(plan.items.map((item: { state: string }) => item.state)).toEqual(["needs-choice", "refused", "already-linked"]);
   expect(plan.items[1].issues[0].code).toBe("V04"); expect(f.plans()).toEqual([]); expect(f.exit()).toBe(1);
   const text = await f.run(["--select", f.ids.join(","), ...GOOD]);
-  expect(text).not.toContain("\u001b[31m"); expect(text).toContain(`--item ${a.slice(0, 8)}:action=create`);
+  expect(text).not.toContain("\u001b[31m"); expect(text).toContain(`--item ${a.slice(0, 8)}:action=create`); expect(text).toContain(`--item ${b.slice(0, 8)}:stem=<name>`);
   const chosen = JSON.parse(await f.run(["--select", `${a},${c}`, ...GOOD, "--item", `${a.slice(0, 8)}:action=create`, "--json"]));
   expect([chosen.state, chosen.items[0].state]).toEqual(["ready", "ready"]);
   f.configure({});
@@ -261,7 +261,7 @@ test("a batch that crosses local midnight or spends its time on the last note sa
   const f = await rig(), candidates = await vaultCandidates(f.store, { project: f.project, policy: createStandalonePolicy() }), client = openVmem(f.base, { env: f.env });
   const request = { select: f.ids[0]!, vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [] };
   const midnight = new Date(2026, 11, 24).getTime(), times = [midnight - 1000, midnight + 1000];
-  expect(() => buildVaultPlan(f.base, request, candidates, client, { now: () => times.shift()!, remaining: () => 1000 })).toThrow(/midnight passed/);
+  expect(() => buildVaultPlan(f.base, request, candidates, client, { now: () => times.shift()!, remaining: () => 1000 })).toThrow(/Midnight passed/);
   let left = 1;
   expect(() => buildVaultPlan(f.base, request, candidates, client, { now: () => NOON, remaining: () => left-- })).toThrow(/after 1 of 1 notes/);
   expect(f.plans()).toEqual([]);
@@ -297,4 +297,32 @@ test("a link-only selection does not ask for the topic list", async () => {
   const f = await rig(), id = f.ids[0]!; f.configure({ fail: "graph snapshot" });
   expect(JSON.parse(await f.run(["--select", id, "--vault", "example", "--item", `${id}:action=link:old`, "--json"])).state).toBe("ready");
   expect(f.calls().some(call => call.args[0] === "graph")).toBe(false);
+}, 30_000);
+
+test("organization vaults are never offered, suggested or accepted", async () => {
+  const f = await rig(), vault = (id: string, kind: string) => ({ id, path: `/fixture/${id}`, kind, write: "mcp", domains: ["research"], pii: "deny", piiPolicy: {} });
+  f.configure({ vaults: [vault("team", "org")] });
+  const only = JSON.parse(await f.run(["--json"]));
+  expect(only.vaults[0]).toMatchObject({ id: "team", kind: "org", eligible: false }); expect(only.suggested).toBeNull();
+  await expect(f.run(["--vault", "team"])).rejects.toMatchObject({ exitCode: 2 });
+  f.configure({ vaults: [vault("team", "org"), vault("mine", "personal")] });
+  expect(JSON.parse(await f.run(["--json"])).suggested.vault).toBe("mine");
+  const plan = JSON.parse(await f.run(["--select", f.ids[0]!, ...GOOD, "--vault", "team", "--json"]));
+  expect(plan.problems).toEqual([{ value: "--vault", items: [f.ids[0]!], message: "an organization vault; choose a personal vault", choices: ["mine"], source: "vmem vaults list" }]);
+  f.configure({ vaults: [vault("odd", "other")] }); await expect(f.run([])).rejects.toThrow(/unexpected vault kind/);
+  expect(f.plans()).toEqual([]); expect(f.calls().some(call => call.args[0] === "promote-from-amem")).toBe(false);
+}, 30_000);
+
+test("the time limit covers the last vault check, and previews with two dates save no plan", async () => {
+  const f = await rig(), candidates = await vaultCandidates(f.store, { project: f.project, policy: createStandalonePolicy() }), client = openVmem(f.base, { env: f.env });
+  const request = { select: f.ids.slice(0, 2).join(","), vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [] };
+  for (const fails of [false, true]) {
+    let lists = 0, left = 1000;
+    const slow = { ...client, vaults: () => { if (++lists === 2) { left = 0; if (fails) throw new Error("late"); } return client.vaults(); } };
+    expect(() => buildVaultPlan(f.base, request, candidates, slow, { now: () => NOON, remaining: () => left })).toThrow(/after 2 of 2 notes/);
+  }
+  const dated = (title: string, date: string) => ({ text: `---\n"title": "x"\n"promoted_at": "${date}"\n---\n# ${title}\n` });
+  f.configure({ previews: { [f.ids[0]!]: dated("One", "2026-12-23"), [f.ids[1]!]: dated("Two", "2026-12-24") } });
+  expect(() => buildVaultPlan(f.base, request, candidates, client, { now: () => NOON, remaining: () => 1000 })).toThrow(/Midnight passed/);
+  expect(f.plans()).toEqual([]);
 }, 30_000);
