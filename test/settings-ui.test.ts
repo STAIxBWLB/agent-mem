@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionContext } from "@staix/mcp-stdio";
@@ -77,6 +77,24 @@ function fixture() {
   const set = (values: Record<string, number>) => writeFileSync(join(base, "settings.json"), JSON.stringify(values));
   return { root, base, set, project: memoryProjectKey(root) };
 }
+
+test("HOME-only skill setup uses the caller's limits and protects its memory home", () => {
+  const { root, base, set } = fixture(), env = { HOME: root };
+  const memory = join(root, ".agenthub", "memory"), target = join(root, "skills");
+  const previous = process.env.AMEM_HOME;
+  mkdirSync(memory, { recursive: true });
+  set({ "skills.max_files": 256 });
+  writeFileSync(join(memory, "settings.json"), JSON.stringify({ "skills.max_files": 1 }));
+  try {
+    process.env.AMEM_HOME = base;
+    const preview = () => installSkills(target, "preview", undefined, "test", "amem setup --apply", env).actions[0]!;
+    expect(preview()).toMatchObject({ change: "refused", reason: expect.stringContaining("file count limit 1") });
+    symlinkSync(memory, target);
+    expect(preview()).toMatchObject({ change: "refused", reason: expect.stringContaining("inside the memory home") });
+  } finally {
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+  }
+});
 
 test("minimum inbox bounds preserve the settings alert and account for overflow", async () => {
   const { base, set } = fixture();

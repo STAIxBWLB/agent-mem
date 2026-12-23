@@ -13,7 +13,7 @@ import { SETUP_CONFIG_BYTES, updateTomlArray } from "./setup-toml.ts";
 import { amemBeforeAgentCommand, amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, compiledMcpLauncher, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { opencodeServer } from "./setup-opencode.ts";
 import { assertGeminiHome, assertGeminiRuntime, GEMINI_REMOVE, geminiAddCommand } from "./setup-gemini.ts";
-import { resolveSetupPaths, opencodeConfigRoot } from "./setup-paths.ts";
+import { resolveSetupPaths, opencodeConfigRoot, setupMemoryHome } from "./setup-paths.ts";
 import { JCODE_CAPTURE_EVENTS, jcodeHookCommands, putJcodeHooks } from "./setup-jcode.ts";
 /** jcode parses hook command lines shell-style and runs them directly (no shell), so single quotes group each path. */
 const jcodeHookCommand = (bun: string, entry: string) => `${quote(bun)} --smol ${quote(entry)} hook jcode`;
@@ -153,9 +153,7 @@ function workspaceBinding(options: SetupContext): WorkspaceBinding {
   if (![0, 1].includes(ignored.status ?? -1) || ignored.error) throw Error("Antigravity setup cannot verify configuration ignore status");
   return { root, ignored: ignored.status === 0, assertCurrent };
 }
-export function setupMemoryHome(env: NodeJS.ProcessEnv, home = realPath(resolve(env.HOME?.trim() || homedir()))): string {
-  return canonicalPath(memoryHome({ ...env, AGENTHUB_HOME: env.AGENTHUB_HOME?.trim() || join(home, ".agenthub") }));
-}
+export { setupMemoryHome };
 
 function context(options: SetupContext, workspace?: WorkspaceBinding) {
   const env = options.env ?? process.env, home = realPath(resolve(env.HOME?.trim() || homedir()));

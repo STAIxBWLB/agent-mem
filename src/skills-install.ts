@@ -3,10 +3,9 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSy
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalPath, realPath } from "./memory/platform.ts";
-import { memoryHome } from "./memory/home.ts";
 import { machineSettings } from "./memory/settings-file.ts";
 import { SKILLS_MAX_FILES, SKILLS_MAX_FILE_BYTES } from "./memory/settings-ui-defaults.ts";
-import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
+import { resolveSetupPaths, setupMemoryHome, type SetupEnvironment } from "./setup-paths.ts";
 import type { SetupTarget } from "./setup.ts";
 
 export const SKILL_NAMES = ["amem-status", "amem-recall", "amem-remember", "amem-review", "amem-ops"] as const;
@@ -126,7 +125,7 @@ function safeRoot(root: string, packageRoot: string, env: SetupEnvironment): Roo
     try { physical = realPath(absolute); }
     catch { throw new Error(`Skill root link ${absolute} targets ${target}, which is unavailable; repair the link and retry`); }
     if (!lstatSync(physical).isDirectory()) throw new Error(`Skill root link ${absolute} targets ${physical}, which is not a directory; choose a directory and retry`);
-    const home = canonicalPath(memoryHome(env)), source = canonicalPath(join(packageRoot, "skills"));
+    const home = setupMemoryHome(env), source = canonicalPath(join(packageRoot, "skills"));
     if (within(physical, home) || within(physical, source)) throw new Error(`Skill root link ${absolute} targets ${physical}, inside the memory home or package skills; choose another directory and retry`);
     return { root: physical, linkedFrom: absolute };
   }
@@ -166,7 +165,7 @@ export function installSkills(root: string, mode: "preview" | "apply" | "undo" |
   let version = packageVersion;
   let limits = protocolLimits;
   if (!rootError && (mode === "preview" || mode === "apply")) try {
-    const setting = machineSettings(memoryHome(env));
+    const setting = machineSettings(setupMemoryHome(env));
     limits = {
       maxFiles: Math.min(protocolLimits.maxFiles, setting("skills.max_files", SKILLS_MAX_FILES)),
       maxFileBytes: Math.min(protocolLimits.maxFileBytes, setting("skills.max_file_bytes", SKILLS_MAX_FILE_BYTES)),

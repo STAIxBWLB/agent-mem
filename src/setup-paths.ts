@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { memoryHome } from "./memory/home.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { geminiSettingsPath } from "./setup-gemini.ts";
 import type { SetupTarget } from "./setup.ts";
@@ -17,6 +18,10 @@ export interface SetupPaths {
   /** Pre-redirect targets, only for validating receipts made by an older setup version. */
   legacyPaths: Record<SetupTarget, string[]>;
   redirects: SetupRedirect[];
+}
+
+export function setupMemoryHome(env: NodeJS.ProcessEnv, home = realPath(resolve(env.HOME?.trim() || homedir()))): string {
+  return canonicalPath(memoryHome({ ...env, AGENTHUB_HOME: env.AGENTHUB_HOME?.trim() || join(home, ".agenthub") }));
 }
 
 /** Same fallback as setup inventory; assertOpencodeLayout separately rejects relative XDG_CONFIG_HOME. */
