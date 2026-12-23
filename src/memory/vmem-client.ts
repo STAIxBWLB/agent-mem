@@ -49,6 +49,9 @@ function list<T>(value: unknown, max: number, what: string, item: (entry: unknow
 }
 const optional = <T>(value: unknown, read: (value: unknown) => T): T | null => value === undefined || value === null ? null : read(value);
 
+/** The note path vmem gives a stem (its `notePath`). */
+const stemPath = (stem: string) => stem.startsWith("notes/") ? stem : `notes/${stem.endsWith(".md") ? stem : `${stem}.md`}`;
+
 /** The path as found, never its link target: a suite install links `vmem` to one launcher that picks the tool by the name it was started with. */
 function findVmem(path: string | undefined): string {
   for (const dir of (path ?? "").split(delimiter)) {
@@ -147,7 +150,13 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
       });
       if (value.ok && (value.preview !== true || path === null || typeof value.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.fingerprint))) malformed("preview");
       if (value.ok && action === "create" && (typeof value.text !== "string" || !value.text.trim())) malformed("preview");
-      if (!value.ok && !issues.length) malformed("preview");
+      // vmem 0.26.2 (`promoteFromAmem`, `applyWrite`): `ok` is false exactly when an issue is an error.
+      if (value.ok === issues.some(issue => issue.severity === "error")) malformed("preview");
+      const linked = optional(value.linked, item => text(item, 1024, "linked path"));
+      if (value.ok && action === "link" ? value.alreadyLinked !== (linked === path) : value.alreadyLinked === true) malformed("preview");
+      // A successful answer must be for the choice that was sent. A create request may still come back as a link: vmem found the note an
+      // earlier promotion wrote. A refused link request carries vmem's default action, create.
+      if (value.ok && action === "create" && (request.linkTo !== undefined || request.stem !== undefined && path !== stemPath(request.stem))) malformed("preview");
       let targetHash: string | null = null;
       if (value.ok && action === "link") {
         const note = record(json(["show", request.vault, path!, "--max-bytes", "1"], "linked note")) ?? malformed("linked note");
@@ -155,7 +164,7 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
       }
       return { ok: value.ok, action, path, text: optional(value.text, item => text(item, 1024 * 1024, "note text")), issues,
         possibleDuplicates: strings(value.possibleDuplicates, "duplicate list"), choices: strings(value.choices, "choice list"),
-        linked: optional(value.linked, item => text(item, 1024, "linked path")), alreadyLinked: value.alreadyLinked === true, targetHash };
+        linked, alreadyLinked: value.alreadyLinked === true, targetHash };
     },
   };
 }

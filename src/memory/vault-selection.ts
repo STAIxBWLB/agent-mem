@@ -33,9 +33,9 @@ export function resolveSelection<T extends { id: string; title: string | null }>
 
 /** The shortest unique prefix of at least eight characters for each listed ID. */
 export function shownPrefixes(ids: readonly string[]): Map<string, string> {
-  return new Map(ids.map(id => {
-    let length = SHOWN_PREFIX;
-    while (length < id.length && ids.some(other => other !== id && other.startsWith(id.slice(0, length)))) length++;
-    return [id, id.slice(0, length)];
-  }));
+  // In sorted order an ID shares its longest prefix with a neighbour, so no other pair needs a comparison.
+  const sorted = [...new Set(ids)].sort();
+  const shared = (a: string, b: string | undefined) => { let n = 0; while (b !== undefined && n < a.length && a[n] === b[n]) n++; return n; };
+  const lengths = new Map(sorted.map((id, i) => [id, Math.max(SHOWN_PREFIX, shared(id, sorted[i - 1]) + 1, shared(id, sorted[i + 1]) + 1)]));
+  return new Map(ids.map(id => [id, id.slice(0, lengths.get(id))]));
 }

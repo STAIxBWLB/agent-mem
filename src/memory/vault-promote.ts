@@ -79,8 +79,15 @@ export function vaultListing(candidates: readonly View[], client: VmemClient, va
 const fold = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[-_\s]+/g, " ").trim();
 /** The H1 as vmem 0.26.2 compares it (its `parseNotes` and `proseLines`): after the frontmatter, outside fenced code, without closing hashes. */
 export function noteHeading(source: string): string {
-  let fence: { char: string; size: number } | undefined;
-  for (const line of source.replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "").split(/\r?\n/)) {
+  let fence: { char: string; size: number } | undefined, body = source;
+  const opening = /^\uFEFF?---[ \t]*\r?\n/.exec(source);
+  if (opening) {
+    const closing = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/gm; closing.lastIndex = opening[0].length;
+    const end = closing.exec(source);
+    if (!end) return ""; // vmem cannot parse such a note and compares nothing
+    body = source.slice(end.index + end[0].length);
+  }
+  for (const line of body.split(/\r?\n/)) {
     const mark = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) { if (mark && mark[1]![0] === fence.char && mark[1]!.length >= fence.size && !mark[2]!.trim()) fence = undefined; continue; }
     if (mark && !(mark[1]![0] === "`" && mark[2]!.includes("`"))) { fence = { char: mark[1]![0]!, size: mark[1]!.length }; continue; }
@@ -123,7 +130,11 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
     return [view.id, { values: own.linkTo === undefined ? { ...shared, ...own } : { linkTo: own.linkTo }, chosen: create === true || own.linkTo !== undefined }];
   }));
 
-  const vaults = client.vaults(), offered = vaults.filter(eligible), vault = vaults.find(entry => entry.id === request.vault);
+  let previewed = 0;
+  const outOfTime = () => new VaultPromoteRefusal(`The preview reached its ${VAULT_PLAN_BUDGET_MS / 1000}-second limit after ${previewed} of ${selected.length} notes. No plan was saved. Select fewer notes with amem vault-promote --select.`);
+  /** A call that fails because the whole command ran out of time reports the progress; any other failure keeps its own message. */
+  const timed = <T>(call: () => T): T => { try { return call(); } catch (error) { if (options.remaining() <= 0) throw outOfTime(); throw error; } };
+  const vaults = timed(() => client.vaults()), offered = vaults.filter(eligible), vault = vaults.find(entry => entry.id === request.vault);
   const report: VaultPlanReport = { state: "not-ready", planId: null, expiresAt: null, vmemVersion: client.version, vault: vault ? row(vault) : null, logProject: "unverified", problems: [], items: [] };
   const all = selected.map(view => view.id);
   if (!vault || !eligible(vault)) {
@@ -132,7 +143,7 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
     return admitted(report);
   }
   const creates = all.filter(id => chosenValues.get(id)!.values.linkTo === undefined);
-  const topics = creates.length ? client.topicNotes(vault.id) : []; // a link uses no topic
+  const topics = creates.length ? timed(() => client.topicNotes(vault.id)) : []; // a link uses no topic
   const values = (id: string) => chosenValues.get(id)!.values;
   const problem = (value: string, items: string[], message: string, choices?: string[], source?: string) => { if (items.length) report.problems.push({ value, items, message, ...(choices ? { choices } : {}), ...(source ? { source } : {}) }); };
   problem("--domain", creates.filter(id => values(id).domain === undefined), "missing", vault.domains, "the vault's domains");
@@ -144,15 +155,13 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   if (report.problems.length) return admitted(report);
 
   const started = options.now(), expires = vaultPlanExpiry(started);
-  const outOfTime = () => new VaultPromoteRefusal(`The preview reached its ${VAULT_PLAN_BUDGET_MS / 1000}-second limit after ${report.items.length} of ${selected.length} notes. No plan was saved. Select fewer notes with amem vault-promote --select.`);
   const digests = new Map<string, string>();
   for (const view of selected) {
     if (options.remaining() <= 0) throw outOfTime();
     const { values: own, chosen } = chosenValues.get(view.id)!;
     let preview: VmemPreview;
-    try { preview = client.preview({ id: view.id, project: view.project, vault: vault.id, ...own }); }
+    try { preview = timed(() => client.preview({ id: view.id, project: view.project, vault: vault.id, ...own })); }
     catch (error) {
-      if (options.remaining() <= 0) throw outOfTime();
       if (!(error instanceof VaultPromoteRefusal) || error.declined === undefined) throw error;
       // vmem prints some refusals (a missing or ambiguous link target) as plain text without a code. They belong to this note only.
       preview = { ok: false, action: own.linkTo === undefined ? "create" : "link", path: null, text: null, issues: [{ code: "vmem", severity: "error", message: error.declined }],
@@ -161,13 +170,12 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
     digests.set(view.id, vaultContentDigest(preview));
     report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: stateOf(preview, chosen), values: own,
       action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
+    previewed++;
   }
   if (options.remaining() <= 0) throw outOfTime();
   // Each preview resolved the vault ID again. Listing the vaults once more finds a change without `--expected-root`, whose registry lock
   // would stay behind if a slow preview had to be killed.
-  let listed: VmemVault | undefined;
-  try { listed = client.vaults().find(entry => entry.id === vault.id); }
-  catch (error) { if (options.remaining() <= 0) throw outOfTime(); throw error; }
+  const listed = timed(() => client.vaults()).find(entry => entry.id === vault.id);
   if (options.remaining() <= 0) throw outOfTime();
   if (vaultIdentity(listed) !== vaultIdentity(vault))
     throw new VaultPromoteRefusal("The vault's path or write policy changed during the preview. No plan was saved. Check vmem vaults list, then run amem vault-promote again.");
@@ -176,8 +184,9 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   for (const a of open) for (const b of open) {
     if (a === b) continue;
     const samePath = a.path !== null && b.path !== null && a.path.normalize("NFC").toLowerCase() === b.path.normalize("NFC").toLowerCase();
-    const title = (item: VaultPlanItem) => fold(noteHeading(item.text ?? ""));
-    if (samePath || a.action === "create" && b.action === "create" && title(a) !== "" && title(a) === title(b)) a.conflictsWith.push(b.id);
+    // vmem requires both headings to be nonempty before it folds them: "---" and "___" both fold to nothing and still clash.
+    const left = noteHeading(a.text ?? ""), right = noteHeading(b.text ?? "");
+    if (samePath || a.action === "create" && b.action === "create" && left !== "" && right !== "" && fold(left) === fold(right)) a.conflictsWith.push(b.id);
   }
   for (const item of open) if (item.conflictsWith.length && item.state === "ready") item.state = "needs-choice";
   if (report.items.some(item => item.state !== "ready" && item.state !== "already-linked")) return admitted(report);

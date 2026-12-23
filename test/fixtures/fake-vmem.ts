@@ -30,7 +30,7 @@ if (import.meta.main) {
     const path = `notes/${link ?? flag("--stem") ?? title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.md`;
     // As in vmem, the fingerprint of a new note covers the whole vault, here `revision`.
     const fingerprint = createHash("sha256").update(JSON.stringify([config.revision ?? "r1", args])).digest("hex");
-    const base = { ok: true, action: link ? "link" : "create", applied: false, id, path, issues: [], ...(link ? {} : { text: `---\ntitle: x\n---\n# ${title}\n\nBody.\n` }), fingerprint, linked: null, preview: true };
+    const base = { ok: true, action: link ? "link" : "create", applied: false, id, path, issues: [], ...(link ? {} : { text: `---\ntitle: x\n---\n# ${title}\n\nBody.\n` }), fingerprint, linked: null, ...(link ? { alreadyLinked: false } : {}), preview: true };
     const result: Record<string, unknown> = { ...base, ...config.previews?.[id] };
     if (result.text === "__missing__") delete result.text;
     // vmem 0.26.2 throws for a missing link target: stderr only, exit 1.

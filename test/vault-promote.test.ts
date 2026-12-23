@@ -108,7 +108,7 @@ test("selection refuses project names and ambiguous or unknown prefixes", async 
 test("duplicates need a choice, a choice resolves them, and vmem refusals keep their codes", async () => {
   const f = await rig(), [a, b, c] = f.ids as [string, string, string];
   f.configure({ previews: { [a]: { possibleDuplicates: ["notes/old.md"], choices: ["create", "link-existing notes/old.md"], issues: [{ code: "V08", severity: "warning", message: "possible\u001b[31m duplicate\nline" }] },
-    [b]: { ok: false, issues: [{ code: "V04", severity: "error", message: "cannot derive an ASCII stem from the title; pass --stem" }] }, [c]: { action: "link", alreadyLinked: true, linked: "notes/c.md" } } });
+    [b]: { ok: false, issues: [{ code: "V04", severity: "error", message: "cannot derive an ASCII stem from the title; pass --stem" }] }, [c]: { action: "link", path: "notes/c.md", alreadyLinked: true, linked: "notes/c.md" } } });
   const plan = JSON.parse(await f.run(["--select", f.ids.join(","), ...GOOD, "--json"]));
   expect(plan.items.map((item: { state: string }) => item.state)).toEqual(["needs-choice", "refused", "already-linked"]);
   expect(plan.items[1].issues[0].code).toBe("V04"); expect(f.plans()).toEqual([]); expect(f.exit()).toBe(1);
@@ -326,3 +326,69 @@ test("the time limit covers the last vault check, and previews with two dates sa
   expect(() => buildVaultPlan(f.base, request, candidates, client, { now: () => NOON, remaining: () => 1000 })).toThrow(/Midnight passed/);
   expect(f.plans()).toEqual([]);
 }, 30_000);
+
+test("AC7: headings that fold to nothing still conflict, as in vmem, and empty headings do not", async () => {
+  const f = await rig(), [a, b] = f.ids as [string, string];
+  const states = async (left: string, right: string) => {
+    f.configure({ previews: { [a]: { text: `---\ntitle: x\n---\n${left}\n` }, [b]: { text: `---\ntitle: x\n---\n${right}\n` } } });
+    const plan = JSON.parse(await f.run(["--select", `${a},${b}`, ...GOOD, "--item", `${a}:stem=one`, "--item", `${b}:stem=two`, "--json"]));
+    return [plan.state, ...plan.items.map((item: { conflictsWith: string[] }) => item.conflictsWith)];
+  };
+  expect(await states("# ---", "# ___")).toEqual(["not-ready", [b], [a]]); expect(f.plans()).toEqual([]);
+  expect(await states("# ---", "# Other")).toEqual(["ready", [], []]);
+  expect(await states("#", "#")).toEqual(["ready", [], []]);
+  expect(noteHeading("\uFEFF--- \ntitle: x\n...\n# After dots\n")).toBe("After dots");
+  expect(noteHeading("---\ntitle: x\n# never closed\n")).toBe("");
+}, 30_000);
+
+test("a successful answer must match the request: link, file name, issues and link state", async () => {
+  const f = await rig(), id = f.ids[0]!, client = openVmem(f.base, { env: f.env }), base = { id, project: f.project, vault: "example" };
+  const answer = (previews: Record<string, unknown>, request: { linkTo?: string; stem?: string } = {}) => { f.configure({ previews: { [id]: previews } }); return client.preview({ ...base, ...request }); };
+  const create = { action: "create", path: "notes/new.md", text: "# New\n", alreadyLinked: undefined }, error = { code: "POLICY", severity: "error", message: "refused" };
+  expect(() => answer(create, { linkTo: "old" })).toThrow(/unexpected preview/);
+  // A refused link request carries vmem's default create action.
+  expect(answer({ ...create, ok: false, path: null, issues: [error] }, { linkTo: "old" })).toMatchObject({ ok: false, action: "create" });
+  // Link recovery: an ordinary request finds the note an earlier promotion wrote.
+  expect(answer({ action: "link", path: "notes/earlier.md", alreadyLinked: false, choices: ["link-only notes/earlier.md"] })).toMatchObject({ ok: true, action: "link", path: "notes/earlier.md" });
+  expect(answer({}, { stem: "chosen" }).path).toBe("notes/chosen.md");
+  expect(() => answer({ path: "notes/other.md" }, { stem: "chosen" })).toThrow(/unexpected preview/);
+  expect(() => answer({ issues: [error] })).toThrow(/unexpected preview/);
+  expect(() => answer({ ok: false, issues: [{ ...error, severity: "warning" }] })).toThrow(/unexpected preview/);
+  expect(() => answer({ alreadyLinked: true })).toThrow(/unexpected preview/);
+  expect(() => answer({ action: "link", path: "notes/a.md", linked: "notes/b.md", alreadyLinked: true })).toThrow(/unexpected preview/);
+  f.configure({ previews: { [id]: create } });
+  await expect(f.run(["--select", id, "--vault", "example", "--item", `${id}:action=link:old`])).rejects.toThrow(/unexpected preview/);
+  expect(f.plans()).toEqual([]);
+}, 60_000);
+
+test("running out of time during the topic list names the progress, and a single slow call keeps its own message", async () => {
+  const f = await rig(), candidates = await vaultCandidates(f.store, { project: f.project, policy: createStandalonePolicy() }), client = openVmem(f.base, { env: f.env });
+  const request = { select: f.ids.join(","), vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [] };
+  for (const [after, expected] of [[0, /after 0 of 3 notes/], [1000, /slow topic list/]] as const) {
+    let left = 1000;
+    const slow = { ...client, topicNotes: () => { left = after; throw new Error("slow topic list"); } };
+    expect(() => buildVaultPlan(f.base, request, candidates, slow, { now: () => NOON, remaining: () => left })).toThrow(expected);
+  }
+  expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("a title or file name vmem refuses never suggests creating the note again", async () => {
+  const f = await rig(), id = f.ids[0]!, p = id.slice(0, 8);
+  f.configure({ previews: { [id]: { ok: false, issues: [{ code: "V08", severity: "error", message: "a note with the same stem or normalized H1 already exists" }] } } });
+  for (const extra of [[], ["--item", `${id}:action=create`]]) {
+    const text = (await f.run(["--select", id, ...GOOD, ...extra])).replace(/\s+/g, " ");
+    expect(text).not.toContain("action=create"); expect(text).toContain(`--item ${p}:action=link:<note>, or leave this one out`);
+  }
+  expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("shown prefixes are the shortest unique ones and stay fast for many projects", async () => {
+  const { shownPrefixes } = await import("../src/memory/vault-selection.ts");
+  const ids = Array.from({ length: 400 }, (_, i) => new Bun.CryptoHasher("sha256").update(String(i)).digest("hex").slice(0, 32));
+  const close = [ids[0]!.slice(0, 12) + "f".repeat(20), ids[0]!.slice(0, 31) + (ids[0]!.endsWith("0") ? "1" : "0")], all = [...ids, ...close, ids[1]!];
+  const expected = new Map(all.map(id => { let n = 8; while (n < id.length && all.some(other => other !== id && other.startsWith(id.slice(0, n)))) n++; return [id, id.slice(0, n)]; }));
+  expect(shownPrefixes(all)).toEqual(expected);
+  // The old scan needed 400 million comparisons here.
+  const many = Array.from({ length: 20_000 }, (_, i) => new Bun.CryptoHasher("sha256").update(`m${i}`).digest("hex").slice(0, 32)), started = performance.now();
+  expect(shownPrefixes(many).size).toBe(20_000); expect(performance.now() - started).toBeLessThan(2000);
+});
