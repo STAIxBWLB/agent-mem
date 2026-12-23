@@ -55,8 +55,10 @@ test("project export, doctor and prune give the same result with a vault plan pr
   await look("warm"); // the first run may create derived indexes
   const without = await look("without"), read = plant(f.base), before = read(), present = await look("with");
   expect(present.counts).toEqual(without.counts);
-  expect(Object.keys(present.doctor)).toEqual(Object.keys(without.doctor)); expect(present.doctor.attention).toEqual(without.doctor.attention);
-  expect(Object.keys(present.prune)).toEqual(Object.keys(without.prune)); expect(present.prune.targets).toEqual(without.prune.targets);
+  const statuses = (report: { status: string; sections: Record<string, { status: string }> }) => [report.status, Object.entries(report.sections).map(([name, section]) => [name, section.status])];
+  expect(statuses(present.doctor)).toEqual(statuses(without.doctor)); expect(present.doctor.sections.duplicates).toEqual(without.doctor.sections.duplicates);
+  expect(present.prune.schema).toBe("agent-mem.prune-plan/v1");
+  for (const key of ["generation", "selectorRevision", "rows", "counts", "hasMore"]) expect(present.prune[key], key).toEqual(without.prune[key]);
   for (const value of [present.bytes, JSON.stringify(present.doctor), JSON.stringify(present.prune)]) { expect(value).not.toContain(MARK); expect(value).not.toContain("vault-plans"); }
   expect(read()).toBe(before);
 }, 60_000);

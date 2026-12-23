@@ -16,7 +16,7 @@ import { MemoryStore } from "../src/memory/store.ts";
 const EXEMPT = ["status", "status --json", "projects", "projects --all", "sync --status"];
 /** Not run here: they write outside the memory home, need a terminal or an agent host, or run until stopped. */
 const NOT_RUN = ["setup", "skills status", "skills remove", "skills export", "mcp", "hook", "ingest", "review walk", "completion", "help", "version"];
-const CASES = `consolidate|consolidate --project KEY|manifest|vault-candidates --limit 5|vault-candidates --all-projects --limit 5|vault-candidates --project KEY --limit 5
+const CASES = `consolidate|consolidate --project KEY|manifest|vault-promote|vault-promote --project KEY|vault-candidates --limit 5|vault-candidates --all-projects --limit 5|vault-candidates --project KEY --limit 5
 list --limit 5|list --limit 5 --history|search probe --limit 5|search probe --limit 5 --explain|search probe --all-projects --limit 5|brief --for probe --bytes 500|usage --limit 5|usage --limit 5 --json|usage --limit 5 --all
 eval --k 5|eval audit sample --n 1 --seed a --project KEY|eval audit score OUT|spool replay|gc --batches 1|gc --batches 1 --confirm|gc --empty-shards|gc --empty-shards --confirm
 capture export KEY --session a --format jsonl --read-only|capture prune --class hook --project KEY --before 2026-01-01|capture prune --class hook --all --before 2026-01-01|capture compact --project KEY|capture compact --all|capture offload --to OUT --project KEY|capture offload --to OUT --all

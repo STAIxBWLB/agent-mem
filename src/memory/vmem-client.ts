@@ -3,7 +3,6 @@ import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { memorySubprocessEnv } from "./platform.ts";
-import { singleLine } from "./style.ts";
 
 /**
  * #1165: the only connection to vault-mem is its installed `vmem` command, started on demand with an argument list and no shell.
@@ -13,6 +12,9 @@ export const VMEM_MIN_VERSION = "0.26.2";
 const CALL_MS = 30_000, OUTPUT_BYTES = 4 * 1024 * 1024, PAGES = 64;
 /** The keys vmem itself declares (`MCP_ENV_KEYS` in its src/runtime.ts). AMEM_HOME is always the home amem resolved. */
 const ENV_KEYS = ["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL"] as const;
+
+/** As in style.ts, which the plan writer must not import (#592). */
+const singleLine = (value: string): string => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
 
 /** A refusal with its cause and next step. A marked session sees it only after the policy screen. */
 export class VaultPromoteRefusal extends Error {

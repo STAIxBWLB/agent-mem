@@ -1953,9 +1953,9 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const { buildVaultPlan, vaultListing, VAULT_PLAN_BUDGET_MS } = await import("./memory/vault-promote.ts"), { openVmem } = await import("./memory/vmem-client.ts");
     const { vaultListingText, vaultPlanText } = await import("./memory/vault-promote-text.ts");
     const select = options["--select"], named = options["--project"], base = memoryHome();
-    if (options["--all-projects"] === true && (named !== undefined || select !== undefined)) throw new CommandUsageError("--all-projects only lists candidates; use --project <key> with --select");
-    if (select === undefined && ["--domain", "--topics", "--log-project", "--item"].some(key => options[key] !== undefined)) throw new CommandUsageError("--domain, --topics, --log-project and --item need --select");
-    if (actor === "agent" && (named !== undefined || options["--all-projects"] === true)) throw new AgentUsageError("agent-marked vault-promote reads only this project's candidates; run it from the project's directory.");
+    if (options["--all-projects"] === true && (named !== undefined || select !== undefined)) throw new CommandUsageError("--all-projects only lists candidates. Run amem vault-promote --project <key> with --select.");
+    if (select === undefined && ["--domain", "--topics", "--log-project", "--item"].some(key => options[key] !== undefined)) throw new CommandUsageError("--domain, --topics, --log-project and --item need --select. Run amem vault-promote to list the candidates.");
+    if (actor === "agent" && (named !== undefined || options["--all-projects"] === true)) throw new AgentUsageError("agent-marked vault-promote reads only this project's candidates. Run amem vault-promote without --project or --all-projects from the project's directory.");
     let candidates: Awaited<ReturnType<typeof vaultCandidates>>, skipped: Awaited<ReturnType<typeof vaultCandidatesAll>>["skipped"];
     if (actor === "agent") candidates = await agentVaultCandidates(context);
     else if (named !== undefined || options["--all-projects"] === true) {

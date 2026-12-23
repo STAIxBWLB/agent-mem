@@ -81,7 +81,7 @@ export const COMMANDS: Record<string, CommandDefinition> = {
       "--all-projects": flag("List every active project's candidates", "The reply says it crossed projects."), "--project": text("List one named project's candidates") } },
   "vault-promote": { group: "read", description: "Select vault candidates and preview them through vmem",
     details: "Without --select, lists the candidates, vaults and suggested values. With it, previews up to 20 notes and saves a private plan for up to one hour. Nothing is written to a vault. Needs vault-mem 0.26.2 or later.",
-    examples: ["amem vault-promote", "amem vault-promote --select 3f07a412,27718a28 --vault notes --domain research --topics pipelines --log-project data-tools"],
+    examples: ["amem vault-promote", "amem vault-promote --select 3f07a412 --vault example --json"],
     options: { ...json("the candidates or the plan"), "--select": text("Note IDs or unique prefixes, separated by commas"), "--vault": text("Registered vault ID"),
       "--domain": text("Domain for the new notes"), "--topics": text("Existing topic notes, separated by commas"),
       "--log-project": text("Project ID from the vault's registry", "Use - for no project. vmem checks it only when it writes the note."),

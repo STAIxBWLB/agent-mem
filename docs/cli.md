@@ -210,6 +210,51 @@ A refusal that says `nothing written` changed nothing, so correct the value and 
 | `L09`, project absent from the registry | Set `--log-project`. The preview does not check this value. Without the option, vmem uses the last part of the project key. |
 | `LINK` | The note exists but the link failed. Run the preview again and confirm the link it offers. |
 
+Running the promotion again records a missing link, but it never restores a missing log line. First check that the line is really missing, because vmem accepts a second identical line without a warning. Raise `--limit` if the note is not recent:
+
+```sh
+vmem log tail example-vault --type LEARN --limit 200
+```
+
+If no line has the note's full ID, add it once:
+
+```sh
+vmem log append example-vault LEARN example-project \
+  mem:0123abcd0123abcd0123abcd0123abcd "promoted: decision" --dest notes/example-note.md
+```
+
+Replace `decision` with the kind that `amem show` prints. The new line has the time of the repair. A note linked with `--link-to` has no log line, so add none.
+
+### Preview several notes at once
+
+`amem vault-promote` selects candidates by short ID and previews up to 20 of them through `vmem`. It needs vmem 0.26.2 or later on `PATH`. It only previews: to write a note, use the steps above.
+
+```sh
+amem vault-promote
+amem vault-promote --select 0123abcd,4567cdef --vault example-vault \
+  --domain research --topics example-topic --log-project example-project
+```
+
+The first command lists the candidates, the registered vaults and suggested values. Suggestions are never filled in for you. The second shows each note's action, path and issues. Add `--json` to read the full text.
+
+| Option | Use |
+| --- | --- |
+| `--select <id>,<id>` | Candidate IDs or unique prefixes of at least 6 characters. |
+| `--vault`, `--domain`, `--topics` | Required for new notes. A missing or unknown value is refused with the valid choices. |
+| `--log-project <id>` | Required for new notes. Use `-` for no project. vmem cannot list the choices and checks the value only when it writes the note, so the preview labels it unverified and names the registry file. |
+| `--item <id>:<key>=<value>` | A value for one note; repeat as needed. Keys are `domain`, `topics`, `type`, `stem`, `log-project` and `action`. |
+| `--project <key>` | Select from another project. Agent-marked sessions can select only from their own project. |
+| `--all-projects` | List every project's candidates. Not valid with `--select`. |
+
+| State | Meaning |
+| --- | --- |
+| `ready` | vmem accepts the preview. |
+| `already-linked` | The entry already has its vault note. |
+| `needs-choice` | A similar note exists, or two selected notes have the same path or title. Choose with `--item <id>:action=create`, `--item <id>:action=link:<note>` or `--item <id>:stem=<name>`. |
+| `refused` | vmem refused the note. The message keeps its code from the table above. |
+
+A plan is saved only when every note is `ready` or `already-linked`; otherwise the command exits 1. The plan is a private file under `vault-plans/` in the memory home. It holds note IDs, the values you chose and digests, never note text, titles or paths. It expires after one hour or at local midnight, whichever is first, and the next saved plan removes expired ones.
+
 ## Compiled hook setup
 
 `amem setup hook-runtime [--apply|--undo] [--json]` previews, prepares or retires the local hook for the current installation. Setup can finish successfully even if the optional build fails. Check `hookRuntimeStatus` in JSON for the result and `hookRuntime` for the explanation and next step. Host setup includes both fields when it prepares the running installation. A build failure leaves source execution available. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for supported platforms, disk space and reapplying after an upgrade.
