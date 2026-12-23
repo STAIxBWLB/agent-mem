@@ -1950,12 +1950,16 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesAllText(result, outputStyle(context, options)), reports.vaultReportText(result.projects, result.crossedProjects, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }, result.skipped));
   }
   if (sub === "vault-promote") {
-    const { buildVaultPlan, vaultListing, VAULT_PLAN_BUDGET_MS } = await import("./memory/vault-promote.ts"), { openVmem } = await import("./memory/vmem-client.ts");
+    const { buildVaultPlan, checkVaultRequest, resolveVaultRequest, vaultListing, VAULT_PLAN_BUDGET_MS } = await import("./memory/vault-promote.ts"), { openVmem } = await import("./memory/vmem-client.ts");
     const { vaultListingText, vaultPlanText } = await import("./memory/vault-promote-text.ts");
     const select = options["--select"], named = options["--project"], base = memoryHome();
     if (options["--all-projects"] === true && (named !== undefined || select !== undefined)) throw new CommandUsageError("--all-projects only lists candidates. Run amem vault-promote --project <key> with --select.");
     if (select === undefined && ["--domain", "--topics", "--log-project", "--item"].some(key => options[key] !== undefined)) throw new CommandUsageError("--domain, --topics, --log-project and --item need --select. Run amem vault-promote to list the candidates.");
     if (actor === "agent" && (named !== undefined || options["--all-projects"] === true)) throw new AgentUsageError("agent-marked vault-promote reads only this project's candidates. Run amem vault-promote without --project or --all-projects from the project's directory.");
+    const value = (key: string) => options[key] === undefined ? undefined : String(options[key]), vault = value("--vault"), domain = value("--domain"), topics = value("--topics"), logProject = value("--log-project");
+    const request = select === undefined ? undefined : { select: String(select), items: repeated(argv, "--item"), ...(vault === undefined ? {} : { vault }), ...(domain === undefined ? {} : { domain }),
+      ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) };
+    if (request) checkVaultRequest(request); // before any candidate is read
     let candidates: Awaited<ReturnType<typeof vaultCandidates>>, skipped: Awaited<ReturnType<typeof vaultCandidatesAll>>["skipped"];
     if (actor === "agent") candidates = await agentVaultCandidates(context);
     else if (named !== undefined || options["--all-projects"] === true) {
@@ -1967,17 +1971,16 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: newReadDeadline(base) });
       try { candidates = store ? await vaultCandidates(store, { project, policy: policyOf(), limit: 200 }) : []; } finally { store?.close(); }
     }
+    if (request) resolveVaultRequest(request, candidates); // before vmem is started
     const started = performance.now(), remaining = () => VAULT_PLAN_BUDGET_MS - (performance.now() - started);
-    const client = openVmem(base, { env: { ...process.env, ...context.env }, remaining }), layout = { columns: reportWidth(context) ?? 80 }, value = (key: string) => options[key] === undefined ? undefined : String(options[key]);
-    if (select === undefined) {
-      const listing = vaultListing(candidates, client, value("--vault"), skipped);
+    const client = openVmem(base, { env: { ...process.env, ...context.env }, remaining }), layout = { columns: reportWidth(context) ?? 80 };
+    if (request === undefined) {
+      const listing = vaultListing(candidates, client, vault, skipped);
       administrative(listing);
       return options["--json"] ? JSON.stringify(listing, null, 2) : administrative(vaultListingText(listing, outputStyle(context, options), layout));
     }
-    const vault = value("--vault"), domain = value("--domain"), topics = value("--topics"), logProject = value("--log-project");
     let shown = "";
-    const plan = buildVaultPlan(base, { select: String(select), items: repeated(argv, "--item"), ...(vault === undefined ? {} : { vault }), ...(domain === undefined ? {} : { domain }),
-      ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) }, candidates, client, { now: context.now ?? Date.now, remaining, recordable: (view, path) => policyOf().screenStandalone({ entry: view, path }), admit: report => { administrative(report); shown = administrative(vaultPlanText(report, outputStyle(context, options), layout)); } });
+    const plan = buildVaultPlan(base, request, candidates, client, { now: context.now ?? Date.now, remaining, recordable: (view, path) => policyOf().screenStandalone({ entry: view, path }), admit: report => { administrative(report); shown = administrative(vaultPlanText(report, outputStyle(context, options), layout)); } });
     if (plan.state !== "ready") context.onExitCode?.(EXIT.fail);
     return options["--json"] ? JSON.stringify(plan, null, 2) : shown;
   }

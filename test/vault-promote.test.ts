@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
@@ -521,3 +521,29 @@ test("an entry that got a link to another note after it was selected is refused"
     expect(plan.planId).toBeNull(); expect(plan.items[0]).toMatchObject({ state: "refused", issues: [{ code: "amem", message: expect.stringContaining("already linked to notes/other.md") }] });
   }
 }, 30_000);
+
+test("AC3: wrong arguments are refused before any candidate is read, and an unknown prefix before vmem is started", async () => {
+  const f = await rig(), [a, b] = f.ids as [string, string], vmemless = { ...f.env, PATH: "/usr/bin:/bin" };
+  const run = (args: string[], env: Record<string, string>) => runCli(["vault-promote", ...args], { cwd: f.cwd, env, stdinTTY: false, now: () => NOON });
+  const wrong: [string[], RegExp][] = [[["--select", "export-tool"], /note IDs or unique prefixes.*--project/], [["--select", " , "], /one or more note IDs/], [["--select", `${a},nope`], /note IDs/], [["--select", a, "--domain=-x"], /--domain/], [["--select", a, "--topics", ","], /--topics/],
+    [["--select", a, "--log-project", "Bad Name"], /--log-project/], [["--select", a, "--item", "nope"], /--item takes/], [["--select", a, "--item", `${a}:title=x`], /--item keys/], [["--select", a, "--item", `${a}:stem=x`, "--item", `${a}:stem=y`], /twice/],
+    [["--select", a, "--item", `${a}:stem=x`, "--item", `${a}:action=link:y`], /action=link/]];
+  const sessions = [vmemless, { ...vmemless, CODEX_THREAD_ID: "fixture" }];
+  // With its folder closed, a store read fails with another error, so these refusals prove that none was tried.
+  const shards = dirname(shardDir(f.base, f.project)); f.store.close(); chmodSync(shards, 0o000);
+  try {
+    for (const env of sessions) {
+      for (const [args, message] of wrong) await expect(run(args, env)).rejects.toMatchObject({ exitCode: 2, message: expect.stringMatching(message) });
+      const read = await run(["--select", "123456"], env).catch(error => error as Error & { exitCode?: number });
+      expect(read).toBeInstanceOf(Error); expect((read as { exitCode?: number }).exitCode).not.toBe(2);
+    }
+  } finally { chmodSync(shards, 0o700); }
+  for (const env of sessions) {
+    await expect(run(["--select", "123456"], env)).rejects.toMatchObject({ exitCode: 2, message: expect.stringMatching(/No listed candidate/) });
+    await expect(run(["--select", a, "--item", `${b}:stem=x`], env)).rejects.toMatchObject({ exitCode: 2, message: expect.stringMatching(/given in --select/) });
+    // Two prefixes of one note: the text alone does not show that the key is given twice.
+    await expect(run(["--select", a, "--item", `${a}:stem=x`, "--item", `${a.slice(0, 10)}:stem=y`], env)).rejects.toMatchObject({ exitCode: 2, message: expect.stringMatching(/twice/) });
+    await expect(run(["--select", `${a},${a.slice(0, 10)}`, ...GOOD], env)).rejects.toMatchObject({ exitCode: 1, message: expect.stringMatching(/nstall/) });
+  }
+  expect(f.plans()).toEqual([]);
+}, 60_000);

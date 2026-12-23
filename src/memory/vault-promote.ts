@@ -1,7 +1,7 @@
 import { hashJSON, validVaultPath } from "./generation.ts";
 import type { View } from "./store.ts";
 import type { VaultCandidatesAll } from "./cross-project.ts";
-import { resolveSelection, shownPrefixes } from "./vault-selection.ts";
+import { invalidPrefix, resolveSelection, shownPrefixes } from "./vault-selection.ts";
 import { expireVaultPlans, prepareVaultPlan, saveVaultPlan, vaultPlanExpiry, type VaultPlanValues } from "./vault-plan-store.ts";
 import { VaultPromoteRefusal, type VmemClient, type VmemIssue, type VmemPreview, type VmemVault } from "./vmem-client.ts";
 
@@ -48,30 +48,56 @@ const logProjectOf = (value: string, option: string): string =>
 /** The values given for one note that only a new note can use. */
 const newNoteKeys = (values: VaultPlanValues): string[] => [...(values.domain === undefined ? [] : ["domain"]), ...(values.topics === undefined ? [] : ["topics"]), ...(values.type === undefined ? [] : ["type"]),
   ...(values.stem === undefined ? [] : ["stem"]), ...(values.logProject === undefined ? [] : ["log-project"])];
-function overridesOf(entries: readonly string[], selected: readonly View[]): Map<string, VaultPlanValues & { create?: true }> {
-  const out = new Map<string, VaultPlanValues & { create?: true }>(), given = new Set<string>();
-  for (const entry of entries) {
-    const match = /^((?:mem:)?[A-Fa-f0-9]{6,32}):([a-z-]+)=(.+)$/.exec(entry);
-    if (!match) return usage("--item takes <id or prefix>:<key>=<value>, with key domain, topics, type, stem, log-project or action.");
-    const found = resolveSelection([match[1]!], selected);
-    if ("refusal" in found) return usage(`--item must name one note given in --select. ${found.refusal}`);
-    const id = found.selected[0]!.id, values = out.get(id) ?? {}, key = match[2]!, value = match[3]!, option = `--item ${key}`;
-    // A later value would replace the earlier one without a word.
-    if (given.has(`${id}:${key}`)) return usage(`--item gives ${key} twice for ${match[1]}. Give each key once per note.`);
-    given.add(`${id}:${key}`);
-    if (key === "domain") values.domain = plain(value, option, 200);
-    else if (key === "topics") values.topics = topicList(value, option);
-    else if (key === "type") values.type = plain(value, option, 100);
-    else if (key === "stem") values.stem = plain(value, option, 200);
-    else if (key === "log-project") values.logProject = logProjectOf(value.trim(), option);
-    else if (key === "action" && value === "create") values.create = true;
-    else if (key === "action" && value.startsWith("link:")) values.linkTo = plain(value.slice(5), option);
-    else return usage("--item keys are domain, topics, type, stem, log-project and action. action takes create or link:<note>.");
-    out.set(id, values);
+type ItemValues = VaultPlanValues & { create?: true };
+interface ItemValue { token: string; key: string; values: ItemValues }
+function itemValue(entry: string): ItemValue {
+  const match = /^((?:mem:)?[A-Fa-f0-9]{6,32}):([a-z-]+)=(.+)$/.exec(entry);
+  if (!match) return usage("--item takes <id or prefix>:<key>=<value>, with key domain, topics, type, stem, log-project or action.");
+  const key = match[2]!, value = match[3]!, option = `--item ${key}`, parsed = (values: ItemValues): ItemValue => ({ token: match[1]!, key, values });
+  if (key === "domain") return parsed({ domain: plain(value, option, 200) });
+  if (key === "topics") return parsed({ topics: topicList(value, option) });
+  if (key === "type") return parsed({ type: plain(value, option, 100) });
+  if (key === "stem") return parsed({ stem: plain(value, option, 200) });
+  if (key === "log-project") return parsed({ logProject: logProjectOf(value.trim(), option) });
+  if (key === "action" && value === "create") return parsed({ create: true });
+  if (key === "action" && value.startsWith("link:")) return parsed({ linkTo: plain(value.slice(5), option) });
+  return usage("--item keys are domain, topics, type, stem, log-project and action. action takes create or link:<note>.");
+}
+/** Collect the values of each note. None may replace another one or be dropped without a word. */
+function collect(items: readonly ItemValue[], noteOf: (item: ItemValue) => string): Map<string, ItemValues> {
+  const out = new Map<string, ItemValues>(), given = new Set<string>();
+  for (const item of items) {
+    const note = noteOf(item);
+    if (given.has(`${note}:${item.key}`)) usage(`--item gives ${item.key} twice for ${item.token}. Give each key once per note.`);
+    given.add(`${note}:${item.key}`); out.set(note, { ...out.get(note), ...item.values });
   }
-  for (const [id, values] of out) if (values.linkTo !== undefined && newNoteKeys(values).length)
-    return usage(`--item gives ${newNoteKeys(values).join(", ")} for ${id.slice(0, 8)}, but action=link uses an existing note as it is. Remove those values or the link.`);
+  for (const [note, values] of out) if (values.linkTo !== undefined && newNoteKeys(values).length)
+    usage(`--item gives ${newNoteKeys(values).join(", ")} for ${note.slice(0, 8)}, but action=link uses an existing note as it is. Remove those values or the link.`);
   return out;
+}
+/** Everything the arguments alone can show to be wrong. It runs before any candidate is read. */
+export function checkVaultRequest(request: VaultPlanRequest): { tokens: string[]; shared: VaultPlanValues; items: ItemValue[] } {
+  const tokens = request.select.split(",").map(token => token.trim()).filter(Boolean);
+  if (!tokens.length) usage("--select takes one or more note IDs or prefixes, separated by commas.");
+  for (const token of tokens) { const wrong = invalidPrefix(token); if (wrong) usage(wrong); }
+  const shared: VaultPlanValues = {
+    ...(request.domain === undefined ? {} : { domain: plain(request.domain, "--domain", 200) }), ...(request.topics === undefined ? {} : { topics: topicList(request.topics, "--topics") }),
+    ...(request.logProject === undefined ? {} : { logProject: logProjectOf(request.logProject, "--log-project") }) };
+  const items = request.items.map(itemValue);
+  collect(items, item => item.token.replace(/^mem:/, "").toLowerCase());
+  return { tokens, shared, items };
+}
+/** Resolve the request inside the screened candidates. It runs before vmem is started. */
+export function resolveVaultRequest(request: VaultPlanRequest, candidates: readonly View[]): { selected: View[]; shared: VaultPlanValues; overrides: Map<string, ItemValues> } {
+  const { tokens, shared, items } = checkVaultRequest(request), found = resolveSelection(tokens, candidates);
+  if ("refusal" in found) return usage(found.refusal);
+  const selected = found.selected;
+  if (selected.length > VAULT_PLAN_MAX_ITEMS) usage(`One plan takes at most ${VAULT_PLAN_MAX_ITEMS} notes; ${selected.length} were selected. Select fewer with --select.`);
+  const overrides = collect(items, item => {
+    const one = resolveSelection([item.token], selected);
+    return "refusal" in one ? usage(`--item must name one note given in --select. ${one.refusal}`) : one.selected[0]!.id;
+  });
+  return { selected, shared, overrides };
 }
 
 export function vaultListing(candidates: readonly View[], client: VmemClient, vaultId?: string, skipped?: VaultCandidatesAll["skipped"]): VaultListing {
@@ -133,16 +159,7 @@ const earlierNote = (prefix: string, path: string): VmemIssue => {
 export function buildVaultPlan(base: string, request: VaultPlanRequest, candidates: readonly View[], client: VmemClient, options: { now: () => number; remaining: () => number; admit?: (report: VaultPlanReport) => void; /** False when amem could not store a vault link to this path. */ recordable?: (view: View, path: string) => boolean }): VaultPlanReport {
   // Every report passes `admit` in its final form; a policy that withholds it must leave no plan behind.
   const admitted = (report: VaultPlanReport) => { options.admit?.(report); return report; };
-  const tokens = request.select.split(",").map(token => token.trim()).filter(Boolean);
-  if (!tokens.length) usage("--select takes one or more note IDs or prefixes, separated by commas.");
-  const found = resolveSelection(tokens, candidates);
-  if ("refusal" in found) return usage(found.refusal);
-  const selected = found.selected;
-  if (selected.length > VAULT_PLAN_MAX_ITEMS) usage(`One plan takes at most ${VAULT_PLAN_MAX_ITEMS} notes; ${selected.length} were selected. Select fewer with --select.`);
-  const overrides = overridesOf(request.items, selected), prefixes = shownPrefixes(candidates.map(view => view.id));
-  const shared: VaultPlanValues = {
-    ...(request.domain === undefined ? {} : { domain: plain(request.domain, "--domain", 200) }), ...(request.topics === undefined ? {} : { topics: topicList(request.topics, "--topics") }),
-    ...(request.logProject === undefined ? {} : { logProject: logProjectOf(request.logProject, "--log-project") }) };
+  const { selected, shared, overrides } = resolveVaultRequest(request, candidates), prefixes = shownPrefixes(candidates.map(view => view.id));
   const chosenValues = new Map(selected.map(view => {
     const { create, ...own } = overrides.get(view.id) ?? {};
     // A link to an existing note writes no note and no log event, so the shared create values do not apply to it.
