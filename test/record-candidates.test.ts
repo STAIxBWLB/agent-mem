@@ -15,7 +15,9 @@ import { readRecordKindShadowStatus, recordKindShadow } from "../src/memory/reco
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 
-const session = (n: number) => captureSessionKey(`session-${n}`)!, at = (n: number) => new Date(Date.parse("2026-11-11T00:00:00.000Z") + n * 1000).toISOString();
+const session = (n: number) => captureSessionKey(`session-${n}`)!;
+const recordTimeOrigin = Date.now() - 86_400_000;
+const at = (n: number) => new Date(recordTimeOrigin + n * 1000).toISOString();
 function row(id: number, excerpt: string, extra: Partial<CaptureRow> = {}): CaptureRow {
   const anchors = /^amem: [^|]+ \| ([^|]+) \|/.exec(excerpt)?.[1]?.trim() ?? "-";
   return { id, at: at(id), project: "project", agent: "claude", event: "Record", tool: null, status: null,
@@ -209,7 +211,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "amem-record-candidates-")), project = "project";
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "machine.json"), JSON.stringify({ id: "a".repeat(16), label: "fixture" }), { mode: 0o600 });
-  let now = Date.parse("2026-11-11T00:00:00.000Z");
+  let now = recordTimeOrigin;
   const store = new MemoryStore({ memoryDir: root, deferPromotions: true, screen: () => "promote", now: () => now++ }),
     candidates = new CandidateStore({ memoryDir: root }), capture = new CaptureStore({ memoryDir: root, project });
   cleanup.push(() => store.close(), () => candidates.close(), () => capture.close());
@@ -235,7 +237,7 @@ function fixture() {
 }
 
 test("record-kind shadow is opt-in, receives only raw kind/text, and leaves candidate and capture bytes identical", async () => {
-  const now = spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-12T00:00:00.000Z"));
+  const now = spyOn(Date, "now").mockReturnValue(recordTimeOrigin + 86_400_000);
   const baseline = fixture(), shadowed = fixture();
   try {
     const record = "amem: fix | src/writer.ts#lease | deadline exceeded -> shorten the lease";

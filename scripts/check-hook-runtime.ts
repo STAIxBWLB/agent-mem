@@ -140,6 +140,34 @@ function cleanMetric(metric: string | undefined) {
   return !!metric && metric !== "none" && !metric.includes('"abandonedChildren"') && !metric.includes('"captureDrops"');
 }
 
+// Only after the timed call. An acknowledged hook receipt can still be in the
+// capture store's spool. A store opened under contention may stay contended.
+async function recoveredCaptureRows(f: Fixture) {
+  const deadline = performance.now() + 1000;
+  let state = "busy", remaining: number | undefined;
+  do {
+    try {
+      const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, busyTimeoutMs: 0 });
+      try {
+        const { drained, skipped } = store.drain();
+        strictEqual(skipped, 0, "Invalid spooled capture during recovery");
+        if (drained && captureBriefNeedsRefresh(store, 0, true))
+          buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
+        const spool = join(store.dir, "spool");
+        remaining = existsSync(spool) ? readdirSync(spool).filter(name => name !== ".writing").length : undefined;
+        if (remaining === 0) return await captureRows(f);
+        state = remaining === undefined ? "busy" : "store spool still pending";
+      } finally { store.close(); }
+    } catch (error) {
+      const cause = snapshotReadError(error);
+      if (cause !== "busy" && cause !== "locked") throw error;
+      state = cause;
+    }
+    await Bun.sleep(10);
+  } while (performance.now() < deadline);
+  throw new Error(`capture recovery timed out (${state}, last observed spool segments: ${remaining ?? "unknown"}). Check for a live capture writer.`);
+}
+
 export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number, home = f.env.HOME!, notices = warnings, preToolRun?: number) {
   const pending = readHookSpoolStatus(f.base);
   strictEqual(pending.complete && pending.active.files + pending.reserve.files, 1, "Expected one publication to recover: " + label);
@@ -171,7 +199,7 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
     strictEqual(drained.blocked, 0);
     strictEqual(drained.captured.length, 1);
   }
-  const rows = (await captureRows(f)).map(comparableRow).sort();
+  const rows = (await recoveredCaptureRows(f)).map(comparableRow).sort();
   const spool = readHookSpoolStatus(f.base);
   const remaining = spool.complete ? spool.active.files + spool.reserve.files : -1;
   log("queued-recovery", { label, captured: drained.captured.length, blocked: drained.blocked, rows: rows.length, pending: remaining, wallMs });
@@ -189,7 +217,7 @@ export async function verifyFallbackCapture(f: Fixture, run: number, home: strin
   const pending = spool.active.files + spool.reserve.files;
   ok(pending <= 1);
   if (pending) await replayQueued(f, expected, "JIT fallback", wallMs, home, [], run);
-  const rows = await captureRows(f), final = readHookSpoolStatus(f.base);
+  const rows = await recoveredCaptureRows(f), final = readHookSpoolStatus(f.base);
   ok(final.complete);
   requireRecoveredRows(rows.map(comparableRow), expected, final.active.files + final.reserve.files);
   strictEqual(new Set(rows.map(row => row.id)).size, 2);
