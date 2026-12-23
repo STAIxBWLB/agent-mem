@@ -93,6 +93,58 @@ test("offload rejects an in-home target and a stale preview before writing an ar
   expect(readFileSync(existing, "utf8")).toBe("keep");
 });
 
+test("offload sees a committed append in an open writer's WAL after manifest publication", async () => {
+  const { base, to, add } = fixture(), project = "github.com/fixture/offload-wal";
+  const first = add(project, "first"), request = { to, project };
+  const preview = await previewCaptureOffload(base, request);
+  let store: CaptureStore | undefined;
+  captureOffloadHooks.link = (temporary, destination) => {
+    linkSync(temporary, destination);
+    if (!String(destination).endsWith(".json")) return;
+    store = new CaptureStore({ memoryDir: base, project });
+    store.append({ project, agent: "claude", event: "PostToolUse", excerpt: "later" });
+    expect(statSync(first.file + "-wal").size).toBeGreaterThan(0);
+  };
+  try { await confirmCaptureOffload(base, request, preview.fingerprint); }
+  finally { store?.close(); }
+  expect((await previewCaptureOffload(base, request)).shards[0]).toMatchObject({ first: first.id + 1, rows: 1 });
+});
+
+test.each(["append", "rewrite", "delete", "withheld rewrite"])("offload checks the published range after a concurrent %s", async change => {
+  const { base, to, add } = fixture(), project = "github.com/fixture/offload-range";
+  const first = add(project, "first"), last = add(project, "second");
+  if (change === "withheld rewrite") {
+    const db = new Database(first.file);
+    try { db.run("UPDATE rows SET excerpt = ? WHERE id = ?", ["-----BEGIN PRIVATE KEY-----", first.id]); }
+    finally { db.close(); }
+  }
+  const request = { to, project }, preview = await previewCaptureOffload(base, request);
+  if (change === "withheld rewrite") expect(preview.shards[0]?.withheld).toBe(1);
+  let suffix: number | undefined;
+  captureOffloadHooks.link = (temporary, destination) => {
+    linkSync(temporary, destination);
+    if (!String(destination).endsWith(".json")) return;
+    // Include a genuine append even in the negative cases: a larger max(id) alone proves nothing.
+    suffix = add(project, "later").id;
+    if (change === "append") return;
+    const db = new Database(first.file);
+    try {
+      db.query(change === "delete" ? "DELETE FROM rows WHERE id = ?" : "UPDATE rows SET excerpt = 'other' WHERE id = ?").run(first.id);
+    } finally { db.close(); }
+  };
+  const confirm = confirmCaptureOffload(base, request, preview.fingerprint);
+  if (change === "append") {
+    expect((await confirm).shards[0]).toMatchObject({ through: last.id, rows: 2 });
+    expect((await previewCaptureOffload(base, request)).shards[0]).toMatchObject({ first: suffix, through: suffix, rows: 1 });
+  } else await expect(confirm).rejects.toThrow("Capture or its destination changed");
+  expect(suffix).toBeGreaterThan(last.id);
+  const db = new Database(first.file, { readonly: true });
+  try {
+    expect(db.query("SELECT value FROM meta WHERE key = 'offload-through-id'").get())
+      .toEqual(change === "append" ? { value: String(last.id) } : null);
+  } finally { db.close(); }
+});
+
 test("offload reuses an exact durable file after interruption and refuses changed bytes", async () => {
   const { base, to, add } = fixture(), project = "github.com/fixture/offload-crash";
   const first = add(project, "first archived fixture");

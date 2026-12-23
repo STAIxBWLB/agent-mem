@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- Capture offload now advances the watermark through the published rows when a hook appends after manifest publication. The next preview starts with the new rows. Refs #1116.
+
 ## 0.66.0
 
 ### Added
