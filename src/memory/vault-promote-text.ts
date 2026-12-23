@@ -58,7 +58,8 @@ function itemLines(report: Report, item: VaultPlanItem): void {
   else if (item.conflictsWith.length) report.note(`If only the path is the same, give one of them another file name with --item ${p}:stem=<name>. vmem never creates two notes with the same title, so then leave one out.`);
   // An error-level V08 is a refusal: choosing create again would get the same answer.
   else if (taken) report.note(`vmem will not create this note, because one with this file name or title exists. Link that note with --item ${p}:action=link:<note>, or leave this one out. If only the file name is taken, use --item ${p}:stem=<name>.`);
-  else if (item.state === "needs-choice") report.note(`Choose with --item ${p}:action=create or --item ${p}:action=link:<note>.`);
+  // For an existing note the issue above already names the one option that is left.
+  else if (item.state === "needs-choice" && item.action === "create") report.note(`Choose with --item ${p}:action=create or --item ${p}:action=link:<note>.`);
 }
 
 export function vaultPlanText(plan: VaultPlanReport, s: Style = PLAIN, opts: RenderOptions = {}): string {

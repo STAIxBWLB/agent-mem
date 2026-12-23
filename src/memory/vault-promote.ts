@@ -116,6 +116,12 @@ function stateOf(preview: VmemPreview, chosen: boolean): VaultItemState {
   return preview.action === "create" && open && !chosen ? "needs-choice" : "ready";
 }
 
+/** The caller asked for a new note, but vmem offers the one it made from this entry earlier. That link needs the caller's word. */
+const earlierNote = (prefix: string, path: string): VmemIssue => {
+  const option = `${prefix}:action=link:${path}`;
+  return { code: "amem", severity: "warning", message: `A note promoted earlier from this entry exists: ${path}. vmem creates no second one. Accept a link to it with --item ${/^[\w@%+=:,./-]+$/.test(option) ? option : `'${option.replaceAll("'", `'\\''`)}'`}, or leave this note out` };
+};
+
 export function buildVaultPlan(base: string, request: VaultPlanRequest, candidates: readonly View[], client: VmemClient, options: { now: () => number; remaining: () => number; admit?: (report: VaultPlanReport) => void; /** False when amem could not store a vault link to this path. */ recordable?: (view: View, path: string) => boolean }): VaultPlanReport {
   // Every report passes `admit` in its final form; a policy that withholds it must leave no plan behind.
   const admitted = (report: VaultPlanReport) => { options.admit?.(report); return report; };
@@ -132,7 +138,7 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   const chosenValues = new Map(selected.map(view => {
     const { create, ...own } = overrides.get(view.id) ?? {};
     // A link to an existing note writes no note and no log event, so the shared create values do not apply to it.
-    return [view.id, { values: own.linkTo === undefined ? { ...shared, ...own } : { linkTo: own.linkTo }, chosen: create === true || own.linkTo !== undefined }];
+    return [view.id, { values: own.linkTo === undefined ? { ...shared, ...own } : { linkTo: own.linkTo }, chosen: create === true || own.linkTo !== undefined, create: create === true }];
   }));
 
   let previewed = 0;
@@ -163,7 +169,7 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   const digests = new Map<string, string>();
   for (const view of selected) {
     if (options.remaining() <= 0) throw outOfTime();
-    const { values: own, chosen } = chosenValues.get(view.id)!;
+    const { values: own, chosen, create } = chosenValues.get(view.id)!;
     let preview: VmemPreview;
     try { preview = timed(() => client.preview({ id: view.id, project: view.project, vault: vault.id, ...own })); }
     catch (error) {
@@ -175,7 +181,9 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
     // vmem would write first and amem's own link step would fail last, so an unusable path is refused here.
     if (preview.ok && !preview.alreadyLinked && !(validVaultPath(preview.path) && (options.recordable?.(view, preview.path) ?? true))) preview = { ...preview, ok: false, issues: [...preview.issues, unrecordable(preview.action === "link")] };
     digests.set(view.id, vaultContentDigest(preview));
-    report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: stateOf(preview, chosen), values: own,
+    const unasked = create && preview.ok && preview.action === "link" && !preview.alreadyLinked;
+    if (unasked) preview = { ...preview, issues: [...preview.issues, earlierNote(prefixes.get(view.id)!, preview.path!)] };
+    report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: unasked ? "needs-choice" : stateOf(preview, chosen), values: own,
       action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, otherWarnings: preview.otherWarnings, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
     previewed++;
   }

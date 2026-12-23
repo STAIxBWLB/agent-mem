@@ -464,3 +464,18 @@ test("a note whose path amem or the policy cannot record is refused before a pla
   const item = await only(b, ["--item", `${b}:stem=withheld-name`]); expect(item.state).toBe("refused"); expect(item.issues[0].message).toContain("stem=<name>");
   expect((await only(b, ["--item", `${b}:stem=plain-name`])).state).toBe("ready");
 }, 60_000);
+
+test("an explicit create that vmem answers with a link needs the caller's word", async () => {
+  const f = await rig(), a = f.ids[0]!, base = ["--select", a, ...GOOD], create = ["--item", `${a}:action=create`];
+  const offer = (path: string, alreadyLinked = false) => f.configure({ previews: { [a]: { action: "link", path, text: undefined, alreadyLinked, linked: alreadyLinked ? path : null, choices: alreadyLinked ? [] : [`link-only ${path}`] } } });
+  offer("notes/earlier.md");
+  const plan = JSON.parse(await f.run([...base, ...create, "--json"])), option = `${plan.items[0].prefix}:action=link:notes/earlier.md`;
+  expect(plan.items[0]).toMatchObject({ state: "needs-choice", action: "link", path: "notes/earlier.md" }); expect(plan.planId).toBeNull(); expect(f.exit()).toBe(1); expect(f.plans()).toEqual([]);
+  const text = (await f.run([...base, ...create])).replace(/\s+/g, " ");
+  expect(text).toContain("A note promoted earlier from this entry exists: notes/earlier.md"); expect(text).toContain(`--item ${option}`); expect(text).not.toContain("action=create");
+  // The printed form is accepted; without an explicit action the offered link is ready; an already linked entry stays as it is.
+  expect(JSON.parse(await f.run([...base, "--item", option, "--json"]))).toMatchObject({ state: "ready", items: [{ state: "ready", action: "link" }] });
+  expect(JSON.parse(await f.run([...base, "--json"]))).toMatchObject({ state: "ready", items: [{ state: "ready", action: "link" }] });
+  offer("notes/earlier.md", true); expect(JSON.parse(await f.run([...base, ...create, "--json"]))).toMatchObject({ state: "ready", items: [{ state: "already-linked" }] });
+  offer("notes/Earlier note's.md"); expect(JSON.parse(await f.run([...base, ...create, "--json"])).items[0].issues[0].message).toContain(`--item '${plan.items[0].prefix}:action=link:notes/Earlier note'\\''s.md'`);
+}, 30_000);

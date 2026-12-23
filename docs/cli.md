@@ -252,7 +252,7 @@ The first command lists the candidates, the registered vaults and suggested valu
 | --- | --- |
 | `ready` | vmem accepts the preview. |
 | `already-linked` | The entry already has its vault note. |
-| `needs-choice` | A similar note exists, or two selected notes have the same path or title. For a similar note, choose `--item <id>:action=create` or `--item <id>:action=link:<note>`. vmem never creates a second note with the same title: link the existing one, or leave yours out. If only the file name is taken, use `--item <id>:stem=<name>`. |
+| `needs-choice` | A similar note exists, or two selected notes have the same path or title. For a similar note, choose `--item <id>:action=create` or `--item <id>:action=link:<note>`. vmem never creates a second note with the same title: link the existing one, or leave yours out. If only the file name is taken, use `--item <id>:stem=<name>`. If you chose `create` but a note was promoted from this entry earlier, accept the link the message gives or leave the entry out. |
 | `refused` | vmem refused the note. The message keeps its code from the table above, or shows `vmem` when vmem gave none. |
 
 A plan is saved only when every note is `ready` or `already-linked`; otherwise the command exits 1. The plan is a private file under `vault-plans/` in the memory home. It holds note IDs, digests and the values you chose, including the existing note you name for a link, which can be a vault path. It never holds note text, a note title or a path taken from vmem's output. It expires after one hour or at local midnight, whichever is first. An expired plan stays on disk until the next plan is saved, and `amem purge` does not visit `vault-plans/`.
