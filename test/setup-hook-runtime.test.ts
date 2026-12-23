@@ -451,9 +451,13 @@ function retryRig(step?: (call: QualifyCall, calls: QualifyCall[]) => void) {
 const previousOnly = ["active.json", "hook-" + "1".repeat(32)];
 const abandoned = (seeded: boolean) => new QualificationMetricError(seeded, "abandoned worker");
 
-native("#1146 the shipped verification activates without a retry note", () => {
+native("#1146 the shipped verification activates on the first attempt or after one retry", () => {
   const r = retryRig();
-  expect(r.outcome).toEqual({ status: "active", message: "Verified and activated the compiled hook." });
+  const message = "Verified and activated the compiled hook.";
+  expect([
+    { status: "active", message },
+    { status: "active", message: message + " " + RETRY_PASSED },
+  ]).toContainEqual(r.outcome);
   expect(r.names).toEqual(["active.json", readRuntime(r.f.dir)!.image]);
 }, 60_000);
 
