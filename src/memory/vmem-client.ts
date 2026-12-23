@@ -155,7 +155,8 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
         ...(request.topics?.length ? ["--topics", request.topics.join(",")] : []), ...(request.type === undefined ? [] : ["--type", request.type]),
         ...(request.stem === undefined ? [] : ["--stem", request.stem]), ...(request.logProject === undefined ? [] : ["--log-project", request.logProject])], "preview", true)) ?? malformed("preview");
       if (typeof value.ok !== "boolean" || value.id !== request.id || value.applied !== false || value.action !== "create" && value.action !== "link") return malformed("preview");
-      const action: "create" | "link" = value.action, path = optional(value.path, item => text(item, 1024, "note path"));
+      // vmem refuses some entries before it looks at the link target, and then answers with its default action, create.
+      const action: "create" | "link" = !value.ok && request.linkTo !== undefined ? "link" : value.action, path = optional(value.path, item => text(item, 1024, "note path"));
       // The output limit is the only bound on these lists: vmem reports one warning for each affected note in the vault.
       const strings = (field: unknown, what: string) => field === undefined ? [] : list(field, Infinity, what, item => text(item, 2048, what));
       const reported = list(value.issues, Infinity, "issue list", entry => {

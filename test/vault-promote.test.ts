@@ -350,8 +350,13 @@ test("a successful answer must match the request: link, file name, issues and li
   const answer = (previews: Record<string, unknown>, request: { linkTo?: string; stem?: string } = {}) => { f.configure({ previews: { [id]: previews } }); return client.preview({ ...base, ...request }); };
   const create = { action: "create", path: "notes/new.md", text: "# New\n", alreadyLinked: undefined }, error = { code: "POLICY", severity: "error", message: "refused" };
   expect(() => answer(create, { linkTo: "old" })).toThrow(/unexpected preview/);
-  // A refused link request carries vmem's default create action.
-  expect(answer({ ...create, ok: false, path: null, issues: [error] }, { linkTo: "old" })).toMatchObject({ ok: false, action: "create" });
+  // vmem gives a refused link request its default create action; the item keeps the action that was asked for.
+  expect(answer({ ...create, ok: false, path: null, issues: [error] }, { linkTo: "old" })).toMatchObject({ ok: false, action: "link" });
+  expect(answer({ ...create, ok: false, path: null, issues: [error] })).toMatchObject({ ok: false, action: "create" });
+  f.configure({ previews: { [id]: { action: "create", ok: false, path: null, text: undefined, alreadyLinked: undefined, issues: [{ code: "AMEM", severity: "error", message: "entry is not an available curated entry of this project" }] } } });
+  const link = ["--select", id, "--vault", "example", "--item", `${id}:action=link:old`], refused = JSON.parse(await f.run([...link, "--json"])); expect(f.exit()).toBe(1);
+  expect(refused.items[0]).toMatchObject({ state: "refused", action: "link", values: { linkTo: "old" }, issues: [{ code: "AMEM", message: "entry is not an available curated entry of this project" }] });
+  const shown = await f.run(link); expect(f.exit()).toBe(1); expect(shown).toContain("link an existing note"); expect(shown).not.toContain("create a note"); expect(shown).toContain("AMEM: entry is not an available");
   // Link recovery: an ordinary request finds the note an earlier promotion wrote.
   expect(answer({ action: "link", path: "notes/earlier.md", alreadyLinked: false, choices: ["link-only notes/earlier.md"] })).toMatchObject({ ok: true, action: "link", path: "notes/earlier.md" });
   expect(answer({}, { stem: "chosen" }).path).toBe("notes/chosen.md");
