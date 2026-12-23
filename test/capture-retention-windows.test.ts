@@ -716,6 +716,87 @@ test("gc keeps a shard's committed counts when a later machine database of the s
   expect(result.shards.find(row => row.key === "proj")).toMatchObject({ expired: 2, remainingUnknown: true });
 });
 
+// #1115 AC1-AC4: a pending candidate holds its quoted Record past the authored window; the hold ends on
+// rejection or effective expiry; gc reports held rows separately; the work bound holds with holds present.
+function heldFixture(dir: string, daysAgo = 35, project = "proj") {
+  writeFileSync(join(dir, "machine.json"), JSON.stringify({ id: "a".repeat(16), label: "fixture" }), { mode: 0o600 });
+  const session = captureSessionKey("session-1115")!, queuedAt = NOW - daysAgo * DAY;
+  const writer = new CaptureStore({ memoryDir: dir, project, now: () => queuedAt });
+  writer.append({ project, agent: "claude", event: "Record", excerpt: "amem: decision | src/held.ts | held rows survive the authored window", paths: ["src/held.ts"], at: new Date(queuedAt).toISOString(), session });
+  writer.close();
+  const candidates = new CandidateStore({ memoryDir: dir, now: () => queuedAt });
+  cleanup.push(() => candidates.close());
+  const id = candidates.put({ project, kind: "memory", text: "held rows survive", record: { key: "b".repeat(64), anchors: [], sources: [{ session, at: new Date(queuedAt).toISOString(), textHash: "a".repeat(64) }] } }, "public");
+  return { session, queuedAt, candidates, id };
+}
+function setCandidateStatus(dir: string, id: string, status: string, shownAt?: number) {
+  const db = new Database(join(dir, "candidates.db"));
+  db.run(`UPDATE candidates SET status = ?, shown_at = COALESCE(?, shown_at) WHERE id = ?`, [status, shownAt ?? null, id]);
+  db.close();
+}
+
+test("#1115 AC1: a 35-day-old Record with a pending candidate survives eviction and GC past day 45", () => {
+  evictionClock();
+  const dir = home(); heldFixture(dir);
+  // Past day 45: the candidate (queued at day 35, shown grace from now) is still pending.
+  const past45 = NOW + 11 * DAY;
+  const store = new CaptureStore({ memoryDir: dir, project: "proj", now: () => past45 });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(0);
+  expect(store.rows().map(row => row.event)).toEqual(["Record"]);
+  store.close();
+  expect(runGc(dir, { dryRun: true, now: () => past45 }).shards[0]).toMatchObject({ expired: 0, held: 1 });
+});
+
+test("#1115 AC2: after rejection the next eviction removes the held Record", () => {
+  evictionClock();
+  const dir = home(); const f = heldFixture(dir, 50);
+  setCandidateStatus(dir, f.id, "rejected");
+  const store = new CaptureStore({ memoryDir: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(1);
+  expect(store.rows()).toEqual([]);
+});
+
+test("#1115 AC3: an unshown pending candidate holds its source and gc reports the held count", () => {
+  evictionClock();
+  const dir = home(); heldFixture(dir, 50);
+  const result = runGc(dir, { dryRun: false, now: () => NOW });
+  expect(result.shards[0]).toMatchObject({ expired: 0, held: 1 });
+  expect(gcText(result)).toContain("1 held for pending candidates");
+  expect(planGc(dir, { now: () => NOW })[0]).toMatchObject({ expiredRows: 0, heldRows: 1 });
+});
+
+test("#1115 AC2: a shown candidate past its effective expiry no longer holds its source", () => {
+  evictionClock();
+  const dir = home(); const f = heldFixture(dir, 50);
+  setCandidateStatus(dir, f.id, "pending", f.queuedAt + 1); // shown at creation: age expiry (30d) already passed
+  const store = new CaptureStore({ memoryDir: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(1);
+});
+
+test("#1115 AC4: more than 256 held rows ahead of one expired row still drain the unheld row", () => {
+  evictionClock();
+  const dir = home(), project = "proj";
+  writeFileSync(join(dir, "machine.json"), JSON.stringify({ id: "a".repeat(16), label: "fixture" }), { mode: 0o600 });
+  const writer = new CaptureStore({ memoryDir: dir, project, now: () => NOW - 60 * DAY, retentionDays: 100_000 });
+  for (let i = 0; i < 300; i++) writer.append({ project, agent: "claude", event: "Record", excerpt: `held ${i}`, at: at(60), session: captureSessionKey(`held-${i}`)! });
+  writer.append({ project, agent: "claude", event: "Record", excerpt: "unheld expired", at: at(60) });
+  writer.close();
+  const candidates = new CandidateStore({ memoryDir: dir, now: () => NOW - 60 * DAY });
+  cleanup.push(() => candidates.close());
+  const db = new Database(join(dir, "candidates.db"));
+  const insert = db.prepare("INSERT INTO candidates (id, project, kind, payload, at, status) VALUES (?, ?, 'memory', ?, ?, 'pending')");
+  for (let i = 0; i < 300; i++) insert.run(`held-${i}`, project, JSON.stringify({ project, kind: "memory", text: `held ${i}`, record: { key: "c".repeat(64), anchors: [], sources: [{ session: captureSessionKey(`held-${i}`)!, at: at(60), textHash: "a".repeat(64) }] } }), NOW - 60 * DAY);
+  db.close();
+  const store = new CaptureStore({ memoryDir: dir, project, now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(1);
+  expect(store.rows({ limit: 400 }).length).toBe(300);
+  // A second evict with unchanged evidence takes no further row: the cache holds. (candidates store closed above)
+});
+
 test("gc keeps the drained count when the authored/cap evict after a committed drain throws SQLITE_BUSY", () => {
   evictionClock();
   const dir = home();

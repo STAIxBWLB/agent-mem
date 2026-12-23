@@ -1,5 +1,7 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { heldCacheEvidence, heldEvidenceSame, pendingRecordHolds } from "./candidate-pending.ts";
+import { aliasedKeys } from "./aliases.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -267,6 +269,8 @@ export class CaptureStore {
   private maxRecentReadRows = 0;
   /** True when the optional recent snapshot excludes older capture rows. */
   readonly recentReadTruncated: boolean = false;
+  /** #1115: held Record keys, cached against the candidates.db sidecar evidence and the alias set, plus the earliest age expiry they can drop at. */
+  private heldCache?: { evidence: ReturnType<typeof heldCacheEvidence>; projectsKey: string; held: ReadonlySet<string> | null; earliestExpiry: number | null };
 
   constructor(opts: CaptureOptions) {
     if (typeof opts.project !== "string" || !opts.project.trim()) throw new Error("capture shards need a project key");
@@ -758,12 +762,37 @@ export class CaptureStore {
    * size in `meta.bytes` is adjusted by the removed rows' own bytes; no SUM rescan. Only capture rows are ever
    * deleted; the curated store is a different file this class never opens (AC5).
    */
+  /** #1115: Record rows quoted by a pending candidate of this shard (or an alias of it). `null` means the candidates.db could not be read, so every Record row is held for this call. */
+  private heldRecords(now: number): ReadonlySet<string> | null {
+    const projects = [this.key, ...aliasedKeys(this.base, this.key)], projectsKey = projects.join("\n");
+    if (this.heldCache?.projectsKey === projectsKey && (this.heldCache.earliestExpiry === null || now < this.heldCache.earliestExpiry)) {
+      try { if (heldEvidenceSame(this.heldCache.evidence, heldCacheEvidence(join(this.base, "candidates.db")))) return this.heldCache.held; } catch { /* stale evidence: reread */ }
+    }
+    const read = pendingRecordHolds(this.base, projects, now);
+    if (read.held !== null) {
+      try { this.heldCache = { evidence: heldCacheEvidence(join(this.base, "candidates.db")), projectsKey, held: read.held, earliestExpiry: read.earliestExpiry }; } catch { /* uncached */ }
+    }
+    return read.held;
+  }
+
+  /** #1115: the SQL exclusion for held Records, or nothing when there are no holds. `null` holds every Record row. */
+  private heldClause(held: ReadonlySet<string> | null): { where: string; bindings: (string | number)[] } | null {
+    if (held === null) return { where: "NOT event = 'Record'", bindings: [] };
+    if (!held.size) return null;
+    return { where: `NOT (event = 'Record' AND session IS NOT NULL AND session || char(10) || at IN (SELECT value FROM json_each(?)))`, bindings: [JSON.stringify([...held])] };
+  }
+
+  /** #1115: durable count of held rows removed by a last-resort cap trim, mirroring offloadCapLoss. */
+  private recordHeldTrimLoss(count: number): void {
+    if (count > 0) this.db.run(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [CAPTURE_HELD_TRIM_LOSS, count]);
+  }
+
   evict(): { expired: number; trimmed: number } { const { expired, trimmed } = this.evictCounting(false); return { expired, trimmed }; }
 
   /** gc only (#1104 AC5): evict(), but a failure after a committed batch returns the committed counts with failed. */
-  [EVICT_CAPTURE_KEEPING_COUNT](): { expired: number; trimmed: number; failed?: true } { return this.evictCounting(true); }
+  [EVICT_CAPTURE_KEEPING_COUNT](): { expired: number; trimmed: number; failed?: true; heldTrimmed?: number } { return this.evictCounting(true); }
 
-  private evictCounting(keepCount: boolean): { expired: number; trimmed: number; failed?: true } {
+  private evictCounting(keepCount: boolean): { expired: number; trimmed: number; failed?: true; heldTrimmed?: number } {
     this.writable();
     if (this.contended) return { expired: 0, trimmed: 0 };
     const keep = keepCount ? { keepCountOnLock: true as const } : {};
@@ -774,22 +803,33 @@ export class CaptureStore {
     const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
     const watermark = this.offloadHold ? this.offloadWatermark() : undefined;
     const held = this.offloadHold && (!watermark || !this.db.query("SELECT 1 FROM rows WHERE id <= ? LIMIT 1").get(watermark));
+    // #1115: pending-candidate holds, one read per invocation, excluded in SQL from the age pass and the cap trim.
+    const holds = this.heldRecords(this.now()), clause = this.heldClause(holds);
     const aged = !cut || held ? { rows: 0 }
-      : this.offloadHold ? this.evictWhere("at < ? AND id <= ?", [cut.authored, watermark!], start, keep)
-      : this.evictWhere("at < ?", [cut.authored], start, keep);
+      : this.offloadHold ? this.evictWhere(clause ? `at < ? AND id <= ? AND (${clause.where})` : "at < ? AND id <= ?", [cut.authored, watermark!, ...(clause?.bindings ?? [])], start, keep)
+      : this.evictWhere(clause ? `at < ? AND (${clause.where})` : "at < ?", [cut.authored, ...(clause?.bindings ?? [])], start, keep);
     const expired = aged.rows;
     if ("failed" in aged && aged.failed) return { expired, trimmed: 0, failed: true };
     const capBytes = this.capMb * 1024 * 1024;
-    let trimmed = 0;
+    let trimmed = 0, heldTrimmed = 0;
     while (this.bytes() > capBytes && performance.now() - start < captureLimit(this.settings, "evictMaxMs")) {
       let removed;
-      try { removed = this.evictWhere("1 = 1", [], start, { offloadCapLoss: this.offloadHold, ...keep }); }
+      try {
+        if (clause) {
+          removed = this.evictWhere(`(${clause.where})`, [...clause.bindings], start, { offloadCapLoss: this.offloadHold, ...keep });
+          if (!removed.rows && this.bytes() > capBytes && !removed.failed) {
+            // Last resort only: no non-held row remains to trim. A failed batch never falls through here.
+            removed = this.evictWhere("1 = 1", [], start, { offloadCapLoss: this.offloadHold, heldTrim: true, ...keep });
+            if (removed.rows) { heldTrimmed += removed.rows; }
+          }
+        } else removed = this.evictWhere("1 = 1", [], start, { offloadCapLoss: this.offloadHold, ...keep });
+      }
       catch (error) { if (keepCount && expired + trimmed > 0) return { expired, trimmed, failed: true }; throw error; }
       trimmed += removed.rows;
-      if (removed.failed) return { expired, trimmed, failed: true };
+      if (removed.failed) return { expired, trimmed, failed: true, ...(heldTrimmed ? { heldTrimmed } : {}) };
       if (!removed.rows) break;
     }
-    return { expired, trimmed };
+    return { expired, trimmed, ...(heldTrimmed ? { heldTrimmed } : {}) };
   }
 
   /**
@@ -820,10 +860,17 @@ export class CaptureStore {
   private expiredPredicate(): { where: string; bindings: (string | number)[] } | undefined {
     const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
     if (!cut) return undefined;
-    const where = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
-    if (!this.offloadHold) return { where, bindings: [cut.tool, cut.authored] };
-    const watermark = this.offloadWatermark();
-    return watermark ? { where: `${where} AND id <= ?`, bindings: [cut.tool, cut.authored, watermark] } : undefined;
+    let where = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
+    const bindings: (string | number)[] = [cut.tool, cut.authored];
+    if (this.offloadHold) {
+      const watermark = this.offloadWatermark();
+      if (!watermark) return undefined;
+      where += " AND id <= ?"; bindings.push(watermark);
+    }
+    // #1115: held Records stay out of the gc age drain and remainder count, exactly as in evictCounting.
+    const clause = this.heldClause(this.heldRecords(this.now()));
+    if (clause) { where = `(${where}) AND (${clause.where})`; bindings.push(...clause.bindings); }
+    return { where, bindings };
   }
 
   private offloadWatermark(): number | undefined {
@@ -839,7 +886,7 @@ export class CaptureStore {
 
   /** Batches select and delete inside one BEGIN IMMEDIATE, so no batch acts on rows another writer already removed (#1104). */
   private evictWhere(where: string, bind: (string | number)[], start: number,
-    opts: { budget?: { batches: number }; offloadCapLoss?: boolean; keepCountOnLock?: true } = {}): { rows: number; bytes: number; exhausted: boolean; failed?: true } {
+    opts: { budget?: { batches: number }; offloadCapLoss?: boolean; keepCountOnLock?: true; heldTrim?: boolean } = {}): { rows: number; bytes: number; exhausted: boolean; failed?: true } {
     const budget = opts.budget ?? { batches: CAPTURE_EVICT_MAX_BATCHES };
     let rows = 0, bytes = 0;
     for (; budget.batches > 0 && performance.now() - start < captureLimit(this.settings, "evictMaxMs"); budget.batches--) {
@@ -858,6 +905,7 @@ export class CaptureStore {
             if (loss) this.db.run(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key)
               DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [CAPTURE_OFFLOAD_CAP_LOSS, loss]);
           }
+          if (opts.heldTrim) this.recordHeldTrimLoss(old.length);
           return { ...deleteCaptureRows(this.db, this.dir, this.key, old), deleted: lastDeletedCount, selected: old.length };
         }).immediate();
         if (!selected) return { rows, bytes, exhausted: true };

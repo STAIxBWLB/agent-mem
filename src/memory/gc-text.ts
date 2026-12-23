@@ -16,7 +16,7 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
     out.header("amem", retired ? "Memory cleanup" : "Capture cleanup"); out.section(result.dryRun ? "Preview" : "Results");
     const countFailed = result.shards.some(row => row.remainingUnknown);
     out.bullet(result.dryRun ? "pending" : countFailed ? "warn" : "ok", result.dryRun ? "Review the cleanup before confirming." : countFailed ? "Cleanup ran, but the remaining backlog could not be verified." : "Cleanup completed.");
-    if (result.shards.length) out.table(["PROJECT", "EXPIRED", "TRIMMED", "STATE"], result.shards.map(row => [row.key, String(row.expired), String(row.trimmed), [row.remainingOverCap ? "over cap" : "within cap", ...(row.remainingExpired ? [`${row.remainingExpired} expired left`] : []), ...(row.remainingUnknown ? ["remainder count failed"] : [])].join(", ")]), 0);
+    if (result.shards.length) out.table(["PROJECT", "EXPIRED", "TRIMMED", "STATE"], result.shards.map(row => [row.key, String(row.expired), String(row.trimmed), [row.remainingOverCap ? "over cap" : "within cap", ...(row.remainingExpired ? [`${row.remainingExpired} expired left`] : []), ...(row.remainingUnknown ? ["remainder count failed"] : []), ...(row.held ? [`${row.held} held for pending candidates`] : []), ...(row.heldTrimmed ? [`${row.heldTrimmed} held removed as last resort`] : []), ...(row.heldLoss ? [`${row.heldLoss} held removed earlier`] : [])].join(", ")]), 0);
     else out.note("No project shards.");
     for (const row of result.skipped) out.bullet("absent", `${row.key}: skipped (${row.reason})`);
     if (indexes) for (const line of indexes) out.note(line);
@@ -31,7 +31,7 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
     out.line(""); out.line(`Summary: ${result.shards.length} shards, ${result.skipped.length} skipped`);
     return out.render(s.color).join("\n");
   }
-  const lines = result.shards.map(s => `${s.key}: ${result.dryRun ? `${s.expired} expired row(s) would go` : `${s.expired} expired, ${s.trimmed} trimmed`}${s.remainingOverCap ? "; still over its cap, run gc again" : ""}${s.remainingExpired ? `; ${s.remainingExpired} expired left, run gc again` : ""}${s.remainingUnknown ? "; could not count the expired rows left" : ""}`);
+  const lines = result.shards.map(s => `${s.key}: ${result.dryRun ? `${s.expired} expired row(s) would go` : `${s.expired} expired, ${s.trimmed} trimmed`}${s.remainingOverCap ? "; still over its cap, run gc again" : ""}${s.remainingExpired ? `; ${s.remainingExpired} expired left, run gc again` : ""}${s.remainingUnknown ? "; could not count the expired rows left" : ""}${s.held ? `; ${s.held} held for pending candidates` : ""}${s.heldTrimmed ? `; ${s.heldTrimmed} held removed as last resort` : ""}${s.heldLoss ? `; ${s.heldLoss} held removed earlier` : ""}`);
   for (const s of result.skipped) lines.push(`${s.key}: skipped (${s.reason})`);
   return [...(lines.length ? lines : ["no project shards"]), ...(indexes ?? [])].join("\n");
 }

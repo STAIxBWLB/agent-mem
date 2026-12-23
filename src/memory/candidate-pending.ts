@@ -118,6 +118,44 @@ export function readCandidates<T>(path: string, read: (db: Database) => T): { ok
   finally { try { db?.close(); } catch { /* nothing to close */ } }
 }
 
+/** #1115: evidence of the sidecar files a read was taken against, for callers that cache the read. Exported so capture.ts can bind its held-set cache to the same marks. */
+export function heldCacheEvidence(file: string): { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark } { return sidecarEvidence(file); }
+export function heldEvidenceSame(a: { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark }, b: { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark }): boolean {
+  return sameMark(a.db, b.db) && sameMark(a.wal, b.wal) && sameShmMark(a.shm, b.shm) && sameMark(a.journal, b.journal);
+}
+
+/**
+ * #1115: `session\nat` keys of capture `Record` rows quoted by a pending (or accepting) candidate of any of
+ * `projects`, still inside its effective expiry. Read-only, never throws: no candidates.db means no holds, a
+ * file that cannot be read gives `held: null` (the caller holds every Record row for that call), and a row whose
+ * payload does not parse simply contributes no keys. Shown state comes from the `shown_at` column, absent on old
+ * databases, which means never shown and never expired by age.
+ */
+export function pendingRecordHolds(base: string, projects: readonly string[], now: number, timing = candidateLifecycle(readSettingValues(base))): { held: ReadonlySet<string> | null; earliestExpiry: number | null } {
+  const file = join(base, "candidates.db");
+  try { if (!lstatSync(file, { throwIfNoEntry: false })) return { held: new Set(), earliestExpiry: null }; } catch { return { held: null, earliestExpiry: null }; }
+  type Read = { held: ReadonlySet<string>; earliestExpiry: number | null };
+  const result = readCandidates(file, (db): Read => {
+    const shown = hasShownColumn(db);
+    const rows = db.query(`SELECT at, ${shown ? "shown_at" : "NULL AS shown_at"}, payload FROM candidates WHERE status IN ('pending', 'accepting') AND project IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify([...projects])) as { at: number; shown_at: number | null; payload: string }[];
+    const held = new Set<string>(); let earliestExpiry: number | null = null;
+    for (const row of rows) {
+      if (expiresAt(row.at, row.shown_at, now, timing) <= now) continue;
+      if (earliestExpiry === null || row.at + timing.ageMs < earliestExpiry) earliestExpiry = row.at + timing.ageMs;
+      let parsed: unknown;
+      try { parsed = JSON.parse(row.payload); } catch { continue; }
+      const sources = (parsed as { record?: { sources?: unknown } } | null)?.record?.sources;
+      if (!Array.isArray(sources)) continue;
+      for (const source of sources as { session?: unknown; at?: unknown }[]) {
+        if (typeof source?.session === "string" && typeof source?.at === "string") held.add(`${source.session}\n${source.at}`);
+      }
+    }
+    return { held, earliestExpiry };
+  });
+  return result.ok ? result.value : { held: null, earliestExpiry: null };
+}
+
 /** The first-shown column, added in place: an old database gets it when a `CandidateStore` opens, a reader treats its absence as "never shown". */
 export function hasShownColumn(db: Database): boolean {
   return (db.query("PRAGMA table_info(candidates)").all() as { name: string }[]).some(column => column.name === "shown_at");
