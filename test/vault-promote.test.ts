@@ -312,7 +312,7 @@ test("organization vaults are never offered, suggested or accepted", async () =>
   f.configure({ vaults: [vault("team", "org"), vault("mine", "personal")] });
   expect(JSON.parse(await f.run(["--json"])).suggested.vault).toBe("mine");
   const plan = JSON.parse(await f.run(["--select", f.ids[0]!, ...GOOD, "--vault", "team", "--json"]));
-  expect(plan.problems).toEqual([{ value: "--vault", items: [f.ids[0]!], message: "an organization vault; choose a personal vault", choices: ["mine"], source: "vmem vaults list" }]);
+  expect(plan.problems).toEqual([{ value: "--vault", items: [f.ids[0]!], prefixes: [f.ids[0]!.slice(0, 8)], message: "an organization vault; choose a personal vault", choices: ["mine"], source: "vmem vaults list" }]);
   f.configure({ vaults: [vault("odd", "other")] }); await expect(f.run([])).rejects.toThrow(/unexpected vault kind/);
   expect(f.plans()).toEqual([]); expect(f.calls().some(call => call.args[0] === "promote-from-amem")).toBe(false);
 }, 30_000);
@@ -554,3 +554,10 @@ test("AC3: wrong arguments are refused before any candidate is read, and an unkn
   }
   expect(f.plans()).toEqual([]);
 }, 60_000);
+
+test("a missing value names each note by a prefix that is unique in the listing", async () => {
+  const f = await rig(), { openVmem } = await import("../src/memory/vmem-client.ts"), { vaultPlanText } = await import("../src/memory/vault-promote-text.ts");
+  const view = f.store.vaultEntries(f.project)[0]!.view, twins = ["0", "1"].map(end => ({ ...view, id: "abcdef12" + end.repeat(24) }));
+  const plan = buildVaultPlan(f.base, { select: twins.map(row => row.id).join(","), vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [`${twins[1]!.id}:domain=nope`] }, twins, openVmem(f.base, { env: f.env }), { now: () => NOON, remaining: () => 60_000 });
+  expect(plan.problems).toMatchObject([{ value: "--domain", items: [twins[1]!.id], prefixes: ["abcdef121"] }]); expect(vaultPlanText(plan)).toContain("abcdef121");
+}, 30_000);

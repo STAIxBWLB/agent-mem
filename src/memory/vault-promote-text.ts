@@ -69,7 +69,7 @@ export function vaultPlanText(plan: VaultPlanReport, s: Style = PLAIN, opts: Ren
     report.section("Missing or invalid values", String(plan.problems.length));
     for (const problem of plan.problems) {
       report.bullet("fail", `${problem.value}: ${problem.message} (${plural(problem.items.length, "note")})`);
-      report.kv([["Notes", problem.items.map(id => id.slice(0, 8)).join(", ")], ...(problem.choices ? [["Choices", choices(problem.choices)] as const] : []), ...(problem.source ? [["Source", problem.source] as const] : [])], 4);
+      report.kv([["Notes", problem.prefixes.join(", ")], ...(problem.choices ? [["Choices", choices(problem.choices)] as const] : []), ...(problem.source ? [["Source", problem.source] as const] : [])], 4);
     }
   }
   if (plan.items.length) {

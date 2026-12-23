@@ -15,7 +15,7 @@ export interface VaultPlanItem {
   id: string; prefix: string; project: string; kind: string; title: string | null; state: VaultItemState; values: VaultPlanValues;
   action: "create" | "link"; path: string | null; text: string | null; issues: VmemIssue[]; otherWarnings: number; possibleDuplicates: string[]; choices: string[]; conflictsWith: string[];
 }
-export interface VaultValueProblem { value: string; items: string[]; message: string; choices?: string[]; source?: string }
+export interface VaultValueProblem { value: string; items: string[]; /** The shown prefixes of `items`. */ prefixes: string[]; message: string; choices?: string[]; source?: string }
 /** `eligible`: a personal vault that accepts writes. Promotion to an organization vault is outside #1165. */
 export interface VaultRow { id: string; kind: "personal" | "org"; eligible: boolean; domains: string[]; registry: string | null }
 export interface VaultListing {
@@ -174,14 +174,14 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   const report: VaultPlanReport = { state: "not-ready", planId: null, expiresAt: null, vmemVersion: client.version, vault: vault ? row(vault) : null, logProject: "unverified", problems: [], items: [] };
   const all = selected.map(view => view.id);
   if (!vault || !eligible(vault)) {
-    report.problems.push({ value: "--vault", items: all, message: request.vault === undefined ? "missing" : !vault ? "not a registered vault" : vault.kind === "org" ? "an organization vault; choose a personal vault" : "this vault does not accept writes",
+    report.problems.push({ value: "--vault", items: all, prefixes: all.map(id => prefixes.get(id)!), message: request.vault === undefined ? "missing" : !vault ? "not a registered vault" : vault.kind === "org" ? "an organization vault; choose a personal vault" : "this vault does not accept writes",
       choices: offered.map(entry => entry.id), source: "vmem vaults list" });
     return admitted(report);
   }
   const creates = all.filter(id => chosenValues.get(id)!.values.linkTo === undefined);
   const topics = creates.length ? timed(() => client.topicNotes(vault.id)) : []; // a link uses no topic
   const values = (id: string) => chosenValues.get(id)!.values;
-  const problem = (value: string, items: string[], message: string, choices?: string[], source?: string) => { if (items.length) report.problems.push({ value, items, message, ...(choices ? { choices } : {}), ...(source ? { source } : {}) }); };
+  const problem = (value: string, items: string[], message: string, choices?: string[], source?: string) => { if (items.length) report.problems.push({ value, items, prefixes: items.map(id => prefixes.get(id)!), message, ...(choices ? { choices } : {}), ...(source ? { source } : {}) }); };
   problem("--domain", creates.filter(id => values(id).domain === undefined), "missing", vault.domains, "the vault's domains");
   problem("--domain", creates.filter(id => values(id).domain !== undefined && !vault.domains.includes(values(id).domain!)), "not a domain of this vault", vault.domains, "the vault's domains");
   const topicSource = topics ? "the vault's topic (moc) notes" : "vmem could not list the topic notes; name an existing moc note";
