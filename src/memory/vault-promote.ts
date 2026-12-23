@@ -75,7 +75,19 @@ export function vaultListing(candidates: readonly View[], client: VmemClient, va
 }
 
 const fold = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[-_\s]+/g, " ").trim();
-const heading = (preview: VmemPreview, view: View) => /^# (.+)$/m.exec(preview.text ?? "")?.[1] ?? view.title ?? "";
+/** The H1 as vmem 0.26.2 compares it (its `parseNotes` and `proseLines`): after the frontmatter, outside fenced code, without closing hashes. */
+export function noteHeading(source: string): string {
+  let fence: { char: string; size: number } | undefined;
+  for (const line of source.replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "").split(/\r?\n/)) {
+    const mark = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) { if (mark && mark[1]![0] === fence.char && mark[1]!.length >= fence.size && !mark[2]!.trim()) fence = undefined; continue; }
+    if (mark && !(mark[1]![0] === "`" && mark[2]!.includes("`"))) { fence = { char: mark[1]![0]!, size: mark[1]!.length }; continue; }
+    const h1 = /^ {0,3}#(?:[ \t]+(.*)|[ \t]*)$/.exec(line);
+    if (h1) return (h1[1] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trim();
+  }
+  return "";
+}
+const vaultIdentity = (vault: VmemVault | undefined) => vault && hashJSON([vault.path, vault.policyDigestInput]);
 /** Everything a confirm would write or rely on, for one item. vmem's own fingerprint covers every note in the vault, so it is not kept. */
 export const vaultContentDigest = (preview: VmemPreview): string => hashJSON({ action: preview.action, path: preview.path, text: preview.text, issues: preview.issues,
   possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, linked: preview.linked, alreadyLinked: preview.alreadyLinked, targetHash: preview.targetHash });
@@ -116,7 +128,8 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
       choices: writable.map(entry => entry.id), source: "vmem vaults list" });
     return admitted(report);
   }
-  const topics = client.topicNotes(vault.id), creates = all.filter(id => chosenValues.get(id)!.values.linkTo === undefined);
+  const creates = all.filter(id => chosenValues.get(id)!.values.linkTo === undefined);
+  const topics = creates.length ? client.topicNotes(vault.id) : []; // a link uses no topic
   const values = (id: string) => chosenValues.get(id)!.values;
   const problem = (value: string, items: string[], message: string, choices?: string[], source?: string) => { if (items.length) report.problems.push({ value, items, message, ...(choices ? { choices } : {}), ...(source ? { source } : {}) }); };
   problem("--domain", creates.filter(id => values(id).domain === undefined), "missing", vault.domains, "the vault's domains");
@@ -129,7 +142,7 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
 
   const started = options.now(), expires = vaultPlanExpiry(started);
   const outOfTime = () => new VaultPromoteRefusal(`The preview reached its ${VAULT_PLAN_BUDGET_MS / 1000}-second limit after ${report.items.length} of ${selected.length} notes. No plan was saved. Select fewer notes with amem vault-promote --select.`);
-  const digests = new Map<string, string>(), previews = new Map<string, VmemPreview>();
+  const digests = new Map<string, string>();
   for (const view of selected) {
     if (options.remaining() <= 0) throw outOfTime();
     const { values: own, chosen } = chosenValues.get(view.id)!;
@@ -142,17 +155,21 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
       preview = { ok: false, action: own.linkTo === undefined ? "create" : "link", path: null, text: null, issues: [{ code: "vmem", severity: "error", message: error.declined }],
         possibleDuplicates: [], choices: [], linked: null, alreadyLinked: false, targetHash: null };
     }
-    previews.set(view.id, preview); digests.set(view.id, vaultContentDigest(preview));
+    digests.set(view.id, vaultContentDigest(preview));
     report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: stateOf(preview, chosen), values: own,
       action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
   }
   if (options.remaining() <= 0) throw outOfTime();
+  // Each preview resolved the vault ID again. Listing the vaults once more finds a change without `--expected-root`, whose registry lock
+  // would stay behind if a slow preview had to be killed.
+  if (vaultIdentity(client.vaults().find(entry => entry.id === vault.id)) !== vaultIdentity(vault))
+    throw new VaultPromoteRefusal("The vault's path or write policy changed during the preview. No plan was saved. Check vmem vaults list, then run amem vault-promote again.");
   // vmem previews one note at a time, so two new notes with one path or title both look clean to it.
   const open = report.items.filter(item => item.state !== "already-linked");
   for (const a of open) for (const b of open) {
     if (a === b) continue;
     const samePath = a.path !== null && b.path !== null && a.path.normalize("NFC").toLowerCase() === b.path.normalize("NFC").toLowerCase();
-    const title = (item: VaultPlanItem) => fold(heading(previews.get(item.id)!, selected.find(view => view.id === item.id)!));
+    const title = (item: VaultPlanItem) => fold(noteHeading(item.text ?? ""));
     if (samePath || a.action === "create" && b.action === "create" && title(a) !== "" && title(a) === title(b)) a.conflictsWith.push(b.id);
   }
   for (const item of open) if (item.conflictsWith.length && item.state === "ready") item.state = "needs-choice";

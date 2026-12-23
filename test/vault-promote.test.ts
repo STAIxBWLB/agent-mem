@@ -9,7 +9,7 @@ import { shardDir } from "../src/memory/shard.ts";
 import { MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { recordVaultLink, vaultCandidates } from "../src/memory/vault.ts";
-import { buildVaultPlan, vaultContentDigest } from "../src/memory/vault-promote.ts";
+import { buildVaultPlan, noteHeading, vaultContentDigest } from "../src/memory/vault-promote.ts";
 import { readVaultPlan, vaultPlanExpiry } from "../src/memory/vault-plan-store.ts";
 import { openVmem } from "../src/memory/vmem-client.ts";
 import type { FakeVmem } from "./fixtures/fake-vmem.ts";
@@ -272,4 +272,29 @@ test("link choices without a duplicate issue are shown in text", async () => {
   f.configure({ previews: { [id]: { choices: ["create", "link-existing notes/canon.md"] } } });
   const text = await f.run(["--select", id, ...GOOD]);
   expect(text).toContain("needs-choice"); expect(text).toContain("notes/canon.md");
+}, 30_000);
+
+test("headings are compared as vmem compares them, so closing hashes and fenced code hide no conflict", async () => {
+  expect(noteHeading("---\n# yaml comment\ntitle: x\n---\n```\n# in code\n```\n  #\tQueue  policy ##  \n")).toBe("Queue  policy");
+  expect(noteHeading("## Only H2\n#hashtag\n")).toBe("");
+  const f = await rig(), [a, b] = f.ids as [string, string];
+  f.configure({ previews: { [a]: { text: "---\ntitle: x\n---\n# Queue policy\n" }, [b]: { text: "---\ntitle: x\n---\n# Queue policy ###\n" } } });
+  const plan = JSON.parse(await f.run(["--select", `${a},${b}`, ...GOOD, "--item", `${a}:stem=one`, "--item", `${b}:stem=two`, "--json"]));
+  expect(plan.items.map((item: { state: string; conflictsWith: string[] }) => [item.state, item.conflictsWith])).toEqual([["needs-choice", [b]], ["needs-choice", [a]]]);
+  expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("a vault that is rebound during the preview saves no plan", async () => {
+  const f = await rig(), candidates = await vaultCandidates(f.store, { project: f.project, policy: createStandalonePolicy() }), client = openVmem(f.base, { env: f.env });
+  const request = { select: f.ids[0]!, vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [] };
+  let lists = 0;
+  const rebound = { ...client, vaults: () => client.vaults().map(vault => ++lists === 1 ? vault : { ...vault, path: "/fixture/other" }) };
+  expect(() => buildVaultPlan(f.base, request, candidates, rebound, { now: () => NOON, remaining: () => 1000 })).toThrow(/changed during the preview/);
+  expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("a link-only selection does not ask for the topic list", async () => {
+  const f = await rig(), id = f.ids[0]!; f.configure({ fail: "graph snapshot" });
+  expect(JSON.parse(await f.run(["--select", id, "--vault", "example", "--item", `${id}:action=link:old`, "--json"])).state).toBe("ready");
+  expect(f.calls().some(call => call.args[0] === "graph")).toBe(false);
 }, 30_000);
