@@ -53,12 +53,13 @@ function records(context: string): { section: string; evidence?: boolean; data: 
 const options = (f: ReturnType<typeof fixture>): Options => ({ cwd: f.root, base: f.base, project: f.project });
 
 test("AC11: native trim keeps the newest recap when the late work reason displaces a Record", async () => {
+  const fixtureNow = Date.now();
   const brief = await load(), f = fixture(), capture = new CaptureStore({ memoryDir: f.base, project: f.project });
   const nativeBriefBudget = 1200 - RECORD_INSTRUCTION_BYTES;
   try {
     writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "curated", minReader: "0.24.0", since: "fixture" }]), { mode: 0o600 });
-    capture.append({ project: f.project, agent: "fixture", event: "Record", excerpt: `amem: finding | src/a.ts | ${"r".repeat(151)}`, paths: ["src/a.ts"], at: "2026-12-13T00:00:00.000Z" });
-    capture.append({ project: f.project, agent: "fixture", event: "Recap", excerpt: `newest eligible recap ${"s".repeat(330)}`, paths: [], at: "2026-12-13T00:00:01.000Z" });
+    capture.append({ project: f.project, agent: "fixture", event: "Record", excerpt: `amem: finding | src/a.ts | ${"r".repeat(151)}`, paths: ["src/a.ts"], at: new Date(fixtureNow - 2000).toISOString() });
+    capture.append({ project: f.project, agent: "fixture", event: "Recap", excerpt: `newest eligible recap ${"s".repeat(330)}`, paths: [], at: new Date(fixtureNow - 1000).toISOString() });
     buildCaptureBriefCache(capture, { base: f.base, project: f.project, cwd: f.root, builtThrough: capture.briefCommitId });
     const record = capture.readBriefRecords().rows[0], recap = capture.readBriefSummaries().rows[0];
     if (!record || !recap) throw new Error("fixture capture rows unavailable");
@@ -83,6 +84,7 @@ test("AC11: native trim keeps the newest recap when the late work reason displac
 });
 
 test("AC12: repo lines trim before the reserved recap, and a singleton that cannot fit stays bounded", async () => {
+  const fixtureNow = Date.now();
   const brief = await load(), f = fixture(), git = Bun.spawnSync(["git", "init", "--quiet", f.root], { stdout: "pipe", stderr: "pipe" });
   if (git.exitCode !== 0) throw new Error("fixture git init failed");
   f.project = memoryProjectKey(f.root);
@@ -90,8 +92,8 @@ test("AC12: repo lines trim before the reserved recap, and a singleton that cann
   const capture = new CaptureStore({ memoryDir: f.base, project: f.project });
   try {
     writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "curated", minReader: "0.24.0", since: "fixture" }]), { mode: 0o600 });
-    capture.append({ project: f.project, agent: "fixture", event: "Record", excerpt: `amem: finding | src/a.ts | ${"r".repeat(80)}`, paths: ["src/a.ts"], at: "2026-12-13T00:00:00.000Z" });
-    capture.append({ project: f.project, agent: "fixture", event: "Recap", excerpt: `newest eligible recap ${"s".repeat(100)}`, paths: [], at: "2026-12-13T00:00:01.000Z" });
+    capture.append({ project: f.project, agent: "fixture", event: "Record", excerpt: `amem: finding | src/a.ts | ${"r".repeat(80)}`, paths: ["src/a.ts"], at: new Date(fixtureNow - 2000).toISOString() });
+    capture.append({ project: f.project, agent: "fixture", event: "Recap", excerpt: `newest eligible recap ${"s".repeat(100)}`, paths: [], at: new Date(fixtureNow - 1000).toISOString() });
     buildCaptureBriefCache(capture, { base: f.base, project: f.project, cwd: f.root, builtThrough: capture.briefCommitId });
     const record = capture.readBriefRecords().rows[0], recap = capture.readBriefSummaries().rows[0];
     if (!record || !recap) throw new Error("fixture capture rows unavailable");
@@ -99,7 +101,7 @@ test("AC12: repo lines trim before the reserved recap, and a singleton that cann
     if (!shownRecord) throw new Error("fixture Record is not canonical");
     const captureLines = [shownRecord.data, captureDisplay(recap).data].map(data => JSON.stringify({ section: "capture", evidence: false, data }));
 
-    const at = "2026-12-13T00:00:02.000Z", text = `repo budget ${"p".repeat(100)}`;
+    const at = new Date(fixtureNow).toISOString(), text = `repo budget ${"p".repeat(100)}`;
     const repoBody: Omit<RepoLine, "id"> = { schema: "amem.repo/v1", op: "note", at, kind: "decision", text, about: [], actor: "person" };
     const repo = { ...repoBody, id: repoEntryId(repoBody) };
     mkdirSync(join(f.root, ".amem"), { recursive: true });

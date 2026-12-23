@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import fs from "node:fs";
@@ -299,6 +300,46 @@ native("#1076 a missing or changed image, links and unsafe permissions fall back
     }
     expect(f.eligible()).toBeUndefined();
     expect(existsSync(f.active)).toBeTrue();
+  }
+});
+
+test.each(["released", "held", "missing"])("#1146 fallback capture recovery: %s", async mode => {
+  const f = hookFixture(), previous = process.env.HOME;
+  try {
+    process.env.HOME = f.env.HOME;
+    await f.seed();
+    const { base, cwd, project } = f;
+    const verify = () => verifyFallbackCapture(f, 7, f.env.HOME!, 0);
+    if (mode === "missing") {
+      await expect(verify()).rejects.toThrow("exactly once");
+      return;
+    }
+    expect(await stageHookCapture("PreToolUse", { hook_event_name: "PreToolUse", session_id: "aot-PreToolUse-7",
+      cwd, prompt: "aot 7", tool_name: "Bash", tool_input: { command: "echo 7" } }, { base, cwd })).toBeDefined();
+    const store = new CaptureStore({ memoryDir: base, project, cwd });
+    const holder = new Database(join(store.dir, "capture.db"));
+    try {
+      holder.run("BEGIN IMMEDIATE");
+      const pending = () => readdirSync(join(store.dir, "spool")).filter(name => name !== ".writing");
+      if (mode === "held") {
+        await expect(verify()).rejects.toThrow("capture recovery timed out");
+        expect(pending()).toHaveLength(1);
+        return;
+      }
+      // Release only after append has actually deferred the row to the store.
+      const release = setInterval(() => {
+        if (pending().length) {
+          clearInterval(release);
+          holder.run("ROLLBACK");
+        }
+      }, 5);
+      try { await verify(); } finally { clearInterval(release); }
+      expect(pending()).toEqual([]);
+      expect(store.rows({ limit: 3 })).toHaveLength(2);
+    } finally { holder.close(); store.close(); }
+  } finally {
+    if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous;
+    f.close();
   }
 });
 
