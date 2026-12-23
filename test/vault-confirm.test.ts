@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -20,7 +20,7 @@ const NOON = new Date(2026, 11, 23, 12).getTime(), HOUR = 3600_000;
 const NAMES = ["Exports resume from a fresh cursor", "Queues keep a single writer", "Receipts are kept in order"];
 
 async function rig(count = 3) {
-  const root = mkdtempSync(join(tmpdir(), "amem-vault-confirm-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "amem-vault-confirm-"))); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const base = join(root, "memory"), cwd = join(root, "repo"), bin = join(root, "bin"), vmemHome = join(root, "vmem");
   for (const dir of [cwd, bin, vmemHome]) mkdirSync(dir);
   const project = memoryProjectKey(cwd);
