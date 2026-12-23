@@ -389,6 +389,8 @@ function markedSetupApplyError(parsed: ReturnType<typeof parseCommand>, error: u
     cause = "setup_suite_install_unverified"; next = "Run amem doctor to inspect the agent-suite install."; partial = false;
   } else if (text.startsWith("this amem executable cannot check or install hooks for a host whose MCP agent-suite manages; nothing was changed.")) {
     cause = "setup_hooks_unchecked"; next = `This executable cannot check or install hooks where agent-suite manages MCP. Run amem setup ${target}; its preview prints the npm command to run instead.`; partial = false;
+  } else if (text.startsWith("this amem executable cannot write the setup receipt for a host whose MCP agent-suite manages; nothing was changed.")) {
+    cause = "setup_receipt_unchecked"; next = `This executable cannot write the setup receipt where agent-suite manages MCP. Run amem setup ${target}; its preview prints the npm command to run instead.`; partial = false;
   } else if (/^agent-suite manages MCP and skills; run amem setup [a-z]+ --apply to update the setup receipt before undo$/.test(text)) {
     cause = "setup_suite_receipt_legacy"; next = `Run amem setup ${target} --apply to update the suite-managed receipt before undo.`; partial = false;
   } else if (/^setup (?:configuration (?:must be an object|does not parse as a JSON object|does not parse as TOML|unavailable or oversized)|hook (?:groups|handlers) must be arrays|TOML unavailable or unsupported; no configuration changed)$/.test(text)) {
@@ -871,7 +873,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       const mode = options["--apply"] === true ? "apply" : "preview", env = context.env ?? process.env;
       const result = refreshAgyWorkspaces(mode, { env, stdinTTY: context.stdinTTY ?? process.stdin.isTTY,
         ...(typeof options["--root"] === "string" ? { root: options["--root"] } : {}), ...(options["--adopt-current"] === true ? { adoptCurrent: true } : {}) });
-      if (result.workspaces.some(row => row.change === "refused")) context.onExitCode?.(1);
+      if (result.workspaces.some(row => row.change === "refused" || mode === "apply" && row.change === "not-checked")) context.onExitCode?.(1);
       const output = options["--json"] === true ? JSON.stringify(result, null, 2) : agyRefreshText(result, mode);
       if (actor === "agent") {
         const policy = configuredPolicy(setupMemoryHome(env), context.cwd ?? process.cwd());

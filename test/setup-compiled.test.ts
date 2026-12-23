@@ -307,3 +307,76 @@ test.each(["kimi", "all"])("#1138 a marked session sees a fixed cause for setup 
   expect(refusal).not.toContain(f.root); expect(refusal).not.toContain("may already be applied");
   expect(tree(f.root)).toEqual(before);
 });
+
+// #1138 follow-up: OpenCode, Antigravity and an older Gemini CLI get no hooks from setup, so "hooks not checked" was the wrong reason for them.
+const receiptNotChecked = (target: string) => `setup receipt not checked by this executable (agent-suite manages MCP and skills; amem installs no hooks for ${target})`;
+/** Point a hookless host's own MCP record at the suite launcher, in that host's format. */
+function suiteRecord(f: ReturnType<typeof fixture>, target: "opencode" | "agy" | "gemini", file = f.files[target][0]!) {
+  const command = join(f.root, "it's a suite", "bin", "asuite"), argv = ["mcp-shim", "amem"];
+  const next = putMcpRecord(target, image(file), target === "opencode" ? { type: "local", command: [command, ...argv] } : { command, args: argv });
+  put(file, Buffer.from(next.bytes!, "base64"));
+}
+
+test.each(["opencode", "agy", "gemini"] as const)("#1138 a suite-managed %s without setup hooks names the receipt, not hooks, and prints the npm command", async target => {
+  const f = fixture(), suite = suiteHost(f, []), options = { ...f.options, geminiVersion: "0.66.0" }; suiteRecord(f, target);
+  const text = await withCompiled(f.executable, () => runSetup(target, "preview", options)), flat = text.replace(/\s+/g, " ");
+  const action = (await withCompiled(f.executable, () => planSetup(target, "preview", options))).actions[0]!;
+  expect(action).toMatchObject({ state: receiptNotChecked(target), hooks: [], suiteManaged: { hooksCurrent: false, hooksChecked: false, hookless: true } });
+  expect(flat).toContain(receiptNotChecked(target)); expect(flat).toContain("1 not checked"); expect(flat).toContain(action.suiteManaged!.next!);
+  expect(flat).not.toContain("hooks not checked"); expect(flat).not.toContain("0 to change"); expect(flat).not.toMatch(/\bcurrent \(agent-suite/);
+  const before = tree(f.root), refusal = await message(() => withCompiled(f.executable, () => runSetup(target, "apply", options)));
+  expect(refusal).toStartWith("this amem executable cannot write the setup receipt for a host whose MCP agent-suite manages; nothing was changed.");
+  expect(refusal).toContain(`${target}: bun '${suite.entry.replaceAll("'", "'\\''")}' setup ${target} --apply`);
+  expect(tree(f.root)).toEqual(before);
+});
+
+test("#1138 a Gemini CLI with hook support still reports its hooks as not checked", async () => {
+  const f = fixture(); suiteHost(f, ["gemini"]);
+  const action = (await withCompiled(f.executable, () => planSetup("gemini", "preview", f.options))).actions[0]!;
+  expect(action.state).toBe(NOT_CHECKED); expect(action.suiteManaged).not.toHaveProperty("hookless");
+});
+
+test("#1138 setup all --apply still refuses as a whole for a hookless host, and a hooked one keeps the hook reason", async () => {
+  const f = fixture(); suiteHost(f, []); suiteRecord(f, "opencode");
+  const refuse = () => message(() => withCompiled(f.executable, () => runSetup("all", "apply", f.options)));
+  let before = tree(f.root), refusal = await refuse();
+  expect(refusal).toContain("cannot write the setup receipt"); expect(refusal).toContain("Set up any other client on its own with amem setup <client> --apply");
+  expect(tree(f.root)).toEqual(before);
+  put(f.files.kimi[0]!, JSON.stringify({ mcpServers: { amem: { command: join(f.root, "it's a suite", "bin", "asuite"), args: ["mcp-shim", "amem"] } } }));
+  before = tree(f.root); refusal = await refuse();
+  expect(refusal).toContain("cannot check or install hooks"); expect(refusal).toContain("opencode: "); expect(refusal).toContain("kimi: ");
+  expect(tree(f.root)).toEqual(before);
+});
+
+test("#1138 a marked session sees the receipt cause for a hookless host without a path", async () => {
+  const f = fixture(); suiteHost(f, []); suiteRecord(f, "agy");
+  const before = tree(f.root);
+  const refusal = await message(() => withCompiled(f.executable, () => runCli(["setup", "agy", "--apply"], { cwd: f.cwd, env: { ...f.env, AGENTHUB_PEER_ID: "codex" }, stdinTTY: false })));
+  expect(refusal).toContain("cause: setup_receipt_unchecked"); expect(refusal).toContain("amem setup agy");
+  expect(refusal).not.toContain(f.root); expect(refusal).not.toContain("may already be applied");
+  expect(tree(f.root)).toEqual(before);
+});
+
+test("#1138 setup agy --refresh agrees with setup agy about a suite-managed workspace and still refreshes the others", async () => {
+  const f = fixture(), suite = suiteHost(f, []), other = join(f.root, "other");
+  mkdirSync(other); expect(Bun.spawnSync(["git", "init", "-q", "--template=", other], { env: f.env }).exitCode).toBe(0);
+  put(join(other, ".gitignore"), ".agents/mcp_config.json\n");
+  for (const cwd of [f.cwd, other]) { const options = { ...f.options, cwd, entry: npmEntry }; applySetup(planSetup("agy", "apply", options), options); }
+  suiteRecord(f, "agy");
+  const refresh = async (...flags: string[]) => {
+    const codes: number[] = [];
+    const output = await withCompiled(f.executable, () => runCli(["setup", "agy", "--refresh", ...flags], { cwd: f.cwd, env: f.env, stdinTTY: false, onExitCode: code => { codes.push(code); } }));
+    return { output, codes };
+  };
+  const next = (flags: string) => `setup receipt not checked by this executable; in that directory run: bun '${suite.entry.replaceAll("'", "'\\''")}' setup agy${flags}`;
+  const config = readFileSync(f.files.agy[0]!, "utf8"), before = tree(f.root), preview = await refresh();
+  expect(preview.codes).toEqual([]); expect(tree(f.root)).toEqual(before);
+  expect(preview.output).toContain(`not checked: ${f.cwd} (${next("")})`); expect(preview.output).toContain(`would update: ${other}`);
+  const applied = await refresh("--apply", "--json"), rows = JSON.parse(applied.output).workspaces;
+  expect(applied.codes).toEqual([1]);
+  expect(rows).toHaveLength(2);
+  expect(rows).toContainEqual({ workspace: f.cwd, change: "not-checked", reason: next(" --apply") });
+  expect(rows).toContainEqual({ workspace: other, change: "update" });
+  expect(readFileSync(f.files.agy[0]!, "utf8")).toBe(config);
+  expect(readFileSync(join(other, ".agents", "mcp_config.json"), "utf8")).toContain(f.executable);
+});
