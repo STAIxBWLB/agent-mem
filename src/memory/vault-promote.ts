@@ -181,8 +181,9 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   if (vaultIdentity(listed) !== vaultIdentity(vault))
     throw new VaultPromoteRefusal("The vault's path or write policy changed during the preview. No plan was saved. Check vmem vaults list, then run amem vault-promote again.");
   // vmem previews one note at a time, so two new notes with one path or title both look clean to it.
+  // An already linked item needs nothing itself, but another item must not take its note.
   const open = report.items.filter(item => item.state !== "already-linked");
-  for (const a of open) for (const b of open) {
+  for (const a of open) for (const b of report.items) {
     if (a === b) continue;
     const samePath = a.path !== null && b.path !== null && a.path.normalize("NFC").toLowerCase() === b.path.normalize("NFC").toLowerCase();
     // vmem requires both headings to be nonempty before it folds them: "---" and "___" both fold to nothing and still clash.

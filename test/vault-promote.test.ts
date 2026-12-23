@@ -425,3 +425,23 @@ test("warnings about other notes are only counted, and never limit, block or sta
   expect(JSON.parse(await f.run([...args, "--json"])).items[0].possibleDuplicates).toHaveLength(300);
   expect(f.plans()).toHaveLength(saved);
 }, 90_000);
+
+test("AC7: a link to the note of an already linked entry conflicts, and the already linked item stays as it is", async () => {
+  const f = await rig(), [a, b, c] = f.ids as [string, string, string];
+  f.configure({ previews: { [b]: { action: "link", path: "notes/Shared.md", linked: "notes/Shared.md", alreadyLinked: true, text: undefined } } });
+  const args = ["--select", `${a},${b}`, ...GOOD, "--item", `${a}:action=link:shared`], plan = JSON.parse(await f.run([...args, "--json"]));
+  expect(plan.items.map((item: { state: string; conflictsWith: string[] }) => [item.state, item.conflictsWith])).toEqual([["needs-choice", [b]], ["already-linked", []]]);
+  expect(plan.planId).toBeNull();
+  const text = await f.run(args); expect(text).toContain("Another selected note uses the same vault note"); expect(text).not.toContain("stem=");
+  expect(JSON.parse(await f.run(["--select", `${b},${c}`, ...GOOD, "--json"])).state).toBe("ready");
+});
+
+test("the hash of a linked note is accepted only for exactly the previewed path", async () => {
+  const f = await rig(), a = f.ids[0]!, args = ["--select", a, "--vault", "example", "--item", `${a}:action=link:shared`, "--json"], hash = "c".repeat(64);
+  expect(JSON.parse(await f.run(args)).state).toBe("ready");
+  // An alias of the asked path, the path with its folder, and no path at all.
+  for (const answer of [{ path: "renamed.md", hash }, { path: "notes/shared.md", hash }, { hash }]) {
+    f.configure({ raw: { show: JSON.stringify(answer) } });
+    await expect(f.run(args)).rejects.toThrow(/unexpected linked note/);
+  }
+});

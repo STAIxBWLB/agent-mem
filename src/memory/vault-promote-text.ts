@@ -54,7 +54,8 @@ function itemLines(report: Report, item: VaultPlanItem): void {
   if (item.otherWarnings) report.note(`${plural(item.otherWarnings, "warning")} about other notes in the vault not shown.`);
   if (item.state === "refused" && item.issues.some(issue => issue.code === "V04" && /\bstem\b/.test(issue.message))) report.note(`Give the note a file name with --item ${item.prefix}:stem=<name>.`);
   const p = item.prefix, taken = item.issues.some(issue => issue.code === "V08" && issue.severity === "error");
-  if (item.conflictsWith.length) report.note(`If only the path is the same, give one of them another file name with --item ${p}:stem=<name>. vmem never creates two notes with the same title, so then leave one out.`);
+  if (item.conflictsWith.length && item.action === "link") report.note(`Another selected note uses the same vault note. Leave one out, or link this one to another note with --item ${p}:action=link:<note>.`);
+  else if (item.conflictsWith.length) report.note(`If only the path is the same, give one of them another file name with --item ${p}:stem=<name>. vmem never creates two notes with the same title, so then leave one out.`);
   // An error-level V08 is a refusal: choosing create again would get the same answer.
   else if (taken) report.note(`vmem will not create this note, because one with this file name or title exists. Link that note with --item ${p}:action=link:<note>, or leave this one out. If only the file name is taken, use --item ${p}:stem=<name>.`);
   else if (item.state === "needs-choice") report.note(`Choose with --item ${p}:action=create or --item ${p}:action=link:<note>.`);

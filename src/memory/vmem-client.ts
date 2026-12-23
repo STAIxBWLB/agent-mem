@@ -173,7 +173,8 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
       let targetHash: string | null = null;
       if (value.ok && action === "link") {
         const note = record(json(["show", request.vault, path!, "--max-bytes", "1"], "linked note")) ?? malformed("linked note");
-        targetHash = typeof note.hash === "string" && /^[a-f0-9]{64}$/.test(note.hash) ? note.hash : malformed("linked note");
+        // vmem resolves aliases even for a full path, so another note could answer. The returned path is relative to `notes/`.
+        targetHash = typeof note.hash === "string" && /^[a-f0-9]{64}$/.test(note.hash) && `notes/${String(note.path)}` === path ? note.hash : malformed("linked note");
       }
       return { ok: value.ok, action, path, text: optional(value.text, item => text(item, 1024 * 1024, "note text")), issues, otherWarnings: reported.length - issues.length,
         possibleDuplicates: strings(value.possibleDuplicates, "duplicate list"), choices: strings(value.choices, "choice list"),

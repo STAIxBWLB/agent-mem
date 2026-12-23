@@ -24,7 +24,7 @@ if (import.meta.main) {
     const topics = config.topics ?? ["pipelines"], second = flag("--page") !== undefined, ids = second ? topics.slice(1) : ["a-plain-note", ...topics.slice(0, 1)];
     out({ schema: 1, vault: args[2], kind: "nodes", columns: { id: ids, type: ids.map(id => id === "a-plain-note" ? "insight" : "moc") }, next: !second && topics.length > 1 ? "page-2" : null });
   }
-  if (command === "show") out({ path: args[2], hash: "c".repeat(64), text: "-" });
+  if (command === "show") out({ path: args[2]!.replace(/^notes\//, ""), hash: "c".repeat(64), text: "-" });
   if (command === "promote-from-amem") {
     const id = args[2]!.slice(4), title = config.titles?.[id] ?? `Note ${id.slice(0, 8)}`, link = flag("--link-to");
     const path = `notes/${link ?? flag("--stem") ?? title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.md`;
