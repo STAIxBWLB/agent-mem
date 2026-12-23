@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -119,7 +119,13 @@ async function exerciseShadow(mode: "success" | typeof failures[number]) {
       piiPatterns: ["fixture-only screened phrase"], decide: { recordKind: "shadow", endpoint },
     }));
     const cli = (args: string[]) => runCli(args, { cwd: f.cwd, env });
-    await cli(["consolidate", "--json"]);
+    // The shadow stops asking after 1500 ms by performance.now, so on a slow machine the counts would depend on its speed (#1191).
+    // Lock retries wait on the same clock: no other store of this home may be open here. The 250 ms call timeout stays real.
+    const clock = spyOn(performance, "now").mockReturnValue(performance.now());
+    try {
+      await cli(["consolidate", "--json"]);
+      expect(clock.mock.calls.length).toBeGreaterThanOrEqual(records.length);
+    } finally { clock.mockRestore(); }
     const failed = mode === "decisionTimeout" ? 1 : 0;
     const expectedStatus = { mode: "shadow", lastRun: { sent: records.length - failed, abstained: 0, failed, skipped: 0 } };
     const status = async () => JSON.parse(await cli(["status", "--json"])).recordKindShadow;
