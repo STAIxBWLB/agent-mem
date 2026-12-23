@@ -577,3 +577,20 @@ test("a report too large for a marked session says so and names the way out, and
   expect(JSON.parse(await f.run(["--select", f.ids[0]!, ...args.slice(2), "--json"], true)).state).toBe("ready"); expect(await f.run(args)).toContain("preview ready");
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["long-topic-name"] }), { mode: 0o600 }); await expect(f.run([...args, "--json"], true)).rejects.toThrow(/policy_withheld/);
 }, 60_000);
+
+test("AC7: every pair of create, link and already linked items conflicts exactly when a pending one shares the path, or two new notes share a title", async () => {
+  const f = await rig(), [a, b] = f.ids as [string, string], kinds = ["create", "link", "already-linked"] as const, wrong: unknown[] = [];
+  type Kind = typeof kinds[number];
+  const preview = (kind: Kind, path: string, title: string) => kind === "create" ? { path, text: `---\ntitle: x\n---\n# ${title}\n` }
+    : { action: "link", path, text: undefined, alreadyLinked: kind === "already-linked", linked: kind === "already-linked" ? path : null };
+  const item = (id: string, kind: Kind, path: string) => kind === "link" ? ["--item", `${id}:action=link:${path.slice(6, -3)}`] : [];
+  for (const left of kinds) for (const right of kinds) for (const [name, second, title] of [["same path", "notes/one.md", "Two"], ["same path, other case", "notes/One.md", "Two"], ["other path", "notes/two.md", "Two"], ["other path, same title", "notes/two.md", "ONE"]] as const) {
+    f.configure({ previews: { [a]: preview(left, "notes/one.md", "One"), [b]: preview(right, second, title) } });
+    const plan = JSON.parse(await f.run(["--select", `${a},${b}`, ...GOOD, ...item(a, left, "notes/one.md"), ...item(b, right, second), "--json"]));
+    const clash = name.startsWith("same path") || name.endsWith("same title") && left === "create" && right === "create";
+    const expected = ([[left, b], [right, a]] as const).map(([kind, other]) => kind === "already-linked" ? ["already-linked", []] : clash ? ["needs-choice", [other]] : ["ready", []]);
+    const actual = plan.items.map((row: { state: string; conflictsWith: string[] }) => [row.state, row.conflictsWith]), saved = expected.every(([state]) => state !== "needs-choice");
+    if (JSON.stringify(actual) !== JSON.stringify(expected) || (plan.planId !== null) !== saved) wrong.push({ left, right, name, actual, planId: plan.planId });
+  }
+  expect(wrong).toEqual([]);
+}, 120_000);
