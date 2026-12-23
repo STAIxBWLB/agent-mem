@@ -100,7 +100,7 @@ export function vaultResultText(result: VaultResultReport, s: Style = PLAIN, opt
   for (const item of result.items) {
     report.bullet(RESULT_MARK[item.state], `${item.prefix} ${item.state}: ${item.title ?? "(untitled)"}`);
     report.kv([["ID", item.id], ["Action", item.action === "link" ? "link an existing note" : "create a note"], ["Path", item.path ?? "none"],
-      ["Note", `${LINE[item.note]}${item.edited ? ", edited since it was verified" : item.hashCompared === false ? ", found by its origin; its content could not be compared" : ""}`], ["Link", LINE[item.link]], ["Log", LINE[item.log]]], 4);
+      ["Note", `${LINE[item.note]}${item.edited ? ", changed after it was written" : item.hashCompared === false ? ", found by its origin; its content could not be compared" : ""}`], ["Link", LINE[item.link]], ["Log", LINE[item.log]]], 4);
     for (const issue of item.issues) report.bullet(issue.severity === "error" ? "fail" : "warn", `${issue.code}: ${issue.message}`, true);
     if (item.reason) report.note(item.reason);
     for (const command of item.next ?? []) report.next(command);

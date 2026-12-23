@@ -240,9 +240,8 @@ test("--result reads a note back that was linked between the preview and the con
   const removed = confirmed.items[0]!.path!, body = f.state().notes[removed]!; f.setState(state => { delete state.notes[removed]; });
   const gone = await f.result(second); expect(f.exit()).toBe(1); expect(gone.state).toBe("partial");
   expect(states(gone)).toEqual(["partial", "already-linked"]); expect(fields(gone)).toEqual(["failed", "ok", "not-expected"]);
-  // A confirm now finds another preview than the plan's: it sends nothing, and --result repeats that this item needs a new plan.
-  const again = await f.confirm(second); expect(states(again)).toEqual(["changed", "already-linked"]); expect(f.writesSent()).toBe(sent); expect(states(await f.result(second))).toEqual(["changed", "already-linked"]);
-  // Once the note is back, a confirm finds it linked again without writing.
+  // Both commands say the same about the same state, and neither writes.
+  const again = await f.confirm(second); expect(again.items).toEqual(gone.items); expect(again.items[0]!.reason).toContain("Restore it in the vault"); expect(f.writesSent()).toBe(sent); expect((await f.result(second)).items).toEqual(gone.items);
   f.setState(state => { state.notes[removed] = body; });
   expect(states(await f.confirm(second))).toEqual(["already-linked", "already-linked"]); expect(states(await f.result(second))).toEqual(["already-linked", "already-linked"]); expect(f.writesSent()).toBe(sent);
 }, 120_000);
@@ -255,10 +254,34 @@ test("a missing link leaves the note unchecked instead of reporting it missing",
   const report = await readVaultPlanResult(f.base, first, client, unlinked, options);
   expect(states(report)).toEqual(["unknown", "unknown"]); expect(fields(report)).toEqual(["unknown", "failed", "ok"]);
   expect(report.items[0]!.reason).toContain("was not checked"); expect(report.items[0]!.reason).not.toContain("no longer at its path");
-  expect(states(await readVaultPlanResult(f.base, second, client, unlinked, options))).toEqual(["changed", "changed"]);
+  const other = await readVaultPlanResult(f.base, second, client, unlinked, options);
+  expect(states(other)).toEqual(["changed", "changed"]); expect(fields(other)).toEqual(["unknown", "failed", "not-expected"]); expect(other.state).toBe("not-written");
   // An entry that cannot be read is unknown, never a missing link.
   const broken = { ...access, entry: async () => { throw new Error("busy"); } };
   for (const id of [first, second]) { const unread = await readVaultPlanResult(f.base, id, client, broken, options); expect(states(unread)).toEqual(["unknown", "unknown"]); expect(unread.items[0]!.link).toBe("unknown"); }
+}, 120_000);
+
+test("a note edited before every part was verified is kept, named as changed and can still become done", async () => {
+  const f = await rig(1), id = await f.plan(); f.configure({ failAt: "log" }); expect(fields(await f.confirm(id))).toEqual(["ok", "ok", "failed"]); f.configure();
+  const path = Object.keys(f.state().notes)[0]!, sent = f.writesSent(); f.setState(state => { state.notes[path] += "Edited.\n"; });
+  const partial = await f.result(id), item = partial.items[0]!; expect(states(partial)).toEqual(["partial"]); expect(fields(partial)).toEqual(["ok", "ok", "failed"]);
+  expect(item.edited).toBe(true); expect(item.reason).toContain("changed after it was written"); expect(item.next!.some(line => line.startsWith("vmem log append"))).toBe(true);
+  f.setState(state => { state.log.push(`2026-12-23 13:00  LEARN  data-tools  mem:${f.ids[0]} → ${path}  — promoted: decision`); });
+  const done = await f.confirm(id); expect(states(done)).toEqual(["done"]); expect(done.items[0]!.edited).toBe(true); expect(f.writesSent()).toBe(sent); expect(f.state().notes[path]).toContain("Edited."); f.single(1);
+  // A note that names another entry is not an edit.
+  const g = await rig(1), other = await g.plan(); g.configure({ failAt: "log" }); await g.confirm(other); g.configure();
+  g.setState(state => { for (const key of Object.keys(state.notes)) state.notes[key] = state.notes[key]!.replace(g.ids[0]!, "0".repeat(32)); });
+  const replaced = await g.result(other); expect(fields(replaced)).toEqual(["failed", "ok", "failed"]); expect(replaced.items[0]!.edited).toBeUndefined(); expect(replaced.items[0]!.reason).toContain("not made from this entry");
+}, 120_000);
+
+test("an item that was sent never reports a part it did not read", async () => {
+  const f = await rig(1), id = await f.plan(); f.configure({ failAt: "link" }); expect(fields(await f.confirm(id))).toEqual(["ok", "failed", "ok"]); f.configure();
+  const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
+  const access = accessOf(f), sent = f.writesSent(), run = (own: VaultItemAccess) => confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env }), own, { now: () => NOON, remaining: () => 60_000 });
+  const busy = async () => { throw new Error("busy"); };
+  for (const own of [{ ...access, candidate: busy }, { ...access, recordable: busy }]) { const report = await run(own); expect(states(report)).toEqual(["unknown"]); expect(fields(report)).toEqual(["unknown", "failed", "unknown"]); }
+  const unread = await run({ ...access, entry: busy }); expect(states(unread)).toEqual(["unknown"]); expect(fields(unread)).toEqual(["unknown", "unknown", "unknown"]); expect(unread.items[0]!.reason).toContain("could not be read");
+  expect(f.writesSent()).toBe(sent); expect(states(await f.confirm(id))).toEqual(["done"]); f.single(1);
 }, 120_000);
 
 test("agent sessions: markers and TZ reach every vmem call, and a foreign plan or withheld output is refused", async () => {
