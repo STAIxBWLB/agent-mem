@@ -16,7 +16,8 @@ import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindo
  * shard, in the same bounded batches the capture path uses (R2): one `evict()` call is at most CAPTURE_EVICT_MAX_BATCHES batches of 256 rows and 25 ms, so a
  * cap shrink never takes a shard in one pass. The caller repeats it (the report says `remainingOverCap`) until every shard is under its bound.
  *
- * GC reads candidates.db read-only to protect quoted Records and writes only the capture store. Retired derived indexes are inspected by stat.
+ * GC reads candidates.db and aliases.jsonl read-only to protect quoted Records. Only capture stores undergo eviction.
+ * Optional retired-index cleanup removes eligible derived files without opening them.
  * Gc never opens a curated store, a goal or a work list, so none of their authoritative data can be evicted
  * or rewritten (#13 AC5, #15 D7). An archived project is still bounded (cold shards shrink first); a forgotten one is skipped, never opened.
  */
@@ -24,7 +25,7 @@ import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindo
 /** `trimRows`: rows kept by age eviction, non-held first and oldest first within each group, that must go for the shard to fit its cap once the expired ones are gone. `evict()` removes them in bounded batches. */
 export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number; /** #1115: expired-but-held rows, kept out of expiredRows. */ heldRows: number; /** #1115: held rows the cap trim would still remove as a last resort. */ heldTrimRows?: number; heldUnknown?: true; heldLoss?: number }
 /** `remainingExpired` (#1104): rows still past their window after this run's bounded batches; the next `gc --confirm` continues. */
-export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number; /** #1104: the remainder count itself failed; never reported as zero. */ remainingUnknown?: true; /** #1115: expired rows held for pending candidates. */ held?: number; /** #1115: held rows this run removed as a last resort. */ heldTrimmed?: number; /** #1115: cumulative held rows removed by last-resort trims, from durable shard meta. */ heldLoss?: number; heldUnknown?: true }
+export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number; /** #1104: the remainder count itself failed; never reported as zero. */ remainingUnknown?: true; /** #1115: expired rows held for pending candidates. A lower bound when heldUnknown is set. */ held?: number; /** #1115: held rows this run removed as a last resort. */ heldTrimmed?: number; /** #1115: cumulative held rows removed by last-resort trims, from durable shard meta. */ heldLoss?: number; heldUnknown?: true }
 export interface GcSkip { key: string; reason: string }
 export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
 export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
@@ -116,8 +117,8 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   for (const shard of walkShards(base)) {
     if (stateOf(shard.key) === "forgotten") { result.skipped.push({ key: shard.key, reason: "forgotten" }); continue; }
     let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0, unknown = false, heldTrimmed = 0, heldLoss = 0, held = 0;
+    let heldUnknown = false, countedMachines = 0;
     try {
-      let heldUnknown = false;
       for (const dir of shard.machineDirs) {
         const machine = dir.slice(dir.lastIndexOf("/") + 1);
         // `ignore`: gc must reach an archived shard, and it never appends.
@@ -143,17 +144,22 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
           heldLoss += counts.loss;
           held += counts.held;
           heldUnknown ||= !!counts.unknown;
+          countedMachines++;
         } finally { store.close(); }
       }
-      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown || heldUnknown ? { remainingUnknown: true as const } : {}), ...(heldUnknown ? { heldUnknown: true } : {}), ...(heldTrimmed ? { heldTrimmed } : {}), ...(heldLoss ? { heldLoss } : {}), ...(held ? { held } : {}) });
     } catch (error) {
       // #1104 AC5: rows already deleted in this shard (any call, any machine directory) stay in the receipt, with the remainder
       // unknown; only a shard that committed nothing is reported as skipped.
-      if (expired + trimmed > 0) { result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, remainingUnknown: true, ...(heldTrimmed ? { heldTrimmed } : {}), ...(heldLoss ? { heldLoss } : {}) }); continue; }
-      const message = String((error as Error)?.message ?? error);
-      // A locked, corrupt or unreadable shard is reported and never stops the others; the message carries no row text.
-      result.skipped.push({ key: shard.key, reason: /lock|busy/i.test(message) ? "locked" : "unreadable" });
+      if (expired + trimmed === 0) {
+        const message = String((error as Error)?.message ?? error);
+        result.skipped.push({ key: shard.key, reason: /lock|busy/i.test(message) ? "locked" : "unreadable" });
+        continue;
+      }
+      unknown = true;
+      remaining = 0; // A partial expired count is not the remaining backlog.
+      heldUnknown ||= countedMachines < shard.machineDirs.length;
     }
+    result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown || heldUnknown ? { remainingUnknown: true as const } : {}), ...(heldUnknown ? { heldUnknown: true } : {}), ...(heldTrimmed ? { heldTrimmed } : {}), ...(heldLoss ? { heldLoss } : {}), ...(held ? { held } : {}) });
   }
   result.shards.sort((a, b) => a.key.localeCompare(b.key)); result.skipped.sort((a, b) => a.key.localeCompare(b.key));
   return result;
