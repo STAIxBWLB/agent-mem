@@ -144,6 +144,7 @@ function cleanMetric(metric: string | undefined) {
 // capture store's spool. A store opened under contention may stay contended.
 async function recoveredCaptureRows(f: Fixture) {
   const deadline = performance.now() + 1000;
+  let state = "busy", remaining: number | undefined;
   do {
     try {
       const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, busyTimeoutMs: 0 });
@@ -153,16 +154,18 @@ async function recoveredCaptureRows(f: Fixture) {
         if (drained && captureBriefNeedsRefresh(store, 0, true))
           buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
         const spool = join(store.dir, "spool");
-        if (existsSync(spool) && !readdirSync(spool).some(name => name !== ".writing"))
-          return await captureRows(f);
+        remaining = existsSync(spool) ? readdirSync(spool).filter(name => name !== ".writing").length : undefined;
+        if (remaining === 0) return await captureRows(f);
+        state = remaining === undefined ? "busy" : "store spool still pending";
       } finally { store.close(); }
     } catch (error) {
       const cause = snapshotReadError(error);
       if (cause !== "busy" && cause !== "locked") throw error;
+      state = cause;
     }
     await Bun.sleep(10);
   } while (performance.now() < deadline);
-  throw new Error("capture recovery timed out waiting for the store");
+  throw new Error(`capture recovery timed out (${state}, last observed spool segments: ${remaining ?? "unknown"}). Check for a live capture writer.`);
 }
 
 export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number, home = f.env.HOME!, notices = warnings, preToolRun?: number) {

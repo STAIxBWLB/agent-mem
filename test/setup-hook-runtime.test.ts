@@ -322,7 +322,9 @@ test.each(["released", "held", "missing"])("#1146 fallback capture recovery: %s"
       holder.run("BEGIN IMMEDIATE");
       const pending = () => readdirSync(join(store.dir, "spool")).filter(name => name !== ".writing");
       if (mode === "held") {
-        await expect(verify()).rejects.toThrow("capture recovery timed out");
+        await expect(verify()).rejects.toMatchObject({
+          message: "capture recovery timed out (store spool still pending, last observed spool segments: 1). Check for a live capture writer.",
+        });
         expect(pending()).toHaveLength(1);
         return;
       }
