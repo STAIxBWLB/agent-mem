@@ -61,7 +61,8 @@ async function run(line: string, settings = "{ broken", first?: string, reposito
   const real = { openSync: fs.openSync, lstatSync: fs.lstatSync }; let looked = false, opens = 0; const before = tree(f.root);
   for (const name of ["openSync", "lstatSync"] as const) (fs as any)[name] = (path: unknown, ...rest: unknown[]) => { looked ||= path === watched; if (name === "openSync" && path === watched) opens++; return (real[name] as any)(path, ...rest); };
   syncBuiltinESMExports();
-  try { const error = await runCli(f.argv(line), { cwd: f.cwd, env: {}, stdinTTY: false }).then(() => undefined, error => String(error?.message)); return { error, looked, opens, changed: tree(f.root).filter(row => !before.includes(row)) }; }
+  // vault-promote must never find an installed vmem here: it would read a real vault registry.
+  try { const error = await runCli(f.argv(line), { cwd: f.cwd, env: line.startsWith("vault-promote") ? { PATH: "/usr/bin:/bin" } : {}, stdinTTY: false }).then(() => undefined, error => String(error?.message)); return { error, looked, opens, changed: tree(f.root).filter(row => !before.includes(row)) }; }
   finally { Object.assign(fs, real); syncBuiltinESMExports(); }
 }
 
