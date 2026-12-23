@@ -154,11 +154,11 @@ test("bugs:mcp-capture-settings-stay-cached: a settings.json change reopens the 
 
 test("bugs:capture-writer-applies-refused-settings: capture never applies a file loadSettings refuses", () => {
   const { base, shard } = home();
-  // Each body passes the capture key ranges but loadSettings refuses the file: the authored floor (37), an unknown key,
+  // Each body passes the capture key ranges but loadSettings refuses the file: the authored floor (37), an invalid value beside an unknown key,
   // a non-capture key out of range, a non-capture relation.
   for (const body of [
     { "capture.retention_days": 20, "capture.tool_retention_days": 10 },
-    { "capture.retention_days": 60, "unknown.key": 1 },
+    { "capture.retention_days": 60, "unknown.key": 1, "decay.days": 0 },
     { "capture.retention_days": 60, "decay.days": 0 },
     { "capture.retention_days": 60, "capacity.retention_ceiling_days": 10, "capacity.split_retention_floor_days": 50 },
   ]) {
@@ -215,7 +215,20 @@ test("bugs:inherited-settings-keys: names inherited from Object.prototype are un
   const { base } = home();
   for (const key of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
     writeFileSync(join(base, "settings.json"), `{${JSON.stringify(key)}: 1, "capture.tool_retention_days": 9}`);
-    expect(() => loadSettings(base), key).toThrow(`unknown key ${JSON.stringify(key)}`);
-    expect(readCaptureSettings(base), key).toEqual({});
+    expect(loadSettings(base).home.has(key), key).toBe(false);
+    expect(readCaptureSettings(base), key).toEqual({ toolRetentionDays: 9 });
   }
+});
+
+test("D14 strict and capture readers keep valid home and repository settings beside unknown keys", () => {
+  const { base } = home(), repo = join(base, "repo");
+  settings(base, { "later.home": null, "capture.max_excerpt": 800 });
+  write(join(repo, ".amem", "settings.json"), { "later.repo": {}, "capture.max_excerpt": 600 });
+  const snapshot = loadSettings(base, repo);
+  expect([...snapshot.home]).toEqual([["capture.max_excerpt", 800]]);
+  expect([...snapshot.repo]).toEqual([["capture.max_excerpt", 600]]);
+  expect(readCaptureSettings(base).maxExcerpt).toBe(800);
+  expect(readCaptureSettings(base, repo).maxExcerpt).toBe(600);
+  const report = settingsReport({ base, repoRoot: repo });
+  expect(JSON.stringify(report)).toContain("Ignored 2 unknown");
 });

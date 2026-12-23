@@ -134,6 +134,7 @@ export default (host) => {
           toggle, editor);
       };
       return [
+        ...(s.settingsWarning ? [ui.notice(s.settingsWarning)] : []),
         ui.notice("These settings apply to this memory home. Repository narrowing does not apply in the console."),
         ...[["A", "Machine settings"], ["B", "Limits you can lower"]].map(([group, label]) =>
           h("section", { class: "card amem-settings" }, h("h3", { text: `${group} · ${label}` }),

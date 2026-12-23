@@ -184,12 +184,29 @@ export function checkedSetting(key: string, value: unknown, file: ValidationSour
   return value;
 }
 
-/** A parsed settings file validated key by key (unknown keys and out-of-range values refuse it). Throws MemoryConfigError. */
+// Keep future fields with the exact validated snapshot, outside the numeric settings seen by readers.
+const ignored = new WeakMap<ReadonlyMap<string, number>, Map<string, unknown>>();
+export function unknownSettings(values: ReadonlyMap<string, number>): ReadonlyMap<string, unknown> {
+  return ignored.get(values) ?? new Map();
+}
+
+export function ignoredSettingsWarning(maps: readonly ReadonlyMap<string, number>[], includeNames = false): string | undefined {
+  const keys = maps.flatMap(values => [...unknownSettings(values).keys()]);
+  if (!keys.length) return undefined;
+  const names = includeNames ? ": " + keys.map(key => JSON.stringify(key)).join(", ") : "";
+  return `Ignored ${keys.length} unknown settings.json ${keys.length === 1 ? "key" : "keys"}${names}. Check spelling or upgrade amem.`;
+}
+
 export function validateSettingsObject(raw: unknown, file: string, allowed?: (key: string) => string | undefined): Map<string, number> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail(file, "is not a JSON object", "it is not a JSON object");
   const out = new Map<string, number>();
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!boundsOf(key)) return fail(file, `unknown key ${JSON.stringify(key)}`, "it has an unknown key");
+    if (!boundsOf(key)) {
+      let extra = ignored.get(out);
+      if (!extra) ignored.set(out, extra = new Map());
+      extra.set(key, value);
+      continue;
+    }
     const refused = allowed?.(key);
     if (refused) return fail(file, refused, refused);
     out.set(key, checkedSetting(key, value, file));

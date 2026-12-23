@@ -93,7 +93,7 @@ import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
 import { builtinSet, evalSeeded, evalStore, FIXTURE_PATH, readEvalSet } from "./memory/eval-fixture.ts";
-import { candidateLifecycle, machineSettings, MemorySettingsError, readCaptureSettings, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
+import { candidateLifecycle, ignoredSettingsWarning, machineSettings, MemorySettingsError, readCaptureSettings, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
 import { candidateDueWindow, markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
@@ -1211,7 +1211,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const { config, source } = loaded;
     // #1129: status works with an invalid settings file, on the built-in values, and says so.
     let settingValues: ReadonlyMap<string, number> = new Map(), settingsWarning: string | undefined;
-    try { settingValues = readSettingValues(where.home); }
+    try {
+      settingValues = readSettingValues(where.home);
+      settingsWarning = ignoredSettingsWarning([settingValues], actor === "person");
+    }
     catch (error) { if (!(error instanceof MemorySettingsError)) throw error; settingsWarning = `${error.clientText} Until then this report uses the built-in values, and commands that need the settings refuse.`; }
     const recordKindShadow = (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow");
     const { resolveStatusProject } = await import("./session-start-input.ts");
@@ -1343,7 +1346,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       ? { status: "remote-move-required", remote: "unreached", next: PURGE_REMOTE_MOVE } as const
       : undefined;
     const project = boundProject();
-    const report = await doctorReport({ home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
+    const report = await doctorReport({ includeSettingNames: actor === "person", home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
       openCurated: (base, settings) => curatedStoreAt(base, project, { deferPromotions: true, ...settings } as StoreOptions), writerDiscovery: placementDiscovery(context) });
     const payload = remoteMove ? { ...report, purge: remoteMove } : report;
     if (options["--json"]) return doctorOut(payload, JSON.stringify(payload, null, 2));
@@ -2032,14 +2035,14 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         throw new CommandUsageError("run amem config set without --confirm to preview, then pass --confirm --fingerprint with the printed fingerprint");
       const preview = confirm
         ? await applySettingUpdate(ctx, key, value, fingerprint as string, administrative)
-        : administrative(previewSettingUpdate(ctx, key, value));
+        : administrative(previewSettingUpdate(ctx, key, value, actor === "person"));
       const result = { ...preview, written: confirm };
       if (options["--json"] === true) return JSON.stringify(result, null, 2);
       const summary = `${key}: ${preview.current.value ?? "unset"} (${preview.current.source}) -> ${preview.proposed.value} (${preview.proposed.source})`;
       return confirm ? `wrote ${key} = ${preview.value}\n${summary}`
-        : `${summary}\nproposed file value: ${preview.value}\nnext: amem config set ${key} ${preview.value} --confirm --fingerprint ${preview.fingerprint}`;
+        : [preview.settingsWarning, preview.compatibilityWarning, `${summary}\nproposed file value: ${preview.value}\nnext: amem config set ${key} ${preview.value} --confirm --fingerprint ${preview.fingerprint}`].filter(Boolean).join("\n");
     }
-    const report = settingsReport(ctx);
+    const report = settingsReport(ctx, actor === "person");
     assertAgentAdministrative(report, configuredPolicy(memoryHome(), cwd));
     return options["--json"] === true ? JSON.stringify(report, null, 2) : settingsReportText(report);
   }

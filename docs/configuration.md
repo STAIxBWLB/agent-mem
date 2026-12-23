@@ -4,7 +4,13 @@ The machine's memory home contains `amem.config.json`. A repository's `.amem/con
 
 ## Machine settings
 
-Run `amem config show` for effective values, sources, ranges and fixed limits. The machine file is `settings.json` in the memory home. It contains a flat JSON object with numeric values. A repository can lower only repository-narrow keys in `.amem/settings.json`.
+Run `amem config show` for effective values, sources, ranges and fixed limits. The machine file is `settings.json` in the memory home. It contains a JSON object with one numeric value per supported key. A repository can lower only repository-narrow keys in `.amem/settings.json`.
+
+If this version does not recognize a key, it ignores that entry and applies the other settings. Check the spelling before relying on the setting. A save preserves unknown keys and their JSON values. You can only set a key this version knows. Invalid JSON, a non-object, an unreadable file, a known key outside its range or repository scope, and incompatible values still invalidate the file.
+
+`amem config show` (including `--json`) and the `config set` preview report ignored keys from the memory home and current repository. `amem doctor`, `amem status` and the console Settings panel report only the home file. Personal CLI output names the keys. Agent-marked output, MCP text and the console can show only a count. Hooks and ingest stay silent.
+
+**Shared homes with amem 0.66.0.** That release refuses the entire file when it finds a key added later. Its hooks fall back to built-in settings, which can shorten a configured tool retention window to 14 days. Upgrade every amem sharing the home and restart its sessions before adding a newer key. Both CLI and console previews warn about this and still allow confirmation.
 
 Run `amem config set decay.days 60` to preview a change. Check the current and proposed values, then run the printed command with `--confirm --fingerprint` and the exact fingerprint. A changed proposal requires a fresh preview. To restore a built-in default, remove the key by hand. If validation fails, open the named file, correct its JSON and remove or correct the offending key. Retry `amem config show` after saving.
 
@@ -106,7 +112,7 @@ These settings apply only to this machine. An explicit argument, such as a tool 
 
 The following settings apply only to this machine. For example, `{ "sync.interval_ms": 7200000 }` sets a two-hour interval.
 
-An unknown key or a value outside its range makes the file invalid. Commands that use these settings (`amem doctor`, `amem gc --empty-shards`, `amem sync`, including `--if-due`) then refuse and name the file, key and range. Sync and doctor each read the settings once before acting. `amem sync --status` reads no settings. Hooks and MCP telemetry use built-in defaults when the file is invalid.
+A known value outside its range makes the file invalid. Commands that use these settings (`amem doctor`, `amem gc --empty-shards`, `amem sync`, including `--if-due`) then refuse and name the file, key and range. Sync and doctor each read the settings once before acting. `amem sync --status` reads no settings. Hooks and MCP telemetry use built-in defaults when the file is invalid.
 
 | Key | Default | Range | Effect |
 | --- | --- | --- | --- |

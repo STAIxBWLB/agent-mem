@@ -263,11 +263,11 @@ test("#1114 AC2: tight disk and high search RSS, alone and together, never propo
 });
 
 test("#1114: an invalid settings file refuses the advisor, with an explicit --disk-share too", async () => {
-  const { dir, base } = configured({ "settings.json": { "no.such.key": 1 } });
-  expect(() => capacityReport({ memoryDir: base, ...readings() })).toThrow(/unknown key/);
+  const { dir, base } = configured({ "settings.json": { "decay.days": 0 } });
+  expect(() => capacityReport({ memoryDir: base, ...readings() })).toThrow(/decay.days/);
   process.env.AMEM_HOME = base; cleanup.push(() => { delete process.env.AMEM_HOME; });
   for (const args of [["capacity"], ["capacity", "apply"], ["capacity", "apply", "--split"]])
-    await expect(runCli([...args, "--disk-share", "0.02"], { cwd: dir, env: {}, stdinTTY: true })).rejects.toThrow(/unknown key/);
+    await expect(runCli([...args, "--disk-share", "0.02"], { cwd: dir, env: {}, stdinTTY: true })).rejects.toThrow(/decay.days/);
   expect(readdirSync(base).filter(name => name.includes("preview"))).toEqual([]);
 });
 

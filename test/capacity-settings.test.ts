@@ -52,8 +52,10 @@ test("each capacity setting reaches the report", () => {
 
 test("an out-of-range value is refused with its key and range, and project_days is gone", () => {
   const w = world();
+  w.set({ "capacity.project_days": 30 });
+  expect(() => report(w.base)).not.toThrow();
   for (const [key, value, range] of [["capacity.retention_ceiling_days", 366, "1 to 365"], ["capacity.hook_rss_mb", 151, "1 to 150"], ["capacity.hook_p95_ms", 151, "1 to 150"],
-    ["capacity.growth_days", 0, "1 to 365"], ["capacity.activity_floor", 2, "0 to 1"], ["capacity.project_days", 30, "unknown key"]] as const) {
+    ["capacity.growth_days", 0, "1 to 365"], ["capacity.activity_floor", 2, "0 to 1"]] as const) {
     w.set({ [key]: value });
     let message = ""; try { report(w.base); } catch (error) { message = (error as Error).message; }
     expect(message).toContain(key); expect(message).toContain(range);

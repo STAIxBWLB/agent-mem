@@ -109,10 +109,10 @@ test("validation: out-of-range values are refused with the file, key and range",
   expect(refusal(() => loadSettings(base)).message).toContain("decay.days");
 });
 
-test("validation: unknown keys and non-objects are refused with the key named", () => {
+test("validation: ignore unknown keys and refuse non-objects", () => {
   const base = temp();
   settings(base, { "decay.dayz": 30 });
-  expect(refusal(() => loadSettings(base)).message).toContain(`unknown key "decay.dayz"`);
+  expect(loadSettings(base).home.size).toBe(0);
   settings(base, "[]");
   expect(refusal(() => loadSettings(base)).message).toContain("is not a JSON object");
   settings(base, "{");

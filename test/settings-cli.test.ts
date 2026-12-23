@@ -157,3 +157,53 @@ test("refused proposals direct the caller to the argument, never to remove a hea
     await expect(cli("config", "set", "decay.days", "30")).rejects.toThrow(/settings\.json.*decay.days.*docs\/configuration/);
   });
 });
+
+test("D14 confirmation preserves unknown own properties from the validated snapshot", async () => {
+  await withHome(async (base, cli) => {
+    const file = settingsPath(base), command = ["config", "set", "decay.days", "60"];
+    const body = '{"constructor":2,"__proto__":{"future":true},"future":"text","other":null,"nested":[false,1]}';
+    writeFileSync(file, body);
+    const preview = JSON.parse(await cli(...command, "--json"));
+    await cli(...command, "--confirm", "--fingerprint", preview.fingerprint);
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    expect(Object.hasOwn(saved, "__proto__")).toBe(true);
+    expect(Object.hasOwn(saved, "constructor")).toBe(true);
+    expect(saved).toEqual({ ...JSON.parse(body), "decay.days": 60 });
+    await expect(cli("config", "set", "constructor", "1")).rejects.toThrow("unknown setting");
+  });
+});
+
+test("D14 refuses a write that would exceed the reader limit without replacing the file", async () => {
+  await withHome(async (base, cli) => {
+    const body = JSON.stringify({ later: "a".repeat(65520) }), file = settingsPath(base);
+    writeFileSync(file, body);
+    await expect(cli("config", "set", "decay.days", "60")).rejects.toThrow("65536");
+    expect(readFileSync(file, "utf8")).toBe(body);
+    const overflow = '{"future":[1e500]}';
+    writeFileSync(file, overflow);
+    await expect(cli("config", "set", "decay.days", "60")).rejects.toThrow("cannot be preserved");
+    expect(readFileSync(file, "utf8")).toBe(overflow);
+  });
+});
+
+test("D14 CLI warnings name ignored keys only for people and only on reporting commands", async () => {
+  await withHome(async (base, cli) => {
+    writeFileSync(settingsPath(base), JSON.stringify({ "private-key\nline": "private-value", "decay.days": 40 }));
+    for (const args of [["config", "show"], ["config", "set", "decay.days", "60"], ["status"], ["doctor"]]) {
+      for (const flags of [[], ["--json"]]) {
+        const text = await cli(...args, ...flags);
+        expect(text).toContain("private-key");
+        expect(text).not.toContain("private-key\nline");
+        expect(text).not.toContain("private-value");
+        expect(text).not.toContain("commands that need the settings refuse");
+        const marked = await runCli([...args, ...flags], { cwd: base, env: { AGENTHUB_PEER_ID: "fixture", AMEM_HOME: base } });
+        expect(marked).toContain("Ignored 1 unknown");
+        expect(marked).not.toContain("private-key");
+        expect(marked).not.toContain("private-value");
+      }
+    }
+    expect(await cli("list", "--json")).not.toContain("private-key");
+    expect(await cli("config", "set", "ui.undo_ms", "5000")).toContain("0.66.0");
+    expect(await cli("config", "set", "decay.days", "60")).not.toContain("0.66.0");
+  });
+});

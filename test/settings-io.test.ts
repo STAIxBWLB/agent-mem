@@ -5,7 +5,7 @@ import { ingestTranscript } from "../src/ingest.ts";
 import { exportCaptureSession, readCaptureSessionSnapshot } from "../src/memory/capture-export.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { importExternalMemory } from "../src/memory/external-import.ts";
-import { resolveSettings, settingsPath } from "../src/memory/settings.ts";
+import { loadSettings, resolveSettings, settingsPath } from "../src/memory/settings.ts";
 import { hookBin, hookFixture } from "./fakes/hooks-fixture.ts";
 
 const cleanup: (() => void)[] = [];
@@ -90,7 +90,7 @@ test("ingest discovery observes a lower depth without advancing an unseen file",
 
 for (const [reason, contents] of [
   ["malformed JSON", "{"],
-  ["unknown key", '{"ingest.max_records":1,"future.setting":1}'],
+  ["invalid range", '{"ingest.max_records":1,"decay.days":0}'],
   ["invalid relation", '{"ingest.max_records":1,"capture.tool_retention_days":50,"capture.retention_days":45}'],
 ] as const) test(`SessionEnd ingest ignores the whole file on ${reason} while config show refuses it`, () => {
   const f = fixture(), dir = join(f.env.CODEX_HOME!, "sessions", "fixture");
@@ -143,6 +143,6 @@ test("fixed input and cursor bounds cannot be configured", () => {
   const f = fixture();
   for (const key of ["ingest.max_record_bytes", "ingest.anchor_bytes", "capture_export.max_database_bytes", "import.max_directories"]) {
     f.configure({ [key]: 1 });
-    expect(() => resolveSettings(["ingest.max_files"], f)).toThrow(key);
+    expect(loadSettings(f.base).home.has(key)).toBe(false);
   }
 });

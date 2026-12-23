@@ -13,9 +13,8 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function rig() {
   const root = realPath(mkdtempSync(join(tmpdir(), "amem-refusal-"))), base = join(root, "memory"); roots.push(root); mkdirSync(base);
   const mcp = async () => {
-    try { const session = createMemoryMcp({ cwd: root, base }); try { await session.tools.amem_search!({ query: "canary" }); } finally { session.close(); } }
+    try { const session = createMemoryMcp({ cwd: root, base }); try { return JSON.stringify(await session.tools.amem_search!({ query: "canary" })); } finally { session.close(); } }
     catch (error) { return failureText(error) ?? "no client text"; }
-    return "served";
   };
   const marked = async () => {
     try { await runCli(["search", "canary"], { cwd: root, env: { AMEM_HOME: base, AGENTHUB_PEER_ID: "fixture" } }); } catch (error) { return (error as Error).message; }
@@ -24,11 +23,21 @@ function rig() {
   return { base, file: join(base, "settings.json"), mcp, marked };
 }
 
+test("D14 MCP search serves a file with future settings without exposing their names or values", async () => {
+  const f = rig();
+  writeFileSync(f.file, JSON.stringify({ "private-key": "private-value", "search.limit": 1 }));
+  const result = await f.mcp();
+  expect(result).not.toContain("private-key");
+  expect(result).not.toContain("private-value");
+  expect(result).not.toContain("settings.json");
+  expect(result).not.toBe("no client text");
+});
+
 test("a refused settings file names the file, the key and its range, and never a stored value or an unknown key", async () => {
   const f = rig();
   const cases: [string, string[], string[]][] = [
     [JSON.stringify({ "ranking.tier_long_weight": "hunter2-canary" }), ["ranking.tier_long_weight", "a number from 0.1 to 10"], ["hunter2-canary"]],
-    [JSON.stringify({ "secret-canary-key": 1 }), ["unknown key"], ["secret-canary-key"]],
+    [JSON.stringify({ "secret-canary-key": 1, "decay.days": 0 }), ["decay.days"], ["secret-canary-key"]],
     [JSON.stringify({ "recall.default_limit": 73, "recall.max_limit": 41 }), ["recall.default_limit must be at most recall.max_limit"], ["73", "41"]],
     ["{ broken-canary", ["cannot be read"], ["broken-canary"]],
   ];

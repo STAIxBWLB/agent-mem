@@ -404,7 +404,9 @@ export const plugin = {
           const { current, proposed, value, fingerprint } = update;
           return gate(request, fingerprint, {
             verb: "Save setting", changes: [{ op: existsSync(file) ? "modify" : "create", target: "settings.json" }],
-            preview: [`Write ${key} to settings.json with value ${value}`,
+            preview: [...(update.settingsWarning ? [update.settingsWarning] : []),
+              ...(update.compatibilityWarning ? [update.compatibilityWarning] : []),
+              `Write ${key} to settings.json with value ${value}`,
               `Current effective value is ${current.value ?? "unset"} (${current.source})`,
               `Effective value after saving is ${proposed.value} (${proposed.source})`],
           });
@@ -539,9 +541,10 @@ export const plugin = {
       try {
         if (input.panel === "settings") {
           const { settingsReport } = await import("../memory/settings.ts");
-          const { settings, fixed } = settingsReport({ base });
-          if (!await policy().screen({ settings, fixed })) return framed({ error: "Settings withheld by the privacy screen." });
-          return framed({ settings, fixed });
+          const { settings, fixed, settingsWarning } = settingsReport({ base });
+          const report = { settings, fixed, ...(settingsWarning && { settingsWarning }) };
+          if (!await policy().screen(report)) return framed({ error: "Settings withheld by the privacy screen." });
+          return framed(report);
         }
         if (input.panel === "timeline" || input.panel === "work") {
           const requested = str(args.project), selected = requested ? resolveAlias(base, requested) : chosen;

@@ -177,3 +177,21 @@ test.each([false, true])("Settings edits only A and B and closes after save with
     expect(editorVisible()).toBe(false);
   } finally { await f.close(); }
 });
+
+test("D14 console reports a count, warns before a newer key and keeps unknown data", async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(f.file, '{"private-key":"private-value"}');
+    const input = { ...change, key: "ui.undo_ms", value: "5000" };
+    const preview = await f.provider.action(input);
+    if (preview.ok || !("needsConfirm" in preview)) throw Error("missing preview");
+    for (const output of [JSON.stringify(await f.snapshot()), preview.preview.join(" ")]) {
+      expect(output).toContain("Ignored 1 unknown");
+      expect(output).not.toContain("private-key");
+      expect(output).not.toContain("private-value");
+    }
+    expect(preview.preview.join(" ")).toContain("0.66.0");
+    expect(await f.provider.action({ ...input, confirmed: true, fingerprint: preview.fingerprint })).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(f.file, "utf8"))).toEqual({ "private-key": "private-value", "ui.undo_ms": 5000 });
+  } finally { await f.close(); }
+});

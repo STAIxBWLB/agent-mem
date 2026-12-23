@@ -12,6 +12,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- Unknown `settings.json` keys now produce warnings and survive edits while known settings still apply. Upgrade all installs sharing the home before adding newer keys because amem 0.66.0 refuses the whole file. Refs #1129.
 - Hooks and long-running readers now pick up same-size edits to home and repository settings even when the file timestamps have not advanced. Refs #1129.
 - Capture offload now advances the watermark through the published rows when a hook appends after manifest publication. The next preview starts with the new rows. Refs #1116.
 - `amem setup <client>` from the release executable gives the right reason when agent-suite manages a client that gets no setup hooks: OpenCode, Antigravity or a Gemini CLI below 0.67.0. It says the setup receipt was not checked, instead of hooks. The npm command and the `--apply` refusal, including `setup all --apply`, stay. Refs #1138.

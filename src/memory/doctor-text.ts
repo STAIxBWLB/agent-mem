@@ -169,6 +169,7 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   const entries = Object.entries(report.sections) as [keyof DoctorReport["sections"], Section & { hint?: string; reason?: string }][];
   const count = (status: SectionStatus) => entries.filter(([, section]) => section.status === status).length;
   const findings: Finding[] = [];
+  if (report.settingsWarning) findings.push({ text: report.settingsWarning, next: ["amem config show"] });
   const retireReceipts = report.sections.writers?.retireReceipts;
   const retiring = new Set(Array.isArray(retireReceipts) ? retireReceipts.map(row => row.target) : []);
   for (const [name, item] of entries) {
