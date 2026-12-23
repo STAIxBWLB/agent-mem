@@ -103,11 +103,14 @@ class ReintroducedPurgeRow extends Error {
   constructor() { super("Placement sync refused (purged ID reappeared in a successor source); stop publication and reconcile the successor using docs/purge.md."); }
 }
 function emptyHistory(): ShardHistory { return { rows: new Map(), files: new Map(), origins: new Map(), manifests: new Map(), version: "v3" }; }
+/** Bench-only, disjoint costs inside the policy-evaluation phase. */
+type PolicyTiming = (kind: "complete" | "fence" | "callback", ms: number) => void;
+
 /** Internal phase observer is a fault seam, not part of SyncOptions or the package barrel. */
-export async function syncPlacementMemory(store: MemoryStore, opts: SyncOptions = {}, phase?: Phase, testOnlyError?: (error:unknown)=>void, testOnlyClock?: () => number, targets?: readonly MemoryStore[]): Promise<SyncResult> {
+export async function syncPlacementMemory(store: MemoryStore, opts: SyncOptions = {}, phase?: Phase, testOnlyError?: (error:unknown)=>void, testOnlyClock?: () => number, targets?: readonly MemoryStore[], timing?: PolicyTiming): Promise<SyncResult> {
   const refusal = successorBindingForHome(store.profile.home, store.profile) ? undefined : purgePublicationRefusal(store.profile.home);
   if (refusal) return { ok: false, pushed: false, entries: 0, error: refusal };
-  return new PlacementTransport(store, opts, phase, testOnlyError, testOnlyClock, targets).run();
+  return new PlacementTransport(store, opts, phase, testOnlyError, testOnlyClock, targets, timing).run();
 }
 
 type RemoteReadOptions = Pick<SyncOptions, "signal" | "visibility">;
@@ -264,7 +267,7 @@ class PlacementTransport {
   /** #288 step 1: the journal-objects bound's own composition, numbers only, set where the bound is measured. */
   journalObjects?: PlacementJournalObjectComposition;
   readonly selected?: readonly MemoryStore[];
-  constructor(store: MemoryStore, opts: SyncOptions, phase?: Phase, testOnlyError?: (error:unknown)=>void, clock: () => number = () => performance.now(), selected?: readonly MemoryStore[]) { this.selected=selected; this.clock=clock; this.progress=opts.progress; this.testOnlyError=testOnlyError; this.store = store; this.opts = opts; this.phase = phase; this.home = store.profile.home; this.root = join(this.home, "shard-sync-placement"); this.cache = join(this.root, "objects.git"); }
+  constructor(store: MemoryStore, opts: SyncOptions, phase?: Phase, testOnlyError?: (error:unknown)=>void, clock: () => number = () => performance.now(), selected?: readonly MemoryStore[], readonly timing?: PolicyTiming) { this.selected=selected; this.clock=clock; this.progress=opts.progress; this.testOnlyError=testOnlyError; this.store = store; this.opts = opts; this.phase = phase; this.home = store.profile.home; this.root = join(this.home, "shard-sync-placement"); this.cache = join(this.root, "objects.git"); }
   private rebind?: SuccessorRebindPlan;
   private refFor(realm: ShardSyncRealm): string {
     return this.rebind ? successorRefFor(this.rebind, realm.scope === "user" ? "user" : digest(realm.key)) : shardSyncRef(realm);
@@ -297,6 +300,7 @@ class PlacementTransport {
     if (!active || active.profile.placementHead !== this.epochHash || active.epoch.homeHash !== this.journal.epoch.homeHash) refuse("epoch");
   }
   verify(fresh: boolean): void {
+    const started = this.timing && this.phaseNow === "policy-evaluation" ? performance.now() : undefined;
     const complete = fresh || this.provedAt === undefined || this.clock() - this.provedAt >= PLACEMENT_PROOF_REUSE_MS;
     // #656: a reused-proof check may reuse the prune-advance answer while its files keep their stamps; a complete proof reads in full.
     if (complete) this.metadata(); else withPlacementFenceMemo(() => this.metadata());
@@ -316,6 +320,7 @@ class PlacementTransport {
     for (const target of this.targets) for (const check of target.selectorChecks ?? []) check();
     // #656: a reused proof runs no file or host callout between the two reads, so the opening metadata() covers it.
     if (complete) this.metadata();
+    if (started !== undefined) this.timing!(complete ? "complete" : "fence", performance.now() - started);
   }
   /** Fence check inside a proof scope: reuses a complete proof no older than PLACEMENT_PROOF_REUSE_MS. */
   check = (): void => this.verify(false);
@@ -592,7 +597,18 @@ class PlacementTransport {
   }
   evaluate(value: unknown) {
     // The configured policy is read once; complete proofs on both sides bind that read to the captured policy hash.
-    if (!this.evaluator) { this.prove(); this.evaluator = outboundPolicyEvaluator(this.home, this.opts.screen); this.prove(); }
+    if (!this.evaluator) {
+      this.prove();
+      // Time only the extra screen body. Identity and fence selection still see the original screen.
+      const { screen } = this.opts, timing = this.timing;
+      this.evaluator = outboundPolicyEvaluator(this.home, screen && timing ? row => {
+        const started = performance.now();
+        const accepted = screen(row);
+        timing("callback", performance.now() - started);
+        return accepted;
+      } : screen);
+      this.prove();
+    }
     const evaluate = this.evaluator;
     // #656: no screen or a package-owned deterministic screen is pure and in memory, so the fence is checked once per 64-row
     // slice; the closing prove() in materialize still binds every verdict before planning. A host callback keeps the per-row pair.
