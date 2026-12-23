@@ -479,3 +479,16 @@ test("an explicit create that vmem answers with a link needs the caller's word",
   offer("notes/earlier.md", true); expect(JSON.parse(await f.run([...base, ...create, "--json"]))).toMatchObject({ state: "ready", items: [{ state: "already-linked" }] });
   offer("notes/Earlier note's.md"); expect(JSON.parse(await f.run([...base, ...create, "--json"])).items[0].issues[0].message).toContain(`--item '${plan.items[0].prefix}:action=link:notes/Earlier note'\\''s.md'`);
 }, 30_000);
+
+test("only a valid page of notes or edges ends the topic list; any other answer stops the plan", async () => {
+  const f = await rig(), args = ["--select", f.ids[0]!, ...GOOD, "--json"], topics = ["pipelines", "queues"];
+  const nodes = { schema: 1, vault: "example", kind: "nodes", columns: { id: ["queues"], type: ["moc"] }, next: null }, edges = { ...nodes, kind: "edges", columns: { source: [0], target: [1] } };
+  for (const laterPage of [nodes, edges, { ...edges, next: "page-3" }]) { f.configure({ topics, laterPage }); expect(JSON.parse(await f.run(args)).state).toBe("ready"); }
+  const bad = [{}, { ...nodes, kind: undefined }, { ...nodes, kind: "clusters" }, { ...nodes, vault: "other" }, { ...nodes, schema: 2 }, { ...nodes, next: undefined }, { ...nodes, columns: { id: ["queues"], type: [] } },
+    { ...nodes, columns: { id: [7], type: ["moc"] } }, { ...nodes, columns: { id: ["queues"], type: [7] } }, { ...edges, columns: {} }, { ...edges, columns: { source: [0], target: [] } }];
+  const before = f.plans();
+  for (const page of bad) for (const config of [{ topics, laterPage: page }, { raw: { "graph snapshot": JSON.stringify(page) } }]) { f.configure(config); await expect(f.run(args)).rejects.toThrow(/unexpected topic list/); }
+  // vmem always sends the notes first, so edges alone say nothing about topics.
+  f.configure({ raw: { "graph snapshot": JSON.stringify(edges) } }); await expect(f.run(args)).rejects.toThrow(/unexpected topic list/);
+  expect(f.plans()).toEqual(before);
+}, 60_000);

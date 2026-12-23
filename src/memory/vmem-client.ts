@@ -134,9 +134,12 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
         let value: Record<string, unknown>;
         try { value = record(json(["graph", "snapshot", vault, ...(page === undefined ? [] : ["--page", page])], "topic list")) ?? malformed("topic list"); }
         catch (error) { if (error instanceof VaultPromoteRefusal && error.declined !== undefined) return undefined; throw error; }
-        if (value.kind !== "nodes") break; // edges follow the last page of notes
+        // An answer of another shape must not read as a vault without topics.
         const columns = record(value.columns) ?? malformed("topic list");
-        const ids = list(columns.id, 100_000, "topic list", id => id), types = list(columns.type, 100_000, "topic list", type => type);
+        if (value.schema !== 1 || value.vault !== vault || value.next !== null && typeof value.next !== "string") malformed("topic list");
+        if (value.kind === "edges" && page !== undefined && Array.isArray(columns.source) && Array.isArray(columns.target) && columns.source.length === columns.target.length) break; // edges follow the last page of notes
+        if (value.kind !== "nodes") malformed("topic list");
+        const ids = list(columns.id, 100_000, "topic list", id => typeof id === "string" ? id : malformed("topic list")), types = list(columns.type, 100_000, "topic list", type => type === null || typeof type === "string" ? type : malformed("topic list"));
         if (ids.length !== types.length) malformed("topic list");
         ids.forEach((id, index) => { if (types[index] === "moc") stems.add(text(id, 512, "topic note")); });
         const next = optional(value.next, token => text(token, 4096, "topic page"));

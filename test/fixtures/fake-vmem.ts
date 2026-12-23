@@ -7,6 +7,7 @@ import { join } from "node:path";
 export interface FakeVmem {
   version?: string; vaults?: unknown; topics?: string[]; titles?: Record<string, string>; revision?: string;
   previews?: Record<string, Record<string, unknown>>; raw?: Record<string, string>; sleepMs?: number; sleepOn?: string; fail?: string; exits?: Record<string, number>;
+  /** The answer for every page of the topic list after the first. */ laterPage?: unknown;
 }
 if (import.meta.main) {
   const home = process.env.VMEM_HOME!, config = JSON.parse(readFileSync(join(home, "fake.json"), "utf8")) as FakeVmem, args = process.argv.slice(2);
@@ -21,6 +22,7 @@ if (import.meta.main) {
   if (command === "--version") out(config.version ?? "0.26.2");
   if (command === "vaults list") out(config.vaults ?? [{ id: "example", path: "/fixture/vault", kind: "personal", write: "cli", registry: "/fixture/registry.yaml", domains: ["research", "projects"], pii: "allow", piiPolicy: {} }]);
   if (command === "graph snapshot") {
+    if (flag("--page") !== undefined && config.laterPage !== undefined) out(config.laterPage);
     const topics = config.topics ?? ["pipelines"], second = flag("--page") !== undefined, ids = second ? topics.slice(1) : ["a-plain-note", ...topics.slice(0, 1)];
     out({ schema: 1, vault: args[2], kind: "nodes", columns: { id: ids, type: ids.map(id => id === "a-plain-note" ? "insight" : "moc") }, next: !second && topics.length > 1 ? "page-2" : null });
   }
