@@ -16,7 +16,7 @@ import { MemoryStore } from "../src/memory/store.ts";
 const EXEMPT = ["status", "status --json", "projects", "projects --all", "sync --status"];
 /** Not run here: they write outside the memory home, need a terminal or an agent host, or run until stopped. */
 const NOT_RUN = ["setup", "skills status", "skills remove", "skills export", "mcp", "hook", "ingest", "review walk", "completion", "help", "version"];
-const CASES = `consolidate|consolidate --project KEY|manifest|vault-candidates --limit 5|vault-candidates --all-projects --limit 5|vault-candidates --project KEY --limit 5
+const CASES = `consolidate|consolidate --project KEY|manifest|vault-promote|vault-promote --project KEY|vault-candidates --limit 5|vault-candidates --all-projects --limit 5|vault-candidates --project KEY --limit 5
 list --limit 5|list --limit 5 --history|search probe --limit 5|search probe --limit 5 --explain|search probe --all-projects --limit 5|brief --for probe --bytes 500|usage --limit 5|usage --limit 5 --json|usage --limit 5 --all
 eval --k 5|eval audit sample --n 1 --seed a --project KEY|eval audit score OUT|spool replay|gc --batches 1|gc --batches 1 --confirm|gc --empty-shards|gc --empty-shards --confirm
 capture export KEY --session a --format jsonl --read-only|capture prune --class hook --project KEY --before 2026-01-01|capture prune --class hook --all --before 2026-01-01|capture compact --project KEY|capture compact --all|capture offload --to OUT --project KEY|capture offload --to OUT --all
@@ -61,7 +61,8 @@ async function run(line: string, settings = "{ broken", first?: string, reposito
   const real = { openSync: fs.openSync, lstatSync: fs.lstatSync }; let looked = false, opens = 0; const before = tree(f.root);
   for (const name of ["openSync", "lstatSync"] as const) (fs as any)[name] = (path: unknown, ...rest: unknown[]) => { looked ||= path === watched; if (name === "openSync" && path === watched) opens++; return (real[name] as any)(path, ...rest); };
   syncBuiltinESMExports();
-  try { const error = await runCli(f.argv(line), { cwd: f.cwd, env: {}, stdinTTY: false }).then(() => undefined, error => String(error?.message)); return { error, looked, opens, changed: tree(f.root).filter(row => !before.includes(row)) }; }
+  // vault-promote must never find an installed vmem here: it would read a real vault registry.
+  try { const error = await runCli(f.argv(line), { cwd: f.cwd, env: line.startsWith("vault-promote") ? { PATH: "/usr/bin:/bin" } : {}, stdinTTY: false }).then(() => undefined, error => String(error?.message)); return { error, looked, opens, changed: tree(f.root).filter(row => !before.includes(row)) }; }
   finally { Object.assign(fs, real); syncBuiltinESMExports(); }
 }
 

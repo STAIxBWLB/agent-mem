@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- Select vault candidates by short ID and preview up to 20 of them at once with `amem vault-promote`. It lists valid vaults, domains and topic notes, reports conflicts between the selected notes, and saves a private plan that expires within an hour. It needs vault-mem 0.26.2 or later and writes nothing to a vault. Refs #1165.
 - Library hosts can use `declaredRowScreen` to check a stable policy revision every 64 rows and reuse unchanged placement sync results across restarts. Refs #1167.
 - In the console Settings panel, inspect effective values and their sources, preview a change and confirm it for the memory home. Refs #1129.
 - Set console inbox limits and refresh timing, undo and prune confirmation windows, MCP session capacity and skill package limits in `settings.json`. Refs #1129.

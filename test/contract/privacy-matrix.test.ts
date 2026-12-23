@@ -40,6 +40,8 @@ const MARKED_READ_INVENTORY: readonly MarkedReadInventoryRow[] = [
   { path: "brief", mode: "intent/path brief", outcome: "mcp-tool", detail: "amem_brief" },
   { path: "graph", mode: "one- or two-hop graph", outcome: "mcp-tool", detail: "amem_graph" },
   { path: "vault-candidates", mode: "current project screened candidates", outcome: "mcp-tool", detail: "amem_vault_candidates" },
+  { path: "vault-promote", mode: "list or preview selected candidates of this project", outcome: "admin-screened", detail: "candidates come from amem_vault_candidates; the whole report is screened before a plan is saved" },
+  { path: "vault-promote", mode: "--project/--all-projects", outcome: "refused", detail: "a marked session selects only from its own project" },
   { path: "capacity", mode: "capture capacity proposal", outcome: "mcp-tool", detail: "amem_capacity" },
   { path: "mcp", mode: "start MCP server", outcome: "mcp-tool", detail: "unchanged server and tool set" },
   { path: "completion", mode: "emit shell completion", outcome: "static", detail: "no memory home access" },

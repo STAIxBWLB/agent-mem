@@ -136,6 +136,33 @@ function route(parsed: ParsedCommand, argv: readonly string[]): ReadCall | undef
   return undefined;
 }
 
+/** Every failure of a read served by the MCP handlers, as the marked session may see it. */
+function readFailure(error: unknown): never {
+  if(safeProfileLockMessage(error))throw error;
+  if (error instanceof PlacementRealmRefusal) throw new AgentReadFailure(error.message);
+  if (error instanceof MemorySettingsError) throw new AgentReadFailure(error.clientText);
+  // #866: a retryable, content-free contention refusal names its cause and next step instead of read_failed.
+  if (readContention(error)) throw new AgentReadFailure(RECALL_BUSY_MESSAGE);
+  // The MCP handler deliberately uses one refusal for policy and operational guards; do not guess which occurred.
+  let ambiguous = false;
+  try { ambiguous = error instanceof Error && Object.getOwnPropertyDescriptor(error, "message")?.value === "memory operation unavailable"; } catch { /* An opaque error remains a generic failure. */ }
+  if (ambiguous) throw new AgentReadAmbiguous();
+  throw new AgentReadFailure();
+}
+
+/** #1165: the candidates `amem vault-candidates` shows this marked session, at its maximum limit, from the same screened MCP handler. */
+export async function agentVaultCandidates(context: { cwd?: string; env?: Readonly<Record<string, string | undefined>> }): Promise<View[]> {
+  let memory: ReturnType<typeof createMemoryMcp> | undefined;
+  try {
+    memory = createMemoryMcp({ cwd: context.cwd ?? process.cwd(), base: memoryHome({ ...process.env, ...context.env ?? process.env }), allowUnadmittedProject: true });
+    return await memory.tools.amem_vault_candidates({ limit: 100 }) as View[];
+  } catch (error) {
+    return readFailure(error);
+  } finally {
+    try { memory?.close(); } catch { /* close failures do not expose partial reads */ }
+  }
+}
+
 /** Route marked-agent read commands through the same startup-bound MCP policy and handlers. */
 export async function agentCliRead(
   parsed: ParsedCommand,
@@ -176,16 +203,7 @@ export async function agentCliRead(
     }
     return output;
   } catch (error) {
-    if(safeProfileLockMessage(error))throw error;
-    if (error instanceof PlacementRealmRefusal) throw new AgentReadFailure(error.message);
-    if (error instanceof MemorySettingsError) throw new AgentReadFailure(error.clientText);
-    // #866: a retryable, content-free contention refusal names its cause and next step instead of read_failed.
-    if (readContention(error)) throw new AgentReadFailure(RECALL_BUSY_MESSAGE);
-    // The MCP handler deliberately uses one refusal for policy and operational guards; do not guess which occurred.
-    let ambiguous = false;
-    try { ambiguous = error instanceof Error && Object.getOwnPropertyDescriptor(error, "message")?.value === "memory operation unavailable"; } catch { /* An opaque error remains a generic failure. */ }
-    if (ambiguous) throw new AgentReadAmbiguous();
-    throw new AgentReadFailure();
+    return readFailure(error);
   } finally {
     try { memory?.close(); } catch { /* close failures do not expose partial reads */ }
   }
