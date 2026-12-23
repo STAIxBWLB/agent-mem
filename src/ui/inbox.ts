@@ -182,8 +182,9 @@ export function boundedInboxRows(input: readonly InboxItem[], totalCount: number
   const at = previous?.at ?? new Date().toISOString();
   const make = () => {
     const more = totalCount - real.length;
-    // A soft invalidation can add a pending candidate while only the settings alert fits.
-    if (bounds.maxItems === 1 && real[0]?.id === "capacity:settings") return { items: [...real], more };
+    // With one slot, keep the capacity alert and report hidden candidates through more alone.
+    if (bounds.maxItems === 1 && (real[0]?.id === "capacity:settings" || real[0]?.id === "capacity:proposal"))
+      return { items: [...real], more };
     const hint: InboxItem = { id: "inbox:more", group: "alert", kind: "overflow", title: `${more} more in Review`, at, verbs: [], link: { panel: "review" } };
     const capacity = real.filter(item => item.id === "capacity:proposal"), other = real.filter(item => item.id !== "capacity:proposal");
     return { items: [...capacity, ...(more ? [hint] : []), ...other], more };

@@ -11,7 +11,7 @@ import { CandidateStore } from "../src/memory/candidates.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { plugin } from "../src/ui/plugin.ts";
 import { InboxCache, runInboxJob } from "../src/ui/inbox-cache.ts";
-import { boundedInboxRows, computeInbox, inboxLimits, inboxSources, validInboxBounds, type InboxItem } from "../src/ui/inbox.ts";
+import { boundedInboxRows, computeInbox, inboxCaptureConfigVersion, inboxLimits, inboxPolicyVersion, inboxSources, validInboxBounds, type InboxItem } from "../src/ui/inbox.ts";
 import { realPath } from "../src/memory/platform.ts";
 
 test("skills limits bound package input while undo remains available", () => {
@@ -134,10 +134,19 @@ test("the worker uses the supplied job bounds even when the home allows more row
     for (const text of ["first example", "second example"])
       candidates.put({ project, kind: "memory", text }, "public");
   } finally { candidates.close(); }
-  const job = runInboxJob(base, undefined, { ...inboxLimits(base), maxItems: 1 });
-  const { computation } = await job.result;
+  const limits = { ...inboxLimits(base), maxItems: 1, maxBytes: 4096 };
+  const memo = { policy: inboxPolicyVersion(base), captureConfig: inboxCaptureConfigVersion(base), until: Date.now() + 60000 };
+  const { computation } = await runInboxJob(base, { ...memo, item: null }, limits).result;
   expect(computation.items.map(item => item.id)).toEqual(["inbox:more"]);
-  expect(computation.more).toBeGreaterThanOrEqual(2);
+  expect(computation.more).toBe(2);
+
+  const proposal: InboxItem = {
+    id: "capacity:proposal", group: "alert", kind: "capacity", title: "Capacity needs review",
+    at: "2000-01-01T00:00:00.000Z", verbs: [{ id: "capacity_apply", label: "Apply..." }], link: { panel: "capacity" },
+  };
+  const withProposal = await runInboxJob(base, { ...memo, item: proposal }, limits).result;
+  expect(withProposal.computation.items).toEqual([proposal]);
+  expect(withProposal.computation.more).toBe(2);
 }, 40000);
 
 test("the parent rejects oversized results and caps backoff at the configured limit", async () => {
