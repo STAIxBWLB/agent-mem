@@ -2,32 +2,40 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.67.0
 
 ### Added
 
-- The amem-review skill now walks through selecting notes, previewing a personal vault plan and checking each note, link and log event after confirmation. Refs #1165.
-- Select vault candidates by short ID and preview up to 20 of them at once with `amem vault-promote`. It lists valid vaults, domains and topic notes, reports conflicts between the selected notes, and saves a private plan that expires within an hour. It needs vault-mem 0.26.2 or later and writes nothing to a vault. Refs #1165.
-- Write a previewed plan with `amem vault-promote --confirm <plan-id>`. vmem writes the notes, and amem checks each note, link and log event and reports them separately. Run the same command again to finish an interrupted plan without duplicate notes, or use `--result <plan-id>` to check it without writing. Refs #1165.
-- Library hosts can use `declaredRowScreen` to check a stable policy revision every 64 rows and reuse unchanged placement sync results across restarts. Refs #1167.
-- Preview and confirm memory settings in the console Settings panel. You can now configure inbox limits and refresh timing, undo and prune confirmation windows, MCP session capacity and skill package limits. Refs #1129.
+- Run `amem vault-promote` to list candidates by short ID, see valid vaults, domains and topic notes, and preview up to 20 notes together. The preview reports conflicts and saves a private plan that expires within an hour. It writes nothing to the vault. This command needs vault-mem 0.26.2 or later. Refs #1165.
+- Run `amem vault-promote --confirm <plan-id>` to have vmem write the notes. amem checks each note, link and log event separately. If a run stops after a possible write, check it without writing with `amem vault-promote --result <plan-id>`. Follow each item's next step. When prompted, repeat the same confirmation to finish without duplicate notes. The amem-review skill now covers the workflow. Refs #1165.
+- Preview and confirm settings in the console Settings panel. Configure inbox limits and refresh timing, undo and prune confirmation windows, MCP session capacity and skill package limits. Refs #1129.
+- Library hosts can use `declaredRowScreen` to check a stable policy revision every 64 rows and reuse unchanged placement sync decisions across restarts. Refs #1167.
 
 ### Fixed
 
-- Capture `Record` rows quoted by a pending candidate, shown or unshown, now stay out of age eviction and `amem gc` until the candidate is accepted, rejected or expires. `amem gc` reports held rows separately from the expired backlog, and a size-cap trim that removes a held row as a last resort reports the removal. Hooks can defer Record cleanup for ten minutes after a change. Run `amem gc --confirm` to bypass the delay and hook read limits. Refs #1115.
-- If `amem gc` stops after deleting rows, it now keeps the known count of Records held for pending candidates and flags an incomplete total. Refs #1115.
-- Unknown `settings.json` keys now produce warnings and survive edits while known settings still apply. Upgrade all installs sharing the home before adding newer keys because amem 0.66.0 refuses the whole file. Refs #1129.
-- Hooks and long-running readers now pick up same-size edits to home and repository settings even when the file timestamps have not advanced. Refs #1129.
-- Capture offload now advances the watermark through the published rows when a hook appends after manifest publication. The next preview starts with the new rows. Refs #1116.
-- `amem setup <client>` from the release executable gives the right reason when agent-suite manages a client that gets no setup hooks: OpenCode, Antigravity or a Gemini CLI below 0.67.0. It says the setup receipt was not checked, instead of hooks. The npm command and the `--apply` refusal, including `setup all --apply`, stay. Refs #1138.
-- `amem setup agy --refresh` from the release executable no longer calls an agent-suite managed workspace `unchanged`. It reports `not checked` with the npm command to run, and `not-checked` is a new `change` value in its `--json` output. With `--apply` it still refreshes the other workspaces and then exits 1. Refs #1138.
-- `amem vault-promote --confirm` now says that notes may have been written, and names the `--result` command, when it fails after it may have sent a note. If the vault changed just before a write, it offers the same `--confirm` again. `--result` asks for a new plan when an expired plan or another vmem version can no longer create a note. Refs #1165.
-- When `amem vault-promote --confirm` is refused after an earlier run may have written notes, the message now gives the cause and says that this run sent nothing. `--result` lists the codes of a refusal caused by a vault that changed just before the write. Refs #1165.
-- A store read or write no longer fails with `person inspection required` when another process appends to the same segment while it is being opened. Replaced, truncated or rewritten segments are still refused. Refs #1172.
+- A pending candidate protects each quoted Record from age eviction and GC until acceptance, rejection or expiry, even before first display. GC reports held Records separately from expired rows and counts last-resort removals under the size cap. A partial run keeps known counts and marks incomplete totals. Hooks can defer Record cleanup for ten minutes after a change. Run `amem gc --confirm` to bypass the delay and hook read limits. Refs #1115.
+- Unknown settings now produce warnings. amem preserves them on write and uses the known values. Hooks and long-running readers pick up same-size edits to home and repository settings even within one timestamp tick. Refs #1129.
+- Capture offload now advances the watermark through the verified range even if a writer appends after publication. The next preview starts with the new rows. Refs #1116.
+- When agent-suite manages MCP and skills for OpenCode, Antigravity or Gemini CLI below 0.67.0, the release executable now identifies the unchecked setup receipt and gives the npm command. These hosts have no setup hooks. The executable still refuses `--apply`. Antigravity refresh with `--apply` refreshes the other workspaces and exits 1 if any were unchecked. Refs #1138.
+- If the vault changes just before a write, `amem vault-promote` offers the same confirmation again when safe. If confirmation detects an earlier write attempt in the saved result and then encounters a refusal before sending a note, it gives the cause and says this run sent nothing. Agent sessions receive a screened cause. `--result` retains refusal codes for a vault that changed just before the write and asks for a new plan when expiry or a changed vmem version prevents creating a note. Refs #1165.
+- A store read or write no longer fails with `person inspection required` when an append lands between stat and open in `SegmentReader.read`. Replaced, truncated or rewritten segments still fail verification. Refs #1172.
 
 ### Changed
 
-- `amem vault-candidates` now names the next command, `amem vault-promote`. The CLI reference has the full steps, where to find each value and what to do when one is refused. `--json` output is unchanged. Refs #1165.
+- `amem vault-candidates` now points to `amem vault-promote`. The CLI reference explains how to choose values and respond to refusals. The listing's JSON is unchanged. Refs #1165.
+
+### Known limitation
+
+- On a retry, an initial plan check or vmem startup failure (missing executable, unsupported version or version check timeout) can still suggest starting over even if an earlier run wrote notes. After correcting the problem, run `amem vault-promote --result <plan-id>` on the original plan before retrying. Refs #1165.
+
+### Compatibility with N-1 (0.66.0)
+
+- **Runtime and setup.** The npm package still requires Bun 1.5.0 or later. Upgrade paired npm and executable installs together.
+- **Storage and capture.** Both versions read each other's curated notes and hook captures. The curated index stays at version 6. A 0.66.0 hook can evict a Record held by a pending candidate. The 0.66.0 matcher purge refuses to rebuild a capture database with `record-holds-v1` or `held-trim-loss`. Use 0.67.0 for that purge. Both versions still refuse matcher rebuilds with `offload-through-id` or `claude-mem-pruned-through` (#1190). In isolated tests, 0.66.0 status, doctor, confirmed GC, local Git sync and curated purge left new vault plan and result files unchanged.
+- **Settings.** Upgrade every install sharing the home and restart its sessions and MCP servers before adding a new `ui.*`, `skills.*` or `mcp.max_sessions` key. Version 0.66.0 rejects the entire `settings.json` file. In tests, `list`, `search`, `note add`, `brief`, `review list`, `vault-candidates`, `usage`, `capacity`, `doctor`, `gc`, `config show`, `config set` and `sync` (including `--if-due`) exited 1 with an unknown-key error. `projects` and `sync --status` still worked. `status` warned and used built-in values.
+- **CLI and JSON.** `vault-promote` adds listing, preview, confirmation and result reports. GC can report `held`, `heldTrimmed`, `heldLoss` and `heldUnknown`. With `heldUnknown`, the reported `held` count is a lower bound and `remainingUnknown` is true. Unknown settings can produce `settingsWarning` in status, doctor, config show and config set previews. Doctor reports `attention`. Config show includes ten additional keys. Config set previews can include `compatibilityWarning`. Suite-managed setup actions can report `suiteManaged.hookless`. Executable `setup agy --refresh --json` reports unchecked workspaces with `change` set to `not-checked` and a reason giving the npm command.
+- **MCP, hooks and plugin.** Existing tool names and hook entry points remain available. The 0.66.0 hooks continue with built-in defaults and no error if a new key invalidates the file. In a PostToolUse test, 0.66.0 ignored an existing `capture.max_excerpt` limit of 8 characters. The console adds a Settings panel.
+- **Host API.** `HOST_API_VERSION` stays at 1. All previous root and `./platform` exports remain available. The root adds `declaredRowScreen`. The dependency ranges in agent-hub 0.69.0, vault-mem 0.26.3 and agent-review 0.36.0 accept 0.67.0, and their imports loaded in isolation. Each uses `@staix/cli-output` 0.1.6.
 
 ## 0.66.0
 
