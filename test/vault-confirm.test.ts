@@ -1,0 +1,232 @@
+import { afterEach, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
+import { acquireMutation } from "../src/memory/mutation.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
+import { migrateShards } from "../src/memory/shard-migration.ts";
+import { MemoryStore, openShardStore } from "../src/memory/store.ts";
+import type { VaultResultReport } from "../src/memory/vault-confirm.ts";
+import { expireVaultPlans } from "../src/memory/vault-plan-store.ts";
+import type { VaultResultRecord } from "../src/memory/vault-result-store.ts";
+import type { FakeState, FakeVmem } from "./fixtures/fake-vmem.ts";
+
+// #1165 T3/T4. The stand-in keeps notes and log lines in a file and records real vault links in the isolated memory home.
+const cleanup: (() => void)[] = [], prior = process.env.AMEM_HOME;
+afterEach(() => { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; for (const fn of cleanup.splice(0).reverse()) fn(); });
+const GOOD = ["--vault", "example", "--domain", "research", "--topics", "pipelines", "--log-project", "data-tools"];
+const NOON = new Date(2026, 11, 23, 12).getTime(), HOUR = 3600_000;
+const NAMES = ["Exports resume from a fresh cursor", "Queues keep a single writer", "Receipts are kept in order"];
+
+async function rig(count = 3) {
+  const root = mkdtempSync(join(tmpdir(), "amem-vault-confirm-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const base = join(root, "memory"), cwd = join(root, "repo"), bin = join(root, "bin"), vmemHome = join(root, "vmem");
+  for (const dir of [cwd, bin, vmemHome]) mkdirSync(dir);
+  const project = memoryProjectKey(cwd);
+  new MemoryStore({ home: root, screen: () => "keep" }).close();
+  await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
+  const write = <T>(work: (store: MemoryStore) => T): T => { const store = openShardStore({ memoryDir: base, project, screen: () => "promote" }); try { return work(store); } finally { store.close(); } };
+  const ids = write(store => NAMES.slice(0, count).map(text => store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", title: text, text: `${text}.`, about: [] })));
+  writeFileSync(join(bin, "vmem"), `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fixtures/fake-vmem.ts")}" "$@"\n`); chmodSync(join(bin, "vmem"), 0o755);
+  const configure = (next: FakeVmem = {}) => writeFileSync(join(vmemHome, "fake.json"), JSON.stringify({ live: true, titles: Object.fromEntries(ids.map((id, i) => [id, NAMES[i]!])), ...next }));
+  configure(); process.env.AMEM_HOME = base;
+  const env: Record<string, string> = { PATH: `${bin}:/usr/bin:/bin`, VMEM_HOME: vmemHome, HOME: root };
+  let exit = 0;
+  const run = async (args: string[], options: { marked?: boolean; now?: number } = {}) => { exit = 0; return runCli(["vault-promote", ...args], { cwd, env: options.marked ? { ...env, CODEX_THREAD_ID: "fixture" } : env, stdinTTY: false, now: () => options.now ?? NOON, onExitCode: code => { exit = code; } }); };
+  const plan = async (args: string[] = [], select = ids) => { const made = JSON.parse(await run(["--select", select.join(","), ...GOOD, ...args, "--json"])); if (!made.planId) throw new Error(JSON.stringify(made)); return made.planId as string; };
+  const confirm = async (id: string, options: { marked?: boolean; now?: number } = {}) => JSON.parse(await run(["--confirm", id, "--json"], options)) as VaultResultReport;
+  const result = async (id: string, options: { marked?: boolean; now?: number } = {}) => JSON.parse(await run(["--result", id, "--json"], options)) as VaultResultReport;
+  const state = (): FakeState => existsSync(join(vmemHome, "state.json")) ? JSON.parse(readFileSync(join(vmemHome, "state.json"), "utf8")) as FakeState : { notes: {}, log: [] };
+  const setState = (change: (state: FakeState) => void) => { const next = state(); change(next); writeFileSync(join(vmemHome, "state.json"), JSON.stringify(next)); };
+  const links = () => write(store => store.vaultLinks(project).map(row => [row.target, row.path]));
+  const calls = () => readFileSync(join(vmemHome, "calls.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { args: string[]; env: Record<string, string> });
+  const writesSent = () => calls().filter(call => call.args.includes("--confirm")).length;
+  const record = (id: string) => JSON.parse(readFileSync(join(base, "vault-plans", `${id}.result.json`), "utf8")) as VaultResultRecord;
+  const unlock = () => rmSync(join(vmemHome, "mutation.lock"), { force: true });
+  /** One note, one log line and one link per entry, whatever happened on the way. */
+  const single = (count: number) => { expect(Object.keys(state().notes)).toHaveLength(count); expect(state().log).toHaveLength(count); expect(links()).toHaveLength(count); };
+  return { root, base, cwd, project, ids, env, vmemHome, configure, run, plan, confirm, result, state, setState, links, calls, writesSent, record, unlock, single, write, exit: () => exit };
+}
+const states = (report: VaultResultReport) => report.items.map(item => item.state);
+const fields = (report: VaultResultReport, index = 0) => { const item = report.items[index]!; return [item.note, item.link, item.log]; };
+
+test("AC1, AC10, AC11: one confirm writes, links, logs and verifies every note of the plan", async () => {
+  const f = await rig(), id = await f.plan(), report = await f.confirm(id);
+  expect(f.exit()).toBe(0); expect(report.state).toBe("complete"); expect(states(report)).toEqual(["done", "done", "done"]);
+  for (const i of [0, 1, 2]) expect(fields(report, i)).toEqual(["ok", "ok", "ok"]);
+  f.single(3);
+  for (const call of f.calls().filter(call => call.args.includes("--confirm"))) expect(call.args[call.args.indexOf("--expected-root") + 1]).toBe("/fixture/vault");
+  const raw = readFileSync(join(f.base, "vault-plans", `${id}.result.json`), "utf8");
+  expect(statSync(join(f.base, "vault-plans", `${id}.result.json`)).mode & 0o777).toBe(0o600);
+  expect(raw).not.toMatch(/notes\/|cursor|writer|receipts/i);
+  const text = await f.run(["--result", id]);
+  for (const item of report.items) expect(text).toContain(`${item.prefix} done`);
+  expect(text).toContain("3 of 3 notes complete"); expect(text).toContain("Capture retention does not");
+  // The original is still readable, and confirming again writes nothing.
+  expect(await runCli(["show", f.ids[0]!], { cwd: f.cwd, env: f.env })).toContain(NAMES[0]!);
+  const sent = f.writesSent(), again = await f.confirm(id, { now: NOON + 5 * HOUR });
+  expect(states(again)).toEqual(["done", "done", "done"]); expect(f.writesSent()).toBe(sent); f.single(3);
+}, 120_000);
+
+test("AC5: one refused note leaves the other two done, and the run is partial with exit 1", async () => {
+  const f = await rig(), id = await f.plan();
+  f.configure({ refuse: { [f.ids[1]!]: { code: "L09", message: "log event refused, nothing written: project is absent from the configured registry" } } });
+  const report = await f.confirm(id);
+  expect(f.exit()).toBe(1); expect(report.state).toBe("partial"); expect(states(report)).toEqual(["done", "refused", "done"]);
+  expect(report.items[1]!.issues[0]!.code).toBe("L09"); expect(fields(report, 1)).toEqual(["not-expected", "not-expected", "not-expected"]); f.single(2);
+  // A refusal is not an unknown write: the same plan can be confirmed again once the cause is gone.
+  f.configure(); expect(states(await f.confirm(id))).toEqual(["done", "done", "done"]); f.single(3);
+}, 120_000);
+
+test("AC6: a vmem that dies at any point is read back, and a second run completes the note without repeating a step", async () => {
+  for (const [die, first] of [["start", "failed"], ["note", "partial"], ["log", "partial"], ["link", "done"]] as const) {
+    const f = await rig(1), id = await f.plan();
+    f.configure({ die }); const report = await f.confirm(id);
+    expect([die, report.items[0]!.state]).toEqual([die, first]); expect(f.exit()).toBe(first === "done" ? 0 : 1);
+    if (first === "done") expect(report.items[0]!.hashCompared).toBe(false);
+    f.configure(); f.unlock();
+    const second = await f.confirm(id, { now: die === "start" ? NOON : NOON + 5 * HOUR });
+    if (die !== "note") { expect([die, states(second)[0]]).toEqual([die, "done"]); f.single(1); continue; }
+    // vmem cannot add only the event, so it stays partial with a command for the person, however often it is confirmed.
+    expect(fields(second)).toEqual(["ok", "ok", "failed"]); expect(states(await f.confirm(id))).toEqual(["partial"]);
+    expect(f.state().log).toEqual([]); expect(Object.keys(f.state().notes)).toHaveLength(1);
+    const append = second.items[0]!.next!.find(line => line.startsWith("vmem log append"))!;
+    expect(append).toBe(`vmem log append example LEARN data-tools mem:${f.ids[0]} 'promoted: decision' --dest ${second.items[0]!.path}`);
+    f.setState(state => { state.log.push(`2026-12-23 13:00  LEARN  data-tools  mem:${f.ids[0]} → ${second.items[0]!.path}  — promoted: decision`); });
+    expect(states(await f.result(id))).toEqual(["done"]); expect(states(await f.confirm(id))).toEqual(["done"]); f.single(1);
+  }
+}, 240_000);
+
+test("AC6: a failed log or link step is partial, and only the link can be completed by a second run", async () => {
+  const f = await rig(2), id = await f.plan();
+  f.configure({ failAt: "link", only: f.ids[0]! }); const report = await f.confirm(id);
+  expect(states(report)).toEqual(["partial", "done"]); expect(fields(report)).toEqual(["ok", "failed", "ok"]); expect(report.items[0]!.issues[0]!.code).toBe("LINK");
+  f.configure(); expect(states(await f.confirm(id, { now: NOON + 24 * HOUR }))).toEqual(["done", "done"]); f.single(2);
+  const g = await rig(1), other = await g.plan();
+  g.configure({ failAt: "log" }); expect(fields(await g.confirm(other))).toEqual(["ok", "ok", "failed"]);
+  // Two events for one entry are reported and never removed.
+  g.setState(state => { const line = `2026-12-23 13:00  LEARN  data-tools  mem:${g.ids[0]} → ${Object.keys(state.notes)[0]}  — promoted: decision`; state.log.push(line, line); });
+  const twice = await g.result(other); expect(states(twice)).toEqual(["partial"]); expect(twice.items[0]!.reason).toContain("2 events"); expect(twice.items[0]!.next!.join()).not.toContain("append");
+}, 120_000);
+
+test("a killed amem leaves vmem running: the next run waits for it, then finds one note, one event and one link", async () => {
+  for (const waitAt of ["start", "note", "link"] as const) {
+    const f = await rig(1), id = await f.plan();
+    f.configure({ waitAt });
+    // A separate amem process at the plan's own time.
+    const script = `import { runCli } from ${JSON.stringify(join(import.meta.dir, "../src/cli.ts"))}; await runCli(["vault-promote", "--confirm", "${id}"], { cwd: process.cwd(), env: {}, stdinTTY: false, now: () => ${NOON}, onExitCode: () => {} });`;
+    const amem = Bun.spawn([process.execPath, "-e", script], { cwd: f.cwd, env: { ...f.env, AMEM_HOME: f.base }, stdout: "ignore", stderr: "ignore" }), deadline = Date.now() + 20_000;
+    while (!existsSync(join(f.vmemHome, "mutation.lock")) && Date.now() < deadline && amem.exitCode === null) await Bun.sleep(20);
+    if (!existsSync(join(f.vmemHome, "mutation.lock"))) throw new Error("the confirm never started");
+    expect(f.record(id).items[0]!.phase).toBe("confirming");
+    amem.kill("SIGKILL"); await amem.exited;
+    // The lock of the dead run is free, but the first vmem still works: nothing is written twice.
+    const during = await f.confirm(id); expect([waitAt as string, states(during)[0]!]).toEqual([waitAt, waitAt === "link" ? "done" : "unknown"]);
+    writeFileSync(join(f.vmemHome, "go"), "");
+    while (existsSync(join(f.vmemHome, "mutation.lock")) && Date.now() < deadline) await Bun.sleep(20);
+    expect([waitAt, states(await f.confirm(id))[0]!]).toEqual([waitAt, "done"]); f.single(1);
+  }
+}, 240_000);
+
+test("a vmem that does not answer is not stopped, and no further note is started", async () => {
+  const f = await rig(2), id = await f.plan(); f.configure({ waitAt: "note", only: f.ids[0]! });
+  const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
+  const views = f.write(store => store.vaultEntries(f.project));
+  const access = { allowed: () => true, candidate: async (entry: string) => views.find(row => row.view.id === entry)?.view, recordable: async () => true,
+    entry: async (entry: string) => { const row = views.find(found => found.view.id === entry)!; return { title: row.view.title, kind: row.view.kind, rowHash: row.rowHash, links: f.links().filter(link => link[0] === entry).map(link => link[1]!) }; } };
+  const report = await confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env, confirmWaitMs: 1500 }), access, { now: () => NOON, remaining: () => 60_000 });
+  expect(states(report)).toEqual(["unknown", "not-started"]); expect(report.state).toBe("unknown"); expect(f.writesSent()).toBe(1);
+  writeFileSync(join(f.vmemHome, "go"), ""); const deadline = Date.now() + 10_000;
+  while (existsSync(join(f.vmemHome, "mutation.lock")) && Date.now() < deadline) await Bun.sleep(20);
+  f.single(1); expect(states(await f.confirm(id))).toEqual(["done", "done"]); f.single(2);
+}, 60_000);
+
+test("two confirms at once: the second is refused and writes nothing", async () => {
+  const f = await rig(1), id = await f.plan(), release = acquireMutation(join(f.base, "vault-plans"), f.base, undefined, 0)!;
+  await expect(f.run(["--confirm", id])).rejects.toThrow(/Another vault-promote confirm is running/); expect(f.writesSent()).toBe(0);
+  expect(states(await f.result(id))).toEqual(["not-started"]); release();
+  const both = await Promise.allSettled([f.confirm(id), f.confirm(id)]);
+  expect(both.map(row => row.status).sort()).toEqual(["fulfilled", "rejected"]); f.single(1);
+}, 60_000);
+
+test("AC4: a changed entry, preview, target, policy, root or vmem version writes nothing and asks for a new plan", async () => {
+  const vault = { id: "example", path: "/fixture/vault", kind: "personal", write: "cli", registry: "/fixture/registry.yaml", domains: ["research", "projects"], pii: "allow", piiPolicy: {} };
+  const cases: [string, FakeVmem, string, string][] = [["preview", { previews: {} }, "changed", "differs from the plan"], ["policy", { vaults: [{ ...vault, write: "mcp" }] }, "changed", "write policy"],
+    ["root", { vaults: [{ ...vault, path: "/fixture/other" }] }, "changed", "moved, replaced or removed"], ["gone", { vaults: [] }, "changed", "moved, replaced or removed"], ["version", { version: "0.27.0" }, "not-started", "0.27.0 is installed"]];
+  for (const [name, config, state, reason] of cases) {
+    const f = await rig(1), id = await f.plan();
+    f.configure(name === "preview" ? { previews: { [f.ids[0]!]: { possibleDuplicates: ["notes/new.md"], issues: [{ code: "V08", severity: "warning", path: "notes/new.md", message: "possible duplicate" }] } } } : config);
+    const report = await f.confirm(id);
+    expect([name, ...states(report)]).toEqual([name, state as "changed"]); expect(report.items[0]!.reason).toContain(reason); expect(f.exit()).toBe(1); expect(report.state).toBe("not-written"); expect(f.writesSent()).toBe(0);
+    expect(f.state().notes).toEqual({});
+  }
+  const f = await rig(1), id = await f.plan();
+  f.write(store => store.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", title: "Newer", text: "Newer decision.", about: [], supersedes: f.ids[0]! } as never));
+  const entry = await f.confirm(id); expect(states(entry)).toEqual(["changed"]); expect(f.writesSent()).toBe(0);
+  // A linked note that was edited after the preview.
+  const g = await rig(1); g.setState(state => { state.notes["notes/old.md"] = "# Old\n"; });
+  const link = await g.plan(["--item", `${g.ids[0]}:action=link:old`]); g.setState(state => { state.notes["notes/old.md"] = "# Old, edited\n"; });
+  expect(states(await g.confirm(link))).toEqual(["changed"]); expect(g.links()).toEqual([]);
+}, 240_000);
+
+test("an expired plan creates nothing, and a vanished note is never written again", async () => {
+  const f = await rig(1), id = await f.plan();
+  await expect(f.run(["--confirm", id], { now: NOON + 2 * HOUR })).rejects.toThrow(/expired/);
+  f.configure({ die: "start" }); await f.confirm(id); f.configure(); f.unlock();
+  const late = await f.confirm(id, { now: NOON + 2 * HOUR }); expect(states(late)).toEqual(["not-started"]); expect(late.items[0]!.reason).toContain("expired"); expect(f.state().notes).toEqual({});
+  // An event without a note proves an earlier write, so the create is not repeated.
+  f.setState(state => { state.log.push(`2026-12-23 12:00  LEARN  data-tools  mem:${f.ids[0]} → notes/exports-resume-from-a-fresh-cursor.md  — promoted: decision`); });
+  const sent = f.writesSent(), traced = await f.confirm(id); expect(states(traced)).toEqual(["partial"]); expect(fields(traced)).toEqual(["failed", "failed", "ok"]); expect(f.writesSent()).toBe(sent);
+  f.configure({ warnings: ["incomplete final log line omitted"] }); f.setState(state => { state.log = []; });
+  expect(states(await f.confirm(id))).toEqual(["unknown"]); expect(f.writesSent()).toBe(sent);
+  const g = await rig(1), done = await g.plan(); expect(states(await g.confirm(done))).toEqual(["done"]);
+  g.setState(state => { for (const path of Object.keys(state.notes)) state.notes[path] += "Edited.\n"; });
+  const edited = await g.confirm(done); expect(states(edited)).toEqual(["done"]); expect(edited.items[0]!.edited).toBe(true);
+  g.setState(state => { state.notes = {}; }); const count = g.writesSent(), gone = await g.confirm(done);
+  expect(states(gone)).toEqual(["partial"]); expect(fields(gone)).toEqual(["failed", "ok", "ok"]); expect(g.writesSent()).toBe(count); expect(g.state().notes).toEqual({});
+}, 120_000);
+
+test("links: an existing note needs no log event, and a path amem cannot record is refused before vmem writes", async () => {
+  const f = await rig(2); f.setState(state => { state.notes["notes/old.md"] = "# Old\n"; state.notes["notes/2025: Review.md"] = "# Review\n"; });
+  const id = await f.plan(["--item", `${f.ids[0]}:action=link:old`], [f.ids[0]!]), report = await f.confirm(id);
+  expect(states(report)).toEqual(["done"]); expect(fields(report)).toEqual(["ok", "ok", "not-expected"]); expect(f.state().log).toEqual([]);
+  const legacy = JSON.parse(await f.run(["--select", f.ids[1]!, "--vault", "example", "--item", `${f.ids[1]}:action=link:2025: Review`, "--json"]));
+  expect(legacy.planId).toBeNull(); expect(legacy.items[0]).toMatchObject({ state: "refused", issues: [{ code: "amem" }] }); expect(legacy.items[0].issues[0].message).toContain("Rename the note");
+  // The policy can change after the plan; then the confirm refuses before vmem is asked.
+  const next = await f.plan([], [f.ids[1]!]), sent = f.writesSent();
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["queues-keep"] }), { mode: 0o600 });
+  const withheld = await f.confirm(next); expect(states(withheld)).toEqual(["refused"]); expect(withheld.items[0]!.issues[0]!.code).toBe("amem"); expect(f.writesSent()).toBe(sent);
+}, 120_000);
+
+test("--result writes nothing, and its exit code follows what it finds", async () => {
+  const f = await rig(1), id = await f.plan(); await f.confirm(id);
+  const file = join(f.base, "vault-plans", `${id}.result.json`), before = [readFileSync(file, "utf8"), statSync(file).mtimeMs, JSON.stringify(f.state()), f.writesSent()];
+  expect(states(await f.result(id, { now: NOON + 48 * HOUR }))).toEqual(["done"]); expect(f.exit()).toBe(0);
+  f.setState(state => { state.log = []; }); const missing = await f.result(id); expect(states(missing)).toEqual(["partial"]); expect(f.exit()).toBe(1);
+  expect([readFileSync(file, "utf8"), statSync(file).mtimeMs, f.writesSent()]).toEqual([before[0]!, before[1]!, before[3]!]);
+  for (const args of [["--confirm", id, "--vault", "example"], ["--confirm", id, "--result", id], ["--result", id, "--select", f.ids[0]!]]) await expect(f.run(args)).rejects.toThrow(/take one plan ID/);
+  writeFileSync(file, "{}"); await expect(f.run(["--confirm", id])).rejects.toThrow(/cannot be read, so nothing was written/);
+}, 60_000);
+
+test("agent sessions: markers and TZ reach every vmem call, and a foreign plan or withheld output is refused", async () => {
+  const f = await rig(1); f.env.TZ = "Asia/Seoul";
+  const plan = JSON.parse(await f.run(["--select", f.ids[0]!, ...GOOD, "--json"], { marked: true })).planId as string;
+  expect(states(await f.confirm(plan, { marked: true }))).toEqual(["done"]);
+  for (const { env } of f.calls()) expect([env.CODEX_THREAD_ID, env.TZ]).toEqual(["fixture", "Asia/Seoul"]);
+  const g = await rig(1), own = await g.plan(); await g.confirm(own);
+  expect(g.calls().every(call => call.env.CODEX_THREAD_ID === undefined)).toBe(true);
+  const elsewhere = join(g.root, "elsewhere"); mkdirSync(elsewhere);
+  await expect(runCli(["vault-promote", "--result", own], { cwd: elsewhere, env: { ...g.env, CODEX_THREAD_ID: "fixture" }, stdinTTY: false, now: () => NOON })).rejects.toThrow(/another project/);
+  writeFileSync(join(g.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["vp-"] }), { mode: 0o600 });
+  await expect(g.run(["--result", own], { marked: true })).rejects.toThrow(/policy_withheld/);
+}, 120_000);
+
+test("cleanup keeps a started plan and its result for 30 days, then removes both", async () => {
+  const f = await rig(2), started = await f.plan([], [f.ids[0]!]), idle = await f.plan([], [f.ids[1]!]), dir = join(f.base, "vault-plans");
+  f.configure({ die: "note" }); await f.confirm(started); writeFileSync(join(dir, "keep.result.json"), "{}");
+  const file = join(dir, `${started}.result.json`), day = 24 * HOUR, stamp = statSync(file).mtimeMs, names = () => readdirSync(dir).filter(name => name.endsWith(".json")).sort();
+  expireVaultPlans(f.base, stamp + 29 * day); expect(names()).toEqual(["keep.result.json", `${started}.json`, `${started}.result.json`].sort()); expect(names()).not.toContain(`${idle}.json`);
+  const old = new Date(stamp - 31 * day); utimesSync(file, old, old);
+  expireVaultPlans(f.base, stamp); expect(names()).toEqual(["keep.result.json"]); unlinkSync(join(dir, "keep.result.json"));
+}, 60_000);

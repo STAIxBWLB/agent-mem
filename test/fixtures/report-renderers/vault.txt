@@ -6,11 +6,10 @@
   eeeeeeee  contract  Sync lock is one per home
 
 > Next
-  Read the note and copy its full ID:
+  Read the note, then list the values for a vault preview:
     -> amem show <id>
-  To preserve it, preview it with vmem promote-from-amem. vmem is a separate,
-  optional tool that amem does not install. You must supply the vault, the full
-  ID, a domain, topic notes that already exist and a log project from the
-  vault's registry.
+    -> amem vault-promote
+  vault-promote needs vmem, a separate, optional tool that amem does not
+  install. It writes nothing until you confirm its plan.
   Steps: "Preserve a note in a vault" in docs/cli.md. This does not extend the
   lifetime of review candidates or capture rows.

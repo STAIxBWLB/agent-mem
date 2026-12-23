@@ -48,13 +48,13 @@ test("#590 task 429: content rules hold for every family, glyph and ASCII", () =
   expect(families(ASCII).decay).toContain("한글 제목");
 });
 
-test("#1165: vault candidates name the vmem command and every value it needs, with no new placeholder to paste", () => {
+test("#1165: vault candidates point to vault-promote, say when it writes and what it needs", () => {
   for (const name of ["vault", "vault-all"]) {
     const next = families(ASCII)[name]!.split("> Next")[1]!.replace(/\s+/g, " ");
-    for (const part of ["vmem promote-from-amem", "separate, optional tool", "the vault, the full ID, a domain, topic notes that already exist and a log project", "docs/cli.md", "does not extend the lifetime of review candidates or capture rows"])
+    for (const part of ["-> amem vault-promote", "needs vmem, a separate, optional tool", "writes nothing until you confirm", "docs/cli.md", "does not extend the lifetime of review candidates or capture rows"])
       expect(next, name).toContain(part);
     expect(next.match(/<[^>]+>/g), name).toEqual(["<id>"]);
-    expect(next, name).not.toMatch(/vault-promote|backup|archive/);
+    expect(next, name).not.toMatch(/backup|archive/);
   }
   expect(readFileSync(join(import.meta.dir, "../docs/cli.md"), "utf8")).toContain("\n## Preserve a note in a vault\n");
 });

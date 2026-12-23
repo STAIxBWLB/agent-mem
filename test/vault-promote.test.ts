@@ -67,13 +67,13 @@ test("AC1, AC2, AC11: prefixes give one saved plan without a write command, and 
   expect(readVaultPlan(f.base, plan.planId, NOON).items.map(item => item.id)).toEqual(f.ids);
   const text = await f.run(["--select", select, ...GOOD]);
   for (const item of plan.items) { expect(text).toContain(`${item.prefix} ${item.state}`); expect(text).toContain(item.id); }
-  expect(text).toContain("(unverified)"); expect(text).toContain("Capture retention does not"); expect(text).not.toContain("--confirm");
+  expect(text).toContain("(unverified)"); expect(text).toContain("Capture retention does not"); expect(text).toContain(`amem vault-promote --confirm ${/vp-[a-f0-9]{12}/.exec(text)![0]}`);
 }, 30_000);
 
 test("the child gets only vmem's declared environment and the memory home amem resolved", async () => {
   const f = await rig();
   await f.run([]);
-  const allowed = new Set(["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL"]);
+  const allowed = new Set(["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ"]);
   for (const { env } of f.calls()) {
     expect(env.AMEM_HOME).toBe(realpathSync(f.base)); // macOS reaches its temporary directory through a link
     // The wrapper shell and the runtime may add their own names; nothing of the caller's may pass.

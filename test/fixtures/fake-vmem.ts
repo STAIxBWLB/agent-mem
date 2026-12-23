@@ -1,14 +1,20 @@
 // Stand-in for the installed `vmem` (#1165). It replays the JSON shapes recorded from vmem 0.26.2 and logs each call.
 // amem passes only an allowlisted environment, so the script finds its configuration through VMEM_HOME.
 import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface FakeVmem {
   version?: string; vaults?: unknown; topics?: string[]; titles?: Record<string, string>; revision?: string;
   previews?: Record<string, Record<string, unknown>>; raw?: Record<string, string>; sleepMs?: number; sleepOn?: string; fail?: string; exits?: Record<string, number>;
   /** The answer for every page of the topic list after the first. */ laterPage?: unknown;
+  /** Keep notes and log lines in `state.json` and record real vault links, as vmem's confirm does. */
+  live?: boolean; ids?: Record<string, { project: string }>;
+  /** Where a live confirm stops: killed (`die`), failing (`fail`) or waiting (`waitAt`, until the file `go` exists). `only` limits it to one entry. */
+  die?: "start" | "note" | "log" | "link"; failAt?: "log" | "link"; waitAt?: "start" | "note" | "log" | "link"; only?: string;
+  refuse?: Record<string, { code: string; message: string }>; warnings?: string[];
 }
+export interface FakeState { notes: Record<string, string>; log: string[] }
 if (import.meta.main) {
   const home = process.env.VMEM_HOME!, config = JSON.parse(readFileSync(join(home, "fake.json"), "utf8")) as FakeVmem, args = process.argv.slice(2);
   appendFileSync(join(home, "calls.jsonl"), JSON.stringify({ args, env: process.env }) + "\n");
@@ -26,7 +32,50 @@ if (import.meta.main) {
     const topics = config.topics ?? ["pipelines"], second = flag("--page") !== undefined, ids = second ? topics.slice(1) : ["a-plain-note", ...topics.slice(0, 1)];
     out({ schema: 1, vault: args[2], kind: "nodes", columns: { id: ids, type: ids.map(id => id === "a-plain-note" ? "insight" : "moc") }, next: !second && topics.length > 1 ? "page-2" : null });
   }
-  if (command === "show") out({ path: args[2]!.replace(/^notes\//, ""), hash: "c".repeat(64), text: "-" });
+  const stateFile = join(home, "state.json"), state: FakeState = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) as FakeState : { notes: {}, log: [] };
+  const store = () => writeFileSync(stateFile, JSON.stringify(state)), sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  if (command === "show" && config.live) {
+    const text = state.notes[args[2]!];
+    if (text === undefined) { console.error("vmem: note: unknown target"); process.exit(1); }
+    out({ path: args[2]!.replace(/^notes\//, ""), hash: sha(text!), content: text!.slice(0, Number(flag("--max-bytes"))), truncated: false });
+  }
+  if (command === "log") out({ ok: true, lines: state.log.filter(line => line.includes(args[3]!)), dataLines: state.log.length, warnings: config.warnings ?? [], issues: [] });
+  if (command === "promote-from-amem" && config.live) {
+    const id = args[2]!.slice(4), project = flag("--project")!, link = flag("--link-to"), title = config.titles?.[id] ?? `Note ${id.slice(0, 8)}`;
+    const { openShardStore } = await import("../../src/memory/store.ts"), { recordVaultLink } = await import("../../src/memory/vault.ts"), { createStandalonePolicy } = await import("../../src/memory/policy.ts");
+    const open = () => openShardStore({ memoryDir: process.env.AMEM_HOME!, project, screen: () => "promote" });
+    const reader = open(), linked = reader.vaultLinks(project).find(row => row.target === id)?.path ?? null; reader.close();
+    const own = Object.keys(state.notes).find(path => state.notes[path]!.includes(`"promoted_from": "mem:${id}"`)), target = link === undefined ? own : `notes/${link}.md`;
+    if (link !== undefined && state.notes[target!] === undefined) { console.error("vmem: note: unknown target"); process.exit(1); }
+    const path = target ?? `notes/${flag("--stem") ?? title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.md`, body = `---\n"title": "x"\n"promoted_from": "mem:${id}"\n"promoted_at": "2026-12-23"\n---\n# ${title}\n`;
+    const fingerprint = sha(JSON.stringify([state.notes, linked, path, config.revision ?? ""]));
+    const base = { action: target ? "link" : "create", applied: false, id, path, issues: [] as unknown[], linked, ...(target ? { alreadyLinked: linked === path, ...(link === undefined ? { choices: [`link-only ${path}`] } : {}) } : { text: body }), fingerprint };
+    const refusal = config.refuse?.[id];
+    if (!args.includes("--confirm")) out({ ...base, ok: true, preview: true, ...config.previews?.[id] });
+    const refused = (code: string, message: string) => out({ ...base, ok: false, issues: [{ code, severity: "error", message }] }, 1);
+    const at = async (point: "start" | "note" | "log" | "link") => {
+      if (config.only !== undefined && config.only !== id) return;
+      if (config.waitAt === point) while (!existsSync(join(home, "go"))) await Bun.sleep(20);
+      if (config.die === point) process.kill(process.pid, "SIGKILL");
+    };
+    if (existsSync(join(home, "mutation.lock"))) refused("LOCKED", "vault mutation lock unavailable; existing lock is preserved");
+    if (refusal) refused(refusal.code, refusal.message);
+    if (flag("--fingerprint") !== fingerprint) refused("V09", "stale or missing preview fingerprint");
+    writeFileSync(join(home, "mutation.lock"), "");
+    const { unlinkSync } = await import("node:fs"), record = async () => { const writer = open(); try { await recordVaultLink(writer, id, path, { project, policy: createStandalonePolicy() }); } finally { writer.close(); } };
+    await at("start");
+    let logged = true;
+    if (!target) {
+      state.notes[path] = body; store(); await at("note");
+      if (config.failAt === "log" && (config.only ?? id) === id) logged = false;
+      else { state.log.push(`2026-12-23 12:00  LEARN  ${flag("--log-project")}  mem:${id} → ${path}  — promoted: decision`); store(); }
+      await at("log");
+    }
+    if (config.failAt === "link" && (config.only ?? id) === id) { unlinkSync(join(home, "mutation.lock")); out({ ...base, ok: false, applied: true, linked: null, issues: [{ code: "LINK", severity: "error", message: "note created but the agent-mem link failed" }], note: { changes: [{ path, sha256: sha(body) }] } }, 1); }
+    await record(); await at("link"); unlinkSync(join(home, "mutation.lock"));
+    out({ ...base, ok: logged, applied: true, linked: path, issues: logged ? [] : [{ code: "LOG_IO", severity: "error", message: "log append failed after successful mutation" }], ...(target ? {} : { note: { changes: [{ path, sha256: sha(body) }] } }) }, logged ? 0 : 1);
+  }
+  if (command === "show") out({ path: args[2]!.replace(/^notes\//, ""), hash: "c".repeat(64), content: "-", truncated: true });
   if (command === "promote-from-amem") {
     const id = args[2]!.slice(4), title = config.titles?.[id] ?? `Note ${id.slice(0, 8)}`, link = flag("--link-to");
     const path = `notes/${link ?? flag("--stem") ?? title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.md`;

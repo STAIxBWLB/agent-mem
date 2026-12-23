@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
@@ -6,12 +6,16 @@ import { memorySubprocessEnv } from "./platform.ts";
 
 /**
  * #1165: the only connection to vault-mem is its installed `vmem` command, started on demand with an argument list and no shell.
- * Its output is untrusted input: every field used here is checked for shape and size. Nothing in this module can confirm a write.
+ * Its output is untrusted input: every field used here is checked for shape and size. Only `confirm` can make vmem write.
  */
 export const VMEM_MIN_VERSION = "0.26.2";
+/** How long a confirm is waited for. It is never stopped: a stopped vmem leaves its locks and a half-finished note behind. */
+export const VMEM_CONFIRM_WAIT_MS = 60_000;
 const CALL_MS = 30_000, OUTPUT_BYTES = 4 * 1024 * 1024, PAGES = 64;
-/** The keys vmem itself declares (`MCP_ENV_KEYS` in its src/runtime.ts). AMEM_HOME is always the home amem resolved. */
-const ENV_KEYS = ["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL"] as const;
+/** The keys vmem itself declares (`MCP_ENV_KEYS` in its src/runtime.ts), the time zone behind its local dates and the session markers its log
+ * attributes a write by (`AGENT_MARKERS`). Every call gets the same ones, so a preview and its confirm cannot differ. AMEM_HOME is always the home amem resolved. */
+const ENV_KEYS = ["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL",
+  "TZ", "AGENTHUB_PEER_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID"] as const;
 
 /** As in style.ts, which the plan writer must not import (#592). */
 const singleLine = (value: string): string => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
@@ -33,7 +37,14 @@ export interface VmemPreview {
   possibleDuplicates: string[]; choices: string[]; linked: string | null; alreadyLinked: boolean;
   /** Content hash of the existing note a link points to. */
   targetHash: string | null;
+  /** Covers every note in the vault, so it is used for the next confirm only and never stored. */
+  fingerprint: string | null;
 }
+/** What a finished confirm reported. `hash` is the content hash of a note it created. */
+export interface VmemReceipt { ok: boolean; applied: boolean; hash: string | null; issues: VmemIssue[] }
+export interface VmemNote { hash: string; /** The frontmatter value, null without one, undefined when the frontmatter could not be read. */ promotedFrom: string | null | undefined }
+/** Log events for one entry. `complete` is false when vmem left lines out, so a missing event proves nothing. */
+export interface VmemLogEvents { paths: (string | null)[]; complete: boolean }
 export interface VmemPreviewRequest { id: string; project: string; vault: string; domain?: string; topics?: readonly string[]; type?: string; stem?: string; logProject?: string; linkTo?: string }
 export interface VmemClient {
   readonly version: string;
@@ -41,6 +52,11 @@ export interface VmemClient {
   /** Stems of the vault's topic (`moc`) notes, or undefined when vmem cannot list them. */
   topicNotes(vault: string): string[] | undefined;
   preview(request: VmemPreviewRequest): VmemPreview;
+  /** Write one previewed item. `running`: vmem has not answered yet and goes on by itself. `unreadable`: it ended without a usable answer. */
+  confirm(request: VmemPreviewRequest, bind: { fingerprint: string; expectedRoot: string }, expectedPath: string): Promise<VmemReceipt | "running" | "unreadable">;
+  /** Undefined when the vault has no note at exactly this path. */
+  note(vault: string, path: string): VmemNote | undefined;
+  promotions(vault: string, id: string): VmemLogEvents;
 }
 
 const record = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -80,8 +96,36 @@ function supported(version: string): boolean {
   return true;
 }
 
+const promoteArgs = (request: VmemPreviewRequest): string[] => ["promote-from-amem", request.vault, `mem:${request.id}`, "--project", request.project,
+  ...(request.linkTo === undefined ? [] : ["--link-to", request.linkTo]), ...(request.domain === undefined ? [] : ["--domain", request.domain]),
+  ...(request.topics?.length ? ["--topics", request.topics.join(",")] : []), ...(request.type === undefined ? [] : ["--type", request.type]),
+  ...(request.stem === undefined ? [] : ["--stem", request.stem]), ...(request.logProject === undefined ? [] : ["--log-project", request.logProject])];
+const issueOf = (entry: unknown): VmemIssue => {
+  const row = record(entry) ?? malformed("issue");
+  return { code: text(row.code, 40, "issue code"), severity: row.severity === "error" || row.severity === "warning" ? row.severity : malformed("issue severity"), message: text(row.message, 4000, "issue message"),
+    ...(row.path === undefined ? {} : { path: text(row.path, 1024, "issue path") }) };
+};
+const HASH = /^[a-f0-9]{64}$/;
+function receiptOf(stdout: string, status: number | null, path: string): VmemReceipt | "unreadable" {
+  try {
+    const value = record(JSON.parse(stdout));
+    if (!value || typeof value.ok !== "boolean" || typeof value.applied !== "boolean" || value.ok !== (status === 0)) return "unreadable";
+    const changes = record(value.note)?.changes, change = Array.isArray(changes) ? changes.map(record).find(row => row?.path === path) : undefined;
+    return { ok: value.ok, applied: value.applied, hash: typeof change?.sha256 === "string" && HASH.test(change.sha256) ? change.sha256 : null, issues: list(value.issues, Infinity, "issue list", issueOf) };
+  } catch { return "unreadable"; }
+}
+/** The value of a frontmatter field vmem writes on one line, null without one, undefined when the frontmatter does not end in this text. */
+function frontmatterField(source: string, field: string): string | null | undefined {
+  const opening = /^\uFEFF?---[ \t]*\r?\n/.exec(source);
+  if (!opening) return null;
+  const closing = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/gm; closing.lastIndex = opening[0].length;
+  const end = closing.exec(source);
+  if (!end) return undefined;
+  return new RegExp(`^["']?${field}["']?:[ \\t]*["']?([^"'\\r\\n]*?)["']?[ \\t]*\\r?$`, "m").exec(source.slice(opening[0].length, end.index))?.[1] ?? null;
+}
+
 /** `remaining` is the time left for the whole command; a call never outlives it. */
-export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remaining?: () => number } = {}): VmemClient {
+export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remaining?: () => number; confirmWaitMs?: number } = {}): VmemClient {
   const source = options.env ?? memorySubprocessEnv(), env: NodeJS.ProcessEnv = {};
   for (const key of ENV_KEYS) if (source[key] !== undefined) env[key] = source[key];
   env.AMEM_HOME = base;
@@ -108,6 +152,16 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
     }
     const detail = singleLine(result.stderr).trim().replace(/^vmem: /, "").slice(0, 300);
     throw new VaultPromoteRefusal(`vmem refused the ${what}${detail ? `: ${detail}` : ""}. Nothing was saved. Correct it, then run amem vault-promote again.`, 1, result.status === 1 && !result.stdout.trim() && detail ? detail : undefined);
+  };
+
+  /**
+   * vmem resolves aliases even for a full path, so a renamed note could answer for another one: the returned path must be the one asked for.
+   * It is relative to `notes/`.
+   */
+  const show = (vault: string, path: string, bytes: number, what: string): { hash: string; content: string } => {
+    const note = record(json(["show", vault, path, "--max-bytes", String(bytes)], what)) ?? malformed(what);
+    if (typeof note.hash !== "string" || !HASH.test(note.hash) || typeof note.path !== "string" || typeof note.content !== "string" || `notes/${note.path}` !== path) return malformed(what);
+    return { hash: note.hash, content: note.content };
   };
 
   const versionResult = run(["--version"]), version = versionResult.stdout.trim();
@@ -150,20 +204,13 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
       return [...stems].sort();
     },
     preview(request) {
-      const value = record(json(["promote-from-amem", request.vault, `mem:${request.id}`, "--project", request.project,
-        ...(request.linkTo === undefined ? [] : ["--link-to", request.linkTo]), ...(request.domain === undefined ? [] : ["--domain", request.domain]),
-        ...(request.topics?.length ? ["--topics", request.topics.join(",")] : []), ...(request.type === undefined ? [] : ["--type", request.type]),
-        ...(request.stem === undefined ? [] : ["--stem", request.stem]), ...(request.logProject === undefined ? [] : ["--log-project", request.logProject])], "preview", true)) ?? malformed("preview");
+      const value = record(json(promoteArgs(request), "preview", true)) ?? malformed("preview");
       if (typeof value.ok !== "boolean" || value.id !== request.id || value.applied !== false || value.action !== "create" && value.action !== "link") return malformed("preview");
       // vmem refuses some entries before it looks at the link target, and then answers with its default action, create.
       const action: "create" | "link" = !value.ok && request.linkTo !== undefined ? "link" : value.action, path = optional(value.path, item => text(item, 1024, "note path"));
       // The output limit is the only bound on these lists: vmem reports one warning for each affected note in the vault.
       const strings = (field: unknown, what: string) => field === undefined ? [] : list(field, Infinity, what, item => text(item, 2048, what));
-      const reported = list(value.issues, Infinity, "issue list", entry => {
-        const row = record(entry) ?? malformed("issue");
-        return { code: text(row.code, 40, "issue code"), severity: row.severity === "error" || row.severity === "warning" ? row.severity : malformed("issue severity"), message: text(row.message, 4000, "issue message"),
-          ...(row.path === undefined ? {} : { path: text(row.path, 1024, "issue path") }) };
-      });
+      const reported = list(value.issues, Infinity, "issue list", issueOf);
       if (value.ok && (value.preview !== true || path === null || typeof value.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.fingerprint))) malformed("preview");
       if (value.ok && action === "create" && (typeof value.text !== "string" || !value.text.trim())) malformed("preview");
       // vmem 0.26.2 (`promoteFromAmem`, `applyWrite`): `ok` is false exactly when an issue is an error.
@@ -177,13 +224,39 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
       let targetHash: string | null = null;
       if (value.ok && action === "link") {
         // Only the hash is needed, but vmem refuses a window smaller than the first character, and a note may start with a byte order mark.
-        const note = record(json(["show", request.vault, path!, "--max-bytes", "64"], "linked note")) ?? malformed("linked note");
-        // vmem resolves aliases even for a full path, so another note could answer. The returned path is relative to `notes/`.
-        targetHash = typeof note.hash === "string" && /^[a-f0-9]{64}$/.test(note.hash) && `notes/${String(note.path)}` === path ? note.hash : malformed("linked note");
+        targetHash = show(request.vault, path!, 64, "linked note").hash;
       }
       return { ok: value.ok, action, path, text: optional(value.text, item => text(item, 1024 * 1024, "note text")), issues, otherWarnings: reported.length - issues.length,
         possibleDuplicates: strings(value.possibleDuplicates, "duplicate list"), choices: strings(value.choices, "choice list"),
-        linked, alreadyLinked: value.alreadyLinked === true, targetHash };
+        linked, alreadyLinked: value.alreadyLinked === true, targetHash, fingerprint: value.ok ? value.fingerprint as string : null };
+    },
+    confirm(request, bind, expectedPath) {
+      // Its own process group: Ctrl-C in the terminal, which vmem does not handle, must not stop it halfway. It also finishes when amem ends first.
+      const child = spawn(file, [...promoteArgs(request), "--confirm", "--fingerprint", bind.fingerprint, "--expected-root", bind.expectedRoot, "--json"], { cwd, env, shell: false, detached: true, stdio: ["ignore", "pipe", "ignore"] });
+      return new Promise(resolve => {
+        const chunks: Buffer[] = []; let size = 0, settled = false;
+        const settle = (value: VmemReceipt | "running" | "unreadable") => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
+        const timer = setTimeout(() => { child.stdout.destroy(); child.unref(); settle("running"); }, options.confirmWaitMs ?? VMEM_CONFIRM_WAIT_MS);
+        // Reading goes on past the limit, so a long answer cannot block vmem before it is done.
+        child.stdout.on("data", (chunk: Buffer) => { size += chunk.length; if (size <= OUTPUT_BYTES) chunks.push(chunk); });
+        child.stdout.on("error", () => { /* the exit below decides */ });
+        child.on("error", () => settle("unreadable"));
+        child.on("close", status => settle(size > OUTPUT_BYTES ? "unreadable" : receiptOf(Buffer.concat(chunks).toString("utf8"), status, expectedPath)));
+      });
+    },
+    note(vault, path) {
+      let note: ReturnType<typeof show>;
+      try { note = show(vault, path, 65_536, "note"); }
+      catch (error) { if (error instanceof VaultPromoteRefusal && error.declined === "note: unknown target") return undefined; throw error; }
+      return { hash: note.hash, promotedFrom: frontmatterField(note.content, "promoted_from") };
+    },
+    promotions(vault, id) {
+      const value = record(json(["log", "grep", vault, id, "--type", "LEARN", "--limit", "200"], "vault log")) ?? malformed("vault log");
+      const lines = list(value.lines, 200, "vault log", line => text(line, 4096, "log line")), warnings = list(value.warnings, 100, "vault log", item => text(item, 1000, "log warning"));
+      if (value.ok !== true) malformed("vault log");
+      const events = lines.flatMap(line => { const found = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} {2}LEARN {2}\S+ {2}mem:([a-f0-9]{32})(?: → (.+?))? {2}— /.exec(line); return found?.[1] === id ? [found[2] ?? null] : []; });
+      // The size recommendation leaves no line out; any other warning names omitted lines.
+      return { paths: events, complete: lines.length < 200 && warnings.every(item => item.includes("manual archival recommended")) };
     },
   };
 }
