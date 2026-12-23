@@ -24,7 +24,7 @@ import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
 import { PLACEMENT_CHECKPOINT_PENDING_MESSAGE } from "./memory/sync-placement-journal-format.ts";
 import { MCP_TOOLS, serveMcp, writeConfirmed } from "./mcp.ts";
 import { MCP_SESSION_ENV, mcpSessionOptions, stdioMcpSessionOptions } from "./mcp-session.ts";
-import { createStandalonePolicy, screenDoctorRead } from "./memory/policy.ts";
+import { createStandalonePolicy, MAX_STRING_BYTES, screenDoctorRead } from "./memory/policy.ts";
 import { configuredPolicy, configuredPolicyOptions, loadAmemConfig, policyVersionReader, repoConfigRoot } from "./memory/config.ts";
 import { deterministicRowScreen } from "./memory/sync-screen.ts";
 import { VaultPromoteRefusal } from "./memory/vmem-client.ts";
@@ -1963,6 +1963,11 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const request = select === undefined ? undefined : { select: String(select), items: repeated(argv, "--item"), ...(vault === undefined ? {} : { vault }), ...(domain === undefined ? {} : { domain }),
       ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) };
     if (request) checkVaultRequest(request); // before any candidate is read
+    // The report object is screened first. Its text is one string, which the policy also refuses for its length alone; that needs its own advice.
+    const screenedText = (text: string, remedy: string): string => {
+      if (actor === "agent" && Buffer.byteLength(text) > MAX_STRING_BYTES) throw new VaultPromoteRefusal(`This report is too large to show in an agent-marked session. ${remedy}`);
+      return administrative(text);
+    };
     let candidates: Awaited<ReturnType<typeof vaultCandidates>>, skipped: Awaited<ReturnType<typeof vaultCandidatesAll>>["skipped"];
     if (actor === "agent") candidates = await agentVaultCandidates(context);
     else if (named !== undefined || options["--all-projects"] === true) {
@@ -1980,10 +1985,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (request === undefined) {
       const listing = vaultListing(candidates, client, vault, skipped, options["--all-projects"] === true ? { allProjects: true } : named === undefined ? {} : { project: String(named) });
       administrative(listing);
-      return options["--json"] ? JSON.stringify(listing, null, 2) : administrative(vaultListingText(listing, outputStyle(context, options), layout));
+      return options["--json"] ? JSON.stringify(listing, null, 2) : screenedText(vaultListingText(listing, outputStyle(context, options), layout), "Run amem vault-promote --json.");
     }
     let shown = "";
-    const plan = buildVaultPlan(base, request, candidates, client, { now: context.now ?? Date.now, remaining, recordable: (view, path) => policyOf().screenStandalone({ entry: view, path }), admit: report => { administrative(report); shown = administrative(vaultPlanText(report, outputStyle(context, options), layout)); } });
+    const plan = buildVaultPlan(base, request, candidates, client, { now: context.now ?? Date.now, remaining, recordable: (view, path) => policyOf().screenStandalone({ entry: view, path }), admit: report => { administrative(report); shown = screenedText(vaultPlanText(report, outputStyle(context, options), layout), "No plan was saved. Select fewer notes with amem vault-promote --select."); } });
     if (plan.state !== "ready") context.onExitCode?.(EXIT.fail);
     return options["--json"] ? JSON.stringify(plan, null, 2) : shown;
   }

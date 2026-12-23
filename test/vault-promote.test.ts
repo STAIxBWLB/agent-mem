@@ -568,3 +568,12 @@ test("the suggested preview command keeps the project that was listed", async ()
   const named = await text(["--project", f.project]); expect(named).toContain(`amem vault-promote --project ${f.project} --select`);
   const all = await text(["--all-projects"]); expect(all).toContain("amem vault-promote --project <key> --select"); expect(all).toContain("One preview takes notes of one project");
 }, 30_000);
+
+test("a report too large for a marked session says so and names the way out, and content is still screened first", async () => {
+  const texts = Array.from({ length: 6 }, (_, i) => `Durable lesson number ${i} about exports.`), f = await rig({}, texts), topics = Array.from({ length: 20 }, (_, i) => `${"long-topic-name-".repeat(11)}${i}`);
+  f.configure({ topics }); const args = ["--select", f.ids.join(","), "--vault", "example", "--domain", "research", "--topics", topics.join(","), "--log-project", "-"];
+  for (const extra of [[], ["--json"]]) await expect(f.run([...args, ...extra], true)).rejects.toThrow(/too large to show in an agent-marked session. No plan was saved. Select fewer notes/);
+  expect(f.plans()).toEqual([]);
+  expect(JSON.parse(await f.run(["--select", f.ids[0]!, ...args.slice(2), "--json"], true)).state).toBe("ready"); expect(await f.run(args)).toContain("preview ready");
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["long-topic-name"] }), { mode: 0o600 }); await expect(f.run([...args, "--json"], true)).rejects.toThrow(/policy_withheld/);
+}, 60_000);
