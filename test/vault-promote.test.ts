@@ -202,12 +202,14 @@ test("AC9: a marked session keeps the candidate screen and cannot tell unknown, 
   expect(f.plans()).toEqual(saved);
 }, 30_000);
 
-test("a link keeps only the note's file name, so no target path reaches the saved plan", async () => {
-  const f = await rig(), id = f.ids[0]!, link = (note: string) => f.run(["--select", id, "--vault", "example", "--item", `${id}:action=link:${note}`, "--json"]);
-  const plan = JSON.parse(await link("notes/existing.md")), raw = readFileSync(join(f.base, "vault-plans", `${plan.planId}.json`), "utf8");
-  expect(plan.items[0]).toMatchObject({ state: "ready", path: "notes/existing.md", values: { linkTo: "existing" } });
-  expect(raw).toContain('"linkTo":"existing"'); expect(raw).not.toContain("notes/"); expect(raw).not.toContain(".md");
-  for (const bad of ["notes/sub/existing.md", "/tmp/existing.md", "../existing", "notes/-x"]) await expect(link(bad)).rejects.toMatchObject({ exitCode: 2 });
+test("a link keeps the target as typed, and nothing vmem or the note supplied reaches the saved bytes", async () => {
+  const f = await rig(), id = f.ids[0]!;
+  f.configure({ previews: { [id]: { path: "notes/resolved-by-vmem.md", text: "# Vmem heading\n\nVmem body.\n", possibleDuplicates: ["notes/vmem-duplicate.md"], choices: ["link-only notes/vmem-choice.md"] } } });
+  const plan = JSON.parse(await f.run(["--select", id, "--vault", "example", "--item", `${id}:action=link:notes/existing.md`, "--json"]));
+  expect(plan.items[0]).toMatchObject({ state: "ready", path: "notes/resolved-by-vmem.md", values: { linkTo: "notes/existing.md" } });
+  const raw = readFileSync(join(f.base, "vault-plans", `${plan.planId}.json`), "utf8");
+  expect(raw).toContain('"linkTo":"notes/existing.md"');
+  expect(raw).not.toMatch(/resolved-by-vmem|vmem-duplicate|vmem-choice|Vmem heading|Vmem body|durable|lesson/i);
 }, 30_000);
 
 test("a policy that matches only the plan ID or only the text output withholds the preview and saves nothing", async () => {

@@ -244,7 +244,7 @@ The first command lists the candidates, the registered vaults and suggested valu
 | `--select <id>,<id>` | Candidate IDs or unique prefixes of at least 6 characters. |
 | `--vault`, `--domain`, `--topics` | Required for new notes. A missing or unknown value is refused with the valid choices. |
 | `--log-project <id>` | Required for new notes. Use `-` for no project. vmem cannot list the choices and checks the value only when it writes the note, so the preview labels it unverified and names the registry file. |
-| `--item <id>:<key>=<value>` | A value for one note; repeat as needed. Keys are `domain`, `topics`, `type`, `stem`, `log-project` and `action`. For `action=link:<note>`, give the note's file name without a folder. |
+| `--item <id>:<key>=<value>` | A value for one note; repeat as needed. Keys are `domain`, `topics`, `type`, `stem`, `log-project` and `action`. |
 | `--project <key>` | Select from another project. Agent-marked sessions can select only from their own project. |
 | `--all-projects` | List every project's candidates. Not valid with `--select`. |
 
@@ -255,7 +255,7 @@ The first command lists the candidates, the registered vaults and suggested valu
 | `needs-choice` | A similar note exists, or two selected notes have the same path or title. Choose with `--item <id>:action=create`, `--item <id>:action=link:<note>` or `--item <id>:stem=<name>`. |
 | `refused` | vmem refused the note. The message keeps its code from the table above. |
 
-A plan is saved only when every note is `ready` or `already-linked`; otherwise the command exits 1. The plan is a private file under `vault-plans/` in the memory home. It holds note IDs, the values you chose and digests, never note text, titles or paths. It expires after one hour or at local midnight, whichever is first, and the next saved plan removes expired ones.
+A plan is saved only when every note is `ready` or `already-linked`; otherwise the command exits 1. The plan is a private file under `vault-plans/` in the memory home. It holds note IDs, digests and the values you chose, including the existing note you name for a link, which can be a vault path. It never holds note text, a note title or a path taken from vmem's output. It expires after one hour or at local midnight, whichever is first. An expired plan stays on disk until the next plan is saved, and `amem purge` does not visit `vault-plans/`.
 
 ## Compiled hook setup
 

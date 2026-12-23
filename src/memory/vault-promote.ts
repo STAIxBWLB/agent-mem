@@ -31,11 +31,6 @@ export interface VaultPlanRequest { select: string; vault?: string; domain?: str
 
 const row = (vault: VmemVault): VaultRow => ({ id: vault.id, writable: vault.write !== "none", domains: vault.domains, registry: vault.registry });
 const usage = (message: string): never => { throw new VaultPromoteRefusal(message, 2); };
-/** A plan keeps this value, so it is reduced to the note's file name: a folder path must not reach the saved record. */
-function linkTarget(value: string): string {
-  const name = plain(value, "--item action").replace(/^notes\//, "").replace(/\.md$/, "");
-  return name && !/[\\/]/.test(name) && !name.startsWith("-") ? name : usage("--item action=link:<note> takes the file name of an existing note, without a folder.");
-}
 /** Values become vmem arguments, so none may look like an option. */
 function plain(value: string, option: string, max = 512): string {
   const text = value.trim();
@@ -62,7 +57,7 @@ function overridesOf(entries: readonly string[], selected: readonly View[]): Map
     else if (key === "stem") values.stem = plain(value, option, 200);
     else if (key === "log-project") values.logProject = logProjectOf(value.trim(), option);
     else if (key === "action" && value === "create") { values.create = true; delete values.linkTo; }
-    else if (key === "action" && value.startsWith("link:")) { values.linkTo = linkTarget(value.slice(5)); delete values.create; }
+    else if (key === "action" && value.startsWith("link:")) { values.linkTo = plain(value.slice(5), option); delete values.create; }
     else return usage("--item keys are domain, topics, type, stem, log-project and action. action takes create or link:<note>.");
     out.set(id, values);
   }

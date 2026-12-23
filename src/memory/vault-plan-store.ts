@@ -6,7 +6,8 @@ import { VaultPromoteRefusal } from "./vmem-client.ts";
 
 /**
  * #1165 D1: one private, machine-local record per vault-promote plan. It holds full note IDs, values the caller chose and digests.
- * It never holds a title, note text, a target path or a duplicate's path (a link target is kept only as the file name the caller gave): those come from the note, and purge does not reach this directory.
+ * The chosen values include the existing note named for a link, which can be a vault path. It never holds note text, a note title or a
+ * path taken from vmem's output. An expired record stays on disk until the next plan is saved, and purge does not visit this directory.
  */
 export interface VaultPlanValues { domain?: string; topics?: string[]; type?: string; stem?: string; logProject?: string; linkTo?: string }
 export interface StoredVaultPlanItem { id: string; project: string; values: VaultPlanValues; state: "ready" | "already-linked"; action: "create" | "link"; contentDigest: string }
