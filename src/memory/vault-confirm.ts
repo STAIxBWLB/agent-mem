@@ -216,11 +216,15 @@ class ItemRun {
     if (!samePolicy) return stop("changed", "The vault's write policy changed after the preview.");
     const late = this.createEnded(preview);
     if (late) return stop("not-started", late);
-    let view: View | undefined;
+    // A check that throws stops this note only; the others and the report go on.
+    const unchecked = (issue: VmemIssue, reason: string): Outcome => ({ state: saved.phase === "pending" ? "failed" : "unknown", path, issues: [issue], reason, next: [this.again] });
+    let view: View | undefined, admitted: boolean;
     try { view = await access.candidate(item.id, item.project); }
-    catch { return { state: saved.phase === "pending" ? "failed" : "unknown", path, issues: [codeOf(undefined)], reason: "The entry could not be read in amem. Nothing more was sent.", next: [this.again] }; }
+    catch { return unchecked(codeOf(undefined), "The entry could not be read in amem. Nothing more was sent."); }
     if (!view || !this.entry || saved.rowHash !== undefined && saved.rowHash !== this.entry.rowHash) return stop("changed", "The entry changed or is no longer a vault candidate.");
-    if (!validVaultPath(path) || !await access.recordable(view, path)) return { ...await stop("refused", "amem could not store the vault link, so nothing was sent."), issues: [unrecordable(preview.action === "link")] };
+    try { admitted = validVaultPath(path) && await access.recordable(view, path); }
+    catch { return unchecked({ code: "amem", severity: "error", message: "amem's policy could not be checked for this vault link" }, "amem's policy could not be read or changed during the check. Nothing more was sent."); }
+    if (!admitted) return { ...await stop("refused", "amem could not store the vault link, so nothing was sent."), issues: [unrecordable(preview.action === "link")] };
     return undefined;
   }
 

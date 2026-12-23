@@ -7,7 +7,7 @@ import { acquireMutation } from "../src/memory/mutation.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { MemoryStore, openShardStore } from "../src/memory/store.ts";
-import type { VaultResultReport } from "../src/memory/vault-confirm.ts";
+import type { VaultItemAccess, VaultResultReport } from "../src/memory/vault-confirm.ts";
 import { expireVaultPlans } from "../src/memory/vault-plan-store.ts";
 import type { VaultResultRecord } from "../src/memory/vault-result-store.ts";
 import type { FakeState, FakeVmem } from "./fixtures/fake-vmem.ts";
@@ -129,18 +129,37 @@ test("a killed amem leaves vmem running: the next run waits for it, then finds o
   }
 }, 240_000);
 
+/** amem's side as the CLI builds it, without the policy, for tests that call the module directly. */
+function accessOf(f: Awaited<ReturnType<typeof rig>>): VaultItemAccess {
+  const views = f.write(store => store.vaultEntries(f.project));
+  return { allowed: () => true, candidate: async entry => views.find(row => row.view.id === entry)?.view, recordable: async () => true,
+    entry: async entry => { const row = views.find(found => found.view.id === entry)!; return { title: row.view.title, kind: row.view.kind, rowHash: row.rowHash, links: f.links().filter(link => link[0] === entry).map(link => link[1]!) }; } };
+}
+
 test("a vmem that does not answer is not stopped, and no further note is started", async () => {
   const f = await rig(2), id = await f.plan(); f.configure({ waitAt: "note", only: f.ids[0]! });
   const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
-  const views = f.write(store => store.vaultEntries(f.project));
-  const access = { allowed: () => true, candidate: async (entry: string) => views.find(row => row.view.id === entry)?.view, recordable: async () => true,
-    entry: async (entry: string) => { const row = views.find(found => found.view.id === entry)!; return { title: row.view.title, kind: row.view.kind, rowHash: row.rowHash, links: f.links().filter(link => link[0] === entry).map(link => link[1]!) }; } };
-  const report = await confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env, confirmWaitMs: 1500 }), access, { now: () => NOON, remaining: () => 60_000 });
+  const report = await confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env, confirmWaitMs: 1500 }), accessOf(f), { now: () => NOON, remaining: () => 60_000 });
   expect(states(report)).toEqual(["unknown", "not-started"]); expect(report.state).toBe("unknown"); expect(f.writesSent()).toBe(1);
   writeFileSync(join(f.vmemHome, "go"), ""); const deadline = Date.now() + 10_000;
   while (existsSync(join(f.vmemHome, "mutation.lock")) && Date.now() < deadline) await Bun.sleep(20);
   f.single(1); expect(states(await f.confirm(id))).toEqual(["done", "done"]); f.single(2);
 }, 60_000);
+
+test("a policy check that throws stops only its own note, and the report is still returned", async () => {
+  const f = await rig(), id = await f.plan();
+  const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts"), { HostPolicyFloorError } = await import("../src/memory/host-policy-floor.ts");
+  const access = { ...accessOf(f), recordable: async (view: { id: string }) => { if (view.id === f.ids[1]) throw new HostPolicyFloorError("home-policy-changed"); return true; } };
+  const run = () => confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env }), access, { now: () => NOON, remaining: () => 60_000 });
+  const report = await run(), item = report.items[1]!;
+  expect(states(report)).toEqual(["done", "failed", "done"]); expect(report.state).toBe("partial");
+  expect(item.issues.map(issue => issue.code)).toEqual(["amem"]); expect(item.reason).toContain("policy"); expect(item.next).toEqual([`amem vault-promote --confirm ${id}`]);
+  expect(f.writesSent()).toBe(2); f.single(2); expect(f.record(id).items[1]).toMatchObject({ phase: "pending", state: "failed" });
+  // A note that lost its link is not repaired either while the check throws.
+  f.configure({ failAt: "link", only: f.ids[1]! }); expect(states(await f.confirm(id))).toEqual(["done", "partial", "done"]);
+  f.configure(); const sent = f.writesSent(); expect(states(await run())).toEqual(["done", "unknown", "done"]); expect(f.writesSent()).toBe(sent);
+  expect(states(await f.confirm(id))).toEqual(["done", "done", "done"]); f.single(3);
+}, 120_000);
 
 test("two confirms at once: the second is refused and writes nothing", async () => {
   const f = await rig(1), id = await f.plan(), release = acquireMutation(join(f.base, "vault-plans"), f.base, undefined, 0)!;
