@@ -1965,7 +1965,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (confirmed !== undefined) {
       const reading = options["--result"] !== undefined;
       if (Object.keys(options).some(key => !["--confirm", "--result", "--json", "--color", "--ascii"].includes(key)) || reading && options["--confirm"] !== undefined) throw new CommandUsageError("--confirm and --result take one plan ID and no other vault-promote option. The plan already holds every value. To change one, make a new plan with amem vault-promote --select.");
-      const planId = String(confirmed), { checkVaultPlanStart, PLAN_ID, confirmVaultPlan, readVaultPlanResult } = await import("./memory/vault-confirm.ts"), { vaultResultText } = await import("./memory/vault-promote-text.ts");
+      const planId = String(confirmed), { checkVaultPlanStart, PLAN_ID, confirmVaultPlan, readVaultPlanResult, VaultConfirmInterrupted } = await import("./memory/vault-confirm.ts"), { vaultResultText } = await import("./memory/vault-promote-text.ts");
       const { bindHostPolicyFloor } = await import("./memory/host-policy-floor.ts");
       if (!PLAN_ID.test(planId)) throw new CommandUsageError(`${reading ? "--result" : "--confirm"} takes a plan ID such as vp-0123456789ab. amem vault-promote --select prints it.`);
       const open = (project: string) => { assertProjectActive(base, project); return openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: newReadDeadline(base) }); };
@@ -1988,14 +1988,20 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       checkVaultPlanStart(base, planId, access, (context.now ?? Date.now)()); // before vmem is started
       const began = performance.now(), run = { now: context.now ?? Date.now, remaining: () => VAULT_PLAN_BUDGET_MS - (performance.now() - began) };
       const client = openVmem(base, { env: { ...process.env, ...context.env } });
-      const result = await (reading ? readVaultPlanResult : confirmVaultPlan)(base, planId, client, access, run);
+      // Its text holds no data, so a marked session sees it even when the policy that would screen it cannot be read.
+      const interrupted = (error: unknown): Error => {
+        const failure = error instanceof VaultConfirmInterrupted ? error : new VaultConfirmInterrupted(planId, error);
+        return actor === "agent" ? new AgentReadFailure(failure.message) : failure;
+      };
+      const result = await (reading ? readVaultPlanResult : confirmVaultPlan)(base, planId, client, access, run).catch((error: unknown) => { throw error instanceof VaultConfirmInterrupted ? interrupted(error) : error; });
       // The record is saved by now: notes may exist, so withheld output must not hide that a run can be checked again.
       if (result.state !== "complete") context.onExitCode?.(EXIT.fail);
       try {
         administrative(result);
         return options["--json"] ? JSON.stringify(result, null, 2) : screenedText(vaultResultText(result, outputStyle(context, options), layout), `${reading ? "" : "The confirm ran, and notes may have been written. "}Run amem vault-promote --result ${planId} --json.`);
       } catch (error) {
-        if (reading || !(error instanceof ReadPolicyWithheld)) throw error;
+        if (reading || error instanceof VaultPromoteRefusal) throw error;
+        if (!(error instanceof ReadPolicyWithheld)) throw interrupted(error);
         throw new ReadPolicyWithheld("The confirm ran, and notes may have been written, but its report is withheld [cause: policy_withheld]. Ask the person to check the configured policy, then run amem vault-promote --result <plan-id>.");
       }
     }

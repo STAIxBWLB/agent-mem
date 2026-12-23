@@ -270,7 +270,7 @@ A plan is saved only when every note is `ready` or `already-linked`; otherwise t
 | `refused` | vmem or amem's policy refused the note. The report gives the reason. |
 | `changed` | The entry, vault or preview no longer matches the plan. Preview again. |
 | `failed` | The note could not be previewed again, or no part of it was found after the confirm. |
-| `not-started` | The note was not sent. The plan had expired, vmem had changed version, or the run stopped earlier. |
+| `not-started` | Nothing was written for the note. The plan had expired, vmem had changed version, the vault changed just before the write, or the run stopped earlier. The report says whether to run the same `--confirm` again or make a new plan. |
 | `unknown` | vmem has not finished or a part could not be read. Check with `--result` before you do anything else. |
 
 If you edit a note before the first complete check, it stays `partial`, because amem can no longer confirm the text vmem wrote. Your change is kept. If amem's link to a note is gone, the note is reported as not checked, not as missing. While vmem may still be working, missing parts are `unknown`.

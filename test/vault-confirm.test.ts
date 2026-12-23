@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -366,3 +366,74 @@ test("a wrong, unknown, expired or foreign plan ID is refused before vmem is sta
   await expect(runCli(["vault-promote", "--confirm", id], { cwd: elsewhere, env: { ...f.env, CODEX_THREAD_ID: "fixture" }, stdinTTY: false, now: () => NOON })).rejects.toThrow(/another project/);
   expect(f.calls()).toHaveLength(calls); expect(existsSync(join(f.base, "vault-plans", `${id}.result.json`))).toBe(false);
 }, 60_000);
+
+const STARTED = (id: string) => `after it had started, so notes may have been written. Run amem vault-promote --result ${id} to check them before you do anything else.`;
+const failure = async (work: Promise<unknown>): Promise<Error> => { try { await work; } catch (error) { return error as Error; } throw new Error("expected a failure"); };
+/** A test user that ignores file modes cannot see this fault, so the test must fail instead of passing. */
+const readOnly = (dir: string) => { try { accessSync(dir, constants.W_OK); } catch { return; } throw new Error("the plan directory is still writable: this test needs a user bound by file modes, not root"); };
+
+test("a result that cannot be saved after a write says that notes may exist, in a marked session too", async () => {
+  for (const marked of [false, true]) for (const json of [[], ["--json"]]) {
+    const f = await rig(2), id = await f.plan(), dir = join(f.base, "vault-plans");
+    f.configure({ afterWrite: `chmod 500 '${dir}'`, only: f.ids[0]! });
+    try {
+      const error = await failure(f.run(["--confirm", id, ...json], { marked }));
+      readOnly(dir);
+      expect(error.message).toBe(`The confirm of ${id} stopped with an error (EACCES) ${STARTED(id)}`);
+      expect((error as { exitCode?: number }).exitCode ?? 1).toBe(1); expect(f.writesSent()).toBe(1); f.single(1);
+    } finally { chmodSync(dir, 0o700); }
+    // The advice works: --result finds the first note, and the same confirm finishes the rest without a second copy.
+    f.configure(); expect(states(await f.result(id, { marked }))).toEqual(["done", "not-started"]);
+    expect(states(await f.confirm(id, { marked }))).toEqual(["done", "done"]); f.single(2);
+  }
+}, 240_000);
+
+test("a result that cannot be saved before any write keeps its own error", async () => {
+  for (const marked of [false, true]) {
+    const f = await rig(1), id = await f.plan(), dir = join(f.base, "vault-plans");
+    chmodSync(dir, 0o500);
+    try {
+      readOnly(dir);
+      const error = await failure(f.run(["--confirm", id], { marked }));
+      expect(error.message).not.toContain("may have been written"); expect(f.writesSent()).toBe(0); expect(f.state().notes).toEqual({});
+    } finally { chmodSync(dir, 0o700); }
+  }
+}, 120_000);
+
+test("a policy that cannot be read after the writes does not hide that notes may exist", async () => {
+  for (const marked of [false, true]) {
+    const f = await rig(1), id = await f.plan(), file = join(f.base, "amem.config.json");
+    f.configure({ afterWrite: `printf '{ private-broken' > '${file}'; chmod 600 '${file}'` });
+    const error = await failure(f.run(["--confirm", id], { marked }));
+    expect(error.message).toContain(STARTED(id)); expect(error.message).not.toContain("private-broken"); f.single(1);
+    rmSync(file); expect(states(await f.result(id, { marked }))).toEqual(["done"]);
+  }
+}, 120_000);
+
+test("a vault that changed just before the write offers the same confirm, and a new plan only when the preview differs", async () => {
+  for (const code of ["V09", "VAULT_DRIFT"]) {
+    const f = await rig(1), id = await f.plan(), again = [`amem vault-promote --confirm ${id}`];
+    f.configure({ refuse: { [f.ids[0]!]: { code, message: "stale or missing preview fingerprint" } } });
+    const report = await f.confirm(id), item = report.items[0]!;
+    expect(states(report)).toEqual(["not-started"]); expect(item.next).toEqual(again); expect(item.reason).toContain("Nothing was written"); expect(item.issues[0]!.code).toBe(code);
+    expect(report.state).toBe("not-written"); expect(f.exit()).toBe(1); expect(f.state().notes).toEqual({});
+    const seen = await f.result(id); expect(states(seen)).toEqual(["not-started"]); expect(seen.items[0]!.next).toEqual(again);
+    if (code === "V09") { f.configure(); expect(states(await f.confirm(id))).toEqual(["done"]); f.single(1); continue; }
+    f.configure({ previews: { [f.ids[0]!]: { possibleDuplicates: ["notes/new.md"], issues: [{ code: "V08", severity: "warning", path: "notes/new.md", message: "possible duplicate" }] } } });
+    const other = await f.confirm(id); expect(states(other)).toEqual(["changed"]); expect(other.items[0]!.next).toEqual(["amem vault-promote"]); expect(f.state().notes).toEqual({});
+  }
+}, 120_000);
+
+test("--result asks for a new plan when a note that was not started can no longer be created, but not for a link", async () => {
+  const f = await rig(2); f.setState(state => { state.notes["notes/old.md"] = "# Old\n"; });
+  const id = await f.plan(["--item", `${f.ids[1]}:action=link:old`]), stale = { code: "V09", message: "stale or missing preview fingerprint" };
+  f.configure({ refuse: { [f.ids[0]!]: stale, [f.ids[1]!]: stale } }); expect(states(await f.confirm(id))).toEqual(["not-started", "not-started"]); f.configure();
+  const again = [`amem vault-promote --confirm ${id}`], next = async (now?: number) => (await f.result(id, now === undefined ? {} : { now })).items.map(item => [item.state, item.next]);
+  expect(await next()).toEqual([["not-started", again], ["not-started", again]]);
+  const expired = await f.result(id, { now: NOON + 2 * HOUR }); expect(expired.items[0]!.reason).toContain("expired");
+  expect(expired.items.map(item => item.next)).toEqual([["amem vault-promote"], again]);
+  f.configure({ version: "0.27.0" }); const upgraded = await f.result(id); expect(upgraded.items[0]!.reason).toContain("0.27.0 is installed");
+  expect(upgraded.items.map(item => item.next)).toEqual([["amem vault-promote"], again]);
+  // The advice is right: the expired plan still completes the link, and creates no note.
+  f.configure(); expect(states(await f.confirm(id, { now: NOON + 2 * HOUR }))).toEqual(["not-started", "done"]); expect(Object.keys(f.state().notes)).toEqual(["notes/old.md"]);
+}, 120_000);
