@@ -1991,8 +1991,13 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       const result = await (reading ? readVaultPlanResult : confirmVaultPlan)(base, planId, client, access, run);
       // The record is saved by now: notes may exist, so withheld output must not hide that a run can be checked again.
       if (result.state !== "complete") context.onExitCode?.(EXIT.fail);
-      administrative(result);
-      return options["--json"] ? JSON.stringify(result, null, 2) : screenedText(vaultResultText(result, outputStyle(context, options), layout), `Run amem vault-promote --result ${planId} --json.`);
+      try {
+        administrative(result);
+        return options["--json"] ? JSON.stringify(result, null, 2) : screenedText(vaultResultText(result, outputStyle(context, options), layout), `Run amem vault-promote --result ${planId} --json.`);
+      } catch (error) {
+        if (reading || !(error instanceof ReadPolicyWithheld)) throw error;
+        throw new ReadPolicyWithheld("The confirm ran, and notes may have been written, but its report is withheld [cause: policy_withheld]. Ask the person to check the configured policy, then run amem vault-promote --result <plan-id>.");
+      }
     }
     if (options["--all-projects"] === true && (named !== undefined || select !== undefined)) throw new CommandUsageError("--all-projects only lists candidates. Run amem vault-promote --project <key> with --select.");
     if (select === undefined && ["--domain", "--topics", "--log-project", "--item"].some(key => options[key] !== undefined)) throw new CommandUsageError("--domain, --topics, --log-project and --item need --select. Run amem vault-promote to list the candidates.");

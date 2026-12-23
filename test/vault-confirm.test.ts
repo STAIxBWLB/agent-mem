@@ -228,6 +228,39 @@ test("--result writes nothing, and its exit code follows what it finds", async (
   writeFileSync(file, "{}"); await expect(f.run(["--confirm", id])).rejects.toThrow(/cannot be read, so nothing was written/);
 }, 60_000);
 
+test("--result reads a note back that was linked between the preview and the confirm", async () => {
+  const f = await rig(2), first = await f.plan(), second = await f.plan();
+  await f.confirm(first); const sent = f.writesSent(), confirmed = await f.confirm(second);
+  expect(states(confirmed)).toEqual(["already-linked", "already-linked"]); expect(f.writesSent()).toBe(sent);
+  expect(f.record(second).items.map(item => item.phase)).toEqual(["pending", "pending"]);
+  const checked = await f.result(second); expect(f.exit()).toBe(0);
+  expect(checked.items.map(item => [item.state, item.path, item.note, item.link, item.log])).toEqual(confirmed.items.map(item => [item.state, item.path, item.note, item.link, item.log]));
+  expect(fields(checked)).toEqual(["ok", "ok", "not-expected"]);
+  // One note is deleted: --result says so, and confirm agrees.
+  const removed = confirmed.items[0]!.path!, body = f.state().notes[removed]!; f.setState(state => { delete state.notes[removed]; });
+  const gone = await f.result(second); expect(f.exit()).toBe(1); expect(gone.state).toBe("partial");
+  expect(states(gone)).toEqual(["partial", "already-linked"]); expect(fields(gone)).toEqual(["failed", "ok", "not-expected"]);
+  // A confirm now finds another preview than the plan's: it sends nothing, and --result repeats that this item needs a new plan.
+  const again = await f.confirm(second); expect(states(again)).toEqual(["changed", "already-linked"]); expect(f.writesSent()).toBe(sent); expect(states(await f.result(second))).toEqual(["changed", "already-linked"]);
+  // Once the note is back, a confirm finds it linked again without writing.
+  f.setState(state => { state.notes[removed] = body; });
+  expect(states(await f.confirm(second))).toEqual(["already-linked", "already-linked"]); expect(states(await f.result(second))).toEqual(["already-linked", "already-linked"]); expect(f.writesSent()).toBe(sent);
+}, 120_000);
+
+test("a missing link leaves the note unchecked instead of reporting it missing", async () => {
+  const f = await rig(2), first = await f.plan(), second = await f.plan(); await f.confirm(first); await f.confirm(second);
+  const { readVaultPlanResult } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
+  const access = accessOf(f), options = { now: () => NOON, remaining: () => 60_000 }, client = openVmem(f.base, { env: f.env });
+  const unlinked = { ...access, entry: async (id: string, project: string) => { const entry = await access.entry(id, project); return entry && { ...entry, links: [] }; } };
+  const report = await readVaultPlanResult(f.base, first, client, unlinked, options);
+  expect(states(report)).toEqual(["unknown", "unknown"]); expect(fields(report)).toEqual(["unknown", "failed", "ok"]);
+  expect(report.items[0]!.reason).toContain("was not checked"); expect(report.items[0]!.reason).not.toContain("no longer at its path");
+  expect(states(await readVaultPlanResult(f.base, second, client, unlinked, options))).toEqual(["changed", "changed"]);
+  // An entry that cannot be read is unknown, never a missing link.
+  const broken = { ...access, entry: async () => { throw new Error("busy"); } };
+  for (const id of [first, second]) { const unread = await readVaultPlanResult(f.base, id, client, broken, options); expect(states(unread)).toEqual(["unknown", "unknown"]); expect(unread.items[0]!.link).toBe("unknown"); }
+}, 120_000);
+
 test("agent sessions: markers and TZ reach every vmem call, and a foreign plan or withheld output is refused", async () => {
   const f = await rig(1); f.env.TZ = "Asia/Seoul";
   const plan = JSON.parse(await f.run(["--select", f.ids[0]!, ...GOOD, "--json"], { marked: true })).planId as string;
@@ -239,6 +272,8 @@ test("agent sessions: markers and TZ reach every vmem call, and a foreign plan o
   await expect(runCli(["vault-promote", "--result", own], { cwd: elsewhere, env: { ...g.env, CODEX_THREAD_ID: "fixture" }, stdinTTY: false, now: () => NOON })).rejects.toThrow(/another project/);
   writeFileSync(join(g.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["vp-"] }), { mode: 0o600 });
   await expect(g.run(["--result", own], { marked: true })).rejects.toThrow(/policy_withheld/);
+  // A withheld confirm must say that notes may exist, and show nothing of the report.
+  for (const args of [["--confirm", own], ["--confirm", own, "--json"]]) await expect(g.run(args, { marked: true })).rejects.toThrow("The confirm ran, and notes may have been written, but its report is withheld [cause: policy_withheld]. Ask the person to check the configured policy, then run amem vault-promote --result <plan-id>.");
 }, 120_000);
 
 test("cleanup keeps a started plan and its result for 30 days, then removes both", async () => {
