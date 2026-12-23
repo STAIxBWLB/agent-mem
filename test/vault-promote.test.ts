@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -75,7 +75,7 @@ test("the child gets only vmem's declared environment and the memory home amem r
   await f.run([]);
   const allowed = new Set(["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL"]);
   for (const { env } of f.calls()) {
-    expect(env.AMEM_HOME).toBe(f.base);
+    expect(env.AMEM_HOME).toBe(realpathSync(f.base)); // macOS reaches its temporary directory through a link
     // The wrapper shell and the runtime may add their own names; nothing of the caller's may pass.
     expect(Object.keys(env).filter(key => !allowed.has(key) && !["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"].includes(key))).toEqual([]);
   }
