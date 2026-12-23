@@ -45,24 +45,32 @@ const topicList = (value: string, option: string): string[] => {
 const logProjectOf = (value: string, option: string): string =>
   value === "-" || /^[a-z0-9][a-z0-9-]{0,63}$/.test(value) ? value : usage(`${option} takes a project ID from the vault's registry (lower-case letters, digits and hyphens), or - for no project.`);
 
+/** The values given for one note that only a new note can use. */
+const newNoteKeys = (values: VaultPlanValues): string[] => [...(values.domain === undefined ? [] : ["domain"]), ...(values.topics === undefined ? [] : ["topics"]), ...(values.type === undefined ? [] : ["type"]),
+  ...(values.stem === undefined ? [] : ["stem"]), ...(values.logProject === undefined ? [] : ["log-project"])];
 function overridesOf(entries: readonly string[], selected: readonly View[]): Map<string, VaultPlanValues & { create?: true }> {
-  const out = new Map<string, VaultPlanValues & { create?: true }>();
+  const out = new Map<string, VaultPlanValues & { create?: true }>(), given = new Set<string>();
   for (const entry of entries) {
     const match = /^((?:mem:)?[A-Fa-f0-9]{6,32}):([a-z-]+)=(.+)$/.exec(entry);
     if (!match) return usage("--item takes <id or prefix>:<key>=<value>, with key domain, topics, type, stem, log-project or action.");
     const found = resolveSelection([match[1]!], selected);
     if ("refusal" in found) return usage(`--item must name one note given in --select. ${found.refusal}`);
     const id = found.selected[0]!.id, values = out.get(id) ?? {}, key = match[2]!, value = match[3]!, option = `--item ${key}`;
+    // A later value would replace the earlier one without a word.
+    if (given.has(`${id}:${key}`)) return usage(`--item gives ${key} twice for ${match[1]}. Give each key once per note.`);
+    given.add(`${id}:${key}`);
     if (key === "domain") values.domain = plain(value, option, 200);
     else if (key === "topics") values.topics = topicList(value, option);
     else if (key === "type") values.type = plain(value, option, 100);
     else if (key === "stem") values.stem = plain(value, option, 200);
     else if (key === "log-project") values.logProject = logProjectOf(value.trim(), option);
-    else if (key === "action" && value === "create") { values.create = true; delete values.linkTo; }
-    else if (key === "action" && value.startsWith("link:")) { values.linkTo = plain(value.slice(5), option); delete values.create; }
+    else if (key === "action" && value === "create") values.create = true;
+    else if (key === "action" && value.startsWith("link:")) values.linkTo = plain(value.slice(5), option);
     else return usage("--item keys are domain, topics, type, stem, log-project and action. action takes create or link:<note>.");
     out.set(id, values);
   }
+  for (const [id, values] of out) if (values.linkTo !== undefined && newNoteKeys(values).length)
+    return usage(`--item gives ${newNoteKeys(values).join(", ")} for ${id.slice(0, 8)}, but action=link uses an existing note as it is. Remove those values or the link.`);
   return out;
 }
 
@@ -138,7 +146,7 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   const chosenValues = new Map(selected.map(view => {
     const { create, ...own } = overrides.get(view.id) ?? {};
     // A link to an existing note writes no note and no log event, so the shared create values do not apply to it.
-    return [view.id, { values: own.linkTo === undefined ? { ...shared, ...own } : { linkTo: own.linkTo }, chosen: create === true || own.linkTo !== undefined, create: create === true }];
+    return [view.id, { values: own.linkTo === undefined ? { ...shared, ...own } : { linkTo: own.linkTo }, chosen: create === true || own.linkTo !== undefined, create: create === true, unused: own.linkTo === undefined ? newNoteKeys(own) : [] }];
   }));
 
   let previewed = 0;
@@ -169,7 +177,7 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   const digests = new Map<string, string>();
   for (const view of selected) {
     if (options.remaining() <= 0) throw outOfTime();
-    const { values: own, chosen, create } = chosenValues.get(view.id)!;
+    const { values: own, chosen, create, unused } = chosenValues.get(view.id)!;
     let preview: VmemPreview;
     try { preview = timed(() => client.preview({ id: view.id, project: view.project, vault: vault.id, ...own })); }
     catch (error) {
@@ -180,9 +188,12 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
     }
     // vmem would write first and amem's own link step would fail last, so an unusable path is refused here.
     if (preview.ok && !preview.alreadyLinked && !(validVaultPath(preview.path) && (options.recordable?.(view, preview.path) ?? true))) preview = { ...preview, ok: false, issues: [...preview.issues, unrecordable(preview.action === "link")] };
+    // The entry was linked after it was selected. A second link would leave it with two notes.
+    if (preview.ok && preview.linked !== null && !preview.alreadyLinked) preview = { ...preview, ok: false, issues: [...preview.issues, { code: "amem", severity: "error", message: `This entry is already linked to ${preview.linked}, so no other note is created or linked. Leave it out` }] };
     digests.set(view.id, vaultContentDigest(preview));
     const unasked = create && preview.ok && preview.action === "link" && !preview.alreadyLinked;
     if (unasked) preview = { ...preview, issues: [...preview.issues, earlierNote(prefixes.get(view.id)!, preview.path!)] };
+    else if (preview.ok && preview.action === "link" && unused.length) preview = { ...preview, issues: [...preview.issues, { code: "amem", severity: "warning", message: `This entry already has a note, ${preview.path}, which is used as it is. The ${unused.join(", ")} given for this entry ${unused.length === 1 ? "has" : "have"} no effect` }] };
     report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: unasked ? "needs-choice" : stateOf(preview, chosen), values: own,
       action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, otherWarnings: preview.otherWarnings, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
     previewed++;

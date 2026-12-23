@@ -496,3 +496,28 @@ test("only a valid page of notes or edges ends the topic list; any other answer 
   f.configure({ raw: { "graph snapshot": JSON.stringify(edges) } }); await expect(f.run(args)).rejects.toThrow(/unexpected topic list/);
   expect(f.plans()).toEqual(before);
 }, 60_000);
+
+test("no value given for one note is dropped or replaced without saying so", async () => {
+  const f = await rig(), a = f.ids[0]!, base = ["--select", a, ...GOOD], item = (value: string) => ["--item", `${a}:${value}`];
+  for (const args of [[...item("stem=one"), ...item("stem=two")], [...item("action=create"), ...item("action=link:old")], [...item("action=link:old"), ...item("action=create")]])
+    await expect(f.run([...base, ...args])).rejects.toMatchObject({ exitCode: 2, message: expect.stringContaining("twice") });
+  for (const value of ["domain=projects", "topics=pipelines", "type=insight", "stem=one", "log-project=-"])
+    for (const args of [[...item(value), ...item("action=link:old")], [...item("action=link:old"), ...item(value)]])
+      await expect(f.run([...base, ...args])).rejects.toMatchObject({ exitCode: 2, message: expect.stringContaining(value.split("=")[0]!) });
+  // vmem answers with the note it made earlier, so a file name for a new one is not used.
+  for (const alreadyLinked of [false, true]) {
+    f.configure({ previews: { [a]: { action: "link", path: "notes/earlier.md", text: undefined, alreadyLinked, linked: alreadyLinked ? "notes/earlier.md" : null } } });
+    const plan = JSON.parse(await f.run([...base, ...item("stem=one"), "--json"]));
+    expect(plan.items[0].state).toBe(alreadyLinked ? "already-linked" : "ready"); expect(plan.items[0].issues).toEqual([{ code: "amem", severity: "warning", message: expect.stringContaining("The stem given for this entry has no effect") }]);
+    // Values shared by the whole selection are not a choice for this note, and text does not show them for it.
+    expect(JSON.parse(await f.run([...base, "--json"])).items[0].issues).toEqual([]); expect(await f.run(base)).not.toContain("Domain:");
+  }
+}, 60_000);
+
+test("an entry that got a link to another note after it was selected is refused", async () => {
+  const f = await rig(), a = f.ids[0]!, base = ["--select", a, ...GOOD, "--json"];
+  for (const preview of [{ linked: "notes/other.md" }, { action: "link", path: "notes/old.md", text: undefined, alreadyLinked: false, linked: "notes/other.md" }]) {
+    f.configure({ previews: { [a]: preview } }); const plan = JSON.parse(await f.run(base));
+    expect(plan.planId).toBeNull(); expect(plan.items[0]).toMatchObject({ state: "refused", issues: [{ code: "amem", message: expect.stringContaining("already linked to notes/other.md") }] });
+  }
+}, 30_000);

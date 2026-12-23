@@ -44,7 +44,7 @@ export function vaultListingText(listing: VaultListing, s: Style = PLAIN, opts: 
 const MARK = { ready: "ok", "already-linked": "absent", "needs-choice": "warn", refused: "fail" } as const;
 function itemLines(report: Report, item: VaultPlanItem): void {
   report.bullet(MARK[item.state], `${item.prefix} ${item.state}: ${item.title ?? "(untitled)"}`);
-  const v = item.values;
+  const v = item.action === "link" ? {} : item.values; // an existing note uses none of them
   report.kv([["ID", item.id], ["Project", item.project], ["Action", item.state === "already-linked" ? "none, already linked" : item.action === "link" ? "link an existing note" : "create a note"], ["Path", item.path ?? "none"],
     ...(v.domain ? [["Domain", v.domain] as const] : []), ...(v.topics ? [["Topics", v.topics.join(", ")] as const] : []), ...(v.type ? [["Type", v.type] as const] : []),
     ...(v.logProject ? [["Log project", `${v.logProject} (unverified)`] as const] : []),

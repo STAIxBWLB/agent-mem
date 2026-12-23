@@ -244,7 +244,7 @@ The first command lists the candidates, the registered vaults and suggested valu
 | `--select <id>,<id>` | Candidate IDs or unique prefixes of at least 6 characters. |
 | `--vault`, `--domain`, `--topics` | Required for new notes. A missing or unknown value is refused with the valid choices. |
 | `--log-project <id>` | Required for new notes. Use `-` for no project. vmem cannot list the choices and checks the value only when it writes the note, so the preview labels it unverified and names the registry file. |
-| `--item <id>:<key>=<value>` | A value for one note; repeat as needed. Keys are `domain`, `topics`, `type`, `stem`, `log-project` and `action`. |
+| `--item <id>:<key>=<value>` | A value for one note; repeat as needed. Keys are `domain`, `topics`, `type`, `stem`, `log-project` and `action`. Give each key once per note. `action=link:<note>` uses the existing note as it is, so it takes no other key for that note. |
 | `--project <key>` | Select from another project. Agent-marked sessions can select only from their own project. |
 | `--all-projects` | List every project's candidates. Not valid with `--select`. |
 
@@ -253,7 +253,7 @@ The first command lists the candidates, the registered vaults and suggested valu
 | `ready` | vmem accepts the preview. |
 | `already-linked` | The entry already has its vault note. |
 | `needs-choice` | A similar note exists, or two selected notes have the same path or title. For a similar note, choose `--item <id>:action=create` or `--item <id>:action=link:<note>`. vmem never creates a second note with the same title: link the existing one, or leave yours out. If only the file name is taken, use `--item <id>:stem=<name>`. If you chose `create` but a note was promoted from this entry earlier, accept the link the message gives or leave the entry out. |
-| `refused` | vmem refused the note. The message keeps its code from the table above, or shows `vmem` when vmem gave none. |
+| `refused` | vmem or amem refused the note. The message keeps vmem's code from the table above, shows `vmem` when vmem gave none, or shows `amem` when amem could not store a link to the note. |
 
 A plan is saved only when every note is `ready` or `already-linked`; otherwise the command exits 1. The plan is a private file under `vault-plans/` in the memory home. It holds note IDs, digests and the values you chose, including the existing note you name for a link, which can be a vault path. It never holds note text, a note title or a path taken from vmem's output. It expires after one hour or at local midnight, whichever is first. An expired plan stays on disk until the next plan is saved, and `amem purge` does not visit `vault-plans/`.
 
