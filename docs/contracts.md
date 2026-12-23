@@ -1171,7 +1171,7 @@ Marked administrative policy denials are checked before effects. If a command ha
 
 ## Doctor and ingest/sync cadence (F15, F16, AC8)
 
-**`amem doctor [--json]`** normally returns one report over the memory home. A pending local purge returns a recovery notice instead. In an agent-marked session the screen covers either response before printing (see **Marked doctor (#1048)**). Each report section has status `ok`, `attention`, `unavailable` or `skipped`. An inapplicable check is `skipped`. A check that cannot run reports `unavailable` with a reason. Any section with `attention` sets the overall status to `attention`. Otherwise, an unavailable section sets it to `unavailable`. All other reports with sections have status `ok`.
+**`amem doctor [--json]`** normally returns one report over the memory home. A pending local purge returns a recovery notice instead. In an agent-marked session the screen covers either response before printing (see **Marked doctor (#1048)**). Each report section has status `ok`, `attention`, `unavailable` or `skipped`. An inapplicable check is `skipped`. A check that cannot run reports `unavailable` with a reason. Any section with `attention` or a top-level `settingsWarning` sets the overall status to `attention`. Ignored settings in the memory home count as one warning in the text summary, regardless of the number of keys. They leave section statuses and the exit code unchanged. Without either source of attention, the overall status is `unavailable` if any section is unavailable and `ok` otherwise.
 
 The table lists the main checks in report order. `test/doctor-snapshot.test.ts` pins the JSON section order for its populated fixture.
 
