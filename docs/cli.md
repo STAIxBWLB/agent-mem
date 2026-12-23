@@ -15,7 +15,7 @@ The executable selects the installation from its real path under `pkgs/amem/<ver
 1. If you use hooks or skills, run `bun <root>/bin/amem.js setup <client> --apply` from the npm installation first.
 2. Run `amem setup <client> --apply` using the release executable. It registers its absolute path for MCP and keeps the hooks and skills already installed. For MCP alone, use this step. Repeat it after moving the executable or applying npm setup again, since npm setup registers the Bun entry for MCP.
 
-If you run a standalone executable for a client whose MCP entry agent-suite manages, that executable cannot check or install the client's hooks. `amem setup <client>` then reports `hooks not checked by this executable` and prints the npm command to run instead. `--apply` exits non-zero and changes nothing, and `setup all --apply` refuses as a whole if any installed client is in this state.
+If you run a standalone executable for a client whose MCP entry agent-suite manages, that executable cannot check or install the client's hooks. `amem setup <client>` then reports `hooks not checked by this executable` and prints the npm command to run instead. `--apply` exits non-zero and changes nothing, and `setup all --apply` refuses as a whole if any installed client is in this state. For a client that gets no setup hooks (OpenCode, Antigravity or a Gemini CLI below 0.67.0), it reports `setup receipt not checked by this executable` instead, with the same npm command and refusal. `amem setup agy --refresh` lists such a workspace as `not checked` (`"change": "not-checked"` with `--json`). With `--apply` it leaves that workspace alone, refreshes the others and exits 1.
 
 For console registration, run `bun <root>/bin/amem.js setup console --apply` separately.
 

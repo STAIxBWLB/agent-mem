@@ -66,7 +66,7 @@ export type SetupSkillResult = { target: SetupTarget; report?: SkillInstallRepor
 export interface SetupPlan {
   skills?: SetupSkillResult[];
   targets: SetupTarget[]; mode: "preview" | "apply" | "undo"; root?: InstallRoot;
-  actions: { target: SetupTarget; version?: ClientVersion; files: string[]; receipt: string; cwd?: string; registration: string[] | null; lifecycle: string; available: boolean; hooks: PlannedHook[]; removes?: { file: string; event: string; command: string }[]; mcpChange: "add" | "replace" | "restore" | "unchanged"; commands: string[][]; state: string; suiteManaged?: { hooksCurrent: boolean; receiptUpdate?: true; /** #1138: set when this executable could not check hooks; `next` is the npm call that can. */ hooksChecked?: false; next?: string } }[];
+  actions: { target: SetupTarget; version?: ClientVersion; files: string[]; receipt: string; cwd?: string; registration: string[] | null; lifecycle: string; available: boolean; hooks: PlannedHook[]; removes?: { file: string; event: string; command: string }[]; mcpChange: "add" | "replace" | "restore" | "unchanged"; commands: string[][]; state: string; suiteManaged?: { hooksCurrent: boolean; receiptUpdate?: true; /** #1138: set when this executable could not check hooks; `next` is the npm call that can. */ hooksChecked?: false; /** Set with `hooksChecked: false` when setup installs no hooks for this host, so only its receipt is unchecked. */ hookless?: true; next?: string } }[];
   notes: string[];
   /** #551, additive: the placement-inventory warning, repeated on the apply receipt so `--apply` shows it too. */
   placementWriter?: string;
@@ -170,10 +170,10 @@ function context(options: SetupContext, workspace?: WorkspaceBinding) {
     const roots = [resolve(tmpdir()), realPath(tmpdir())], entries = [resolve(entry), realPath(entry)];
     if (roots.some(root => entries.some(file => { const part = relative(root, file); return part !== ".." && !part.startsWith("../") && !isAbsolute(part); }))) throw Error("setup refuses a temporary package entry; install amem in a persistent location first");
   }
-  let geminiHook: boolean | undefined;
+  let geminiHook: boolean | "unknown" | undefined;
   return { env, home, paths, legacyPaths, redirects, bun, entry, executable, root: install, workspace, state: join(setupMemoryHome(env, home), "setup"),
-    /** Gemini CLI 0.67.0 gates both SessionEnd ingest and BeforeAgent context hooks; older versions get MCP only. Probed once, lazily. */
-    geminiHook(): boolean {
+    /** Gemini CLI 0.67.0 gates both SessionEnd ingest and BeforeAgent context hooks; older and unknown versions get MCP only. Probed once, lazily. */
+    geminiHook(): boolean | "unknown" {
       if (geminiHook === undefined) geminiHook = geminiHookSupported(options.geminiVersion !== undefined ? options.geminiVersion : options.native ? null : probeGeminiVersion(env));
       return geminiHook;
     } };
@@ -181,9 +181,10 @@ function context(options: SetupContext, workspace?: WorkspaceBinding) {
 /** #647: the SessionEnd hook budget. Gemini CLI hook timeouts are milliseconds; the hook never blocks session exit. */
 export const GEMINI_HOOK_TIMEOUT_MS = 3000;
 const GEMINI_HOOK_MIN = [0, 67, 0] as const;
-export function geminiHookSupported(version: string | null): boolean {
+/** "unknown" when the probe failed, timed out or printed no version: that is not evidence of an old version. */
+export function geminiHookSupported(version: string | null): boolean | "unknown" {
   const parts = version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
-  if (!parts) return false;
+  if (!parts) return "unknown";
   for (let i = 0; i < 3; i++) if (parts[i]! !== GEMINI_HOOK_MIN[i]) return parts[i]! > GEMINI_HOOK_MIN[i]!;
   return true;
 }
@@ -257,7 +258,7 @@ function assertOpencodeLayout(c: ReturnType<typeof context>, mode: SetupPlan["mo
   for (const name of ["opencode.jsonc", "config.json"]) if (read(join(dir, name)).bytes !== null) throw Error(`OpenCode setup supports one strict-JSON global opencode.json; ${name} beside it is merged too and is not supported`);
   if ([c.bun, c.entry].some(value => /\{(?:env|file):/.test(value))) throw Error("OpenCode substitutes {env:} and {file:} in configuration; setup cannot register this runtime exactly");
 }
-function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "qwen" ? ["qwen-session-start-v1"] : []), ...(target === "kimi" ? ["kimi-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1", "gemini-before-agent-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
+function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "qwen" ? ["qwen-session-start-v1"] : []), ...(target === "kimi" ? ["kimi-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() === true ? ["gemini-hook-v1", "gemini-before-agent-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
 function journal(c: ReturnType<typeof context>, target: SetupTarget): string { return join(c.state, target === "agy" ? `agy-${digest(c.workspace!.root)}.json` : `${target}.json`); }
 function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false, strict = false): Receipt | undefined {
   const raw = read(journal(c, target), JOURNAL_MAX); if (raw.bytes === null) return;
@@ -272,10 +273,14 @@ function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRunt
   }
   return value;
 }
+/** Setup installs no hooks for these hosts, from any amem install: OpenCode, Antigravity and a Gemini CLI known to be below 0.67.0. */
+function installsNoHooks(c: ReturnType<typeof context>, target: SetupTarget): boolean {
+  return target === "opencode" || target === "agy" || target === "gemini" && c.geminiHook() === false;
+}
 function plannedHooks(c: ReturnType<typeof context>, target: SetupTarget): PlannedHook[] {
-  if (c.executable) return [];
+  if (c.executable || installsNoHooks(c, target)) return [];
   if (target === "gemini") {
-    if (!c.geminiHook()) return [];
+    if (c.geminiHook() !== true) return [];
     const launch = `${quote(c.bun)} --smol ${quote(c.entry)}`;
     return [
       { event: "SessionEnd", command: `${launch} ingest gemini --hook-input --json`, timeout: GEMINI_HOOK_TIMEOUT_MS },
@@ -283,7 +288,6 @@ function plannedHooks(c: ReturnType<typeof context>, target: SetupTarget): Plann
     ];
   }
   if (target === "jcode") return JCODE_CAPTURE_EVENTS.map(event => ({ event, command: jcodeHookCommand(c.bun, c.entry), timeout: 1 }));
-  if (target === "opencode" || target === "agy") return [];
   const launch = `${quote(c.bun)} --smol ${quote(c.entry)}`;
   return target === "claude" ? HOOK_EVENTS.map(event => ({ event, command: `${launch} hook ${event}`, timeout: 1 }))
     : target === "codex" ? [
@@ -368,7 +372,10 @@ const UNVERIFIED_SUITE = "agent-suite manages MCP and skills, but its active ame
 
 /** #1138 D4: the executable can neither inspect nor install hooks, so behind a suite shim it never calls them current. */
 const UNCHECKED_SUITE = "hooks not checked by this executable (agent-suite manages MCP and skills)";
-// src/cli.ts matches this fixed prefix for marked sessions.
+/** A host without setup hooks has only its setup receipt left unchecked, and only the npm entry can write that. */
+const uncheckedReceipt = (target: SetupTarget): string => `setup receipt not checked by this executable (agent-suite manages MCP and skills; amem installs no hooks for ${target})`;
+// src/cli.ts matches these two fixed prefixes for marked sessions.
+const UNCHECKED_RECEIPT_REFUSED = "this amem executable cannot write the setup receipt for a host whose MCP agent-suite manages; nothing was changed. Run setup from the npm install.";
 const UNCHECKED_SUITE_REFUSED = "this amem executable cannot check or install hooks for a host whose MCP agent-suite manages; nothing was changed. Run setup from the npm install.";
 /** The same setup call through the suite's npm entry, quoted for a shell; without a resolved entry, the package to install. */
 function suiteNpmCommand(entry: string | undefined, target: SetupTarget, mode: SetupPlan["mode"], options: SetupContext & { json?: boolean; verbose?: boolean }): string {
@@ -381,13 +388,14 @@ function suiteNpmCommand(entry: string | undefined, target: SetupTarget, mode: S
 /** Refuse the whole apply, `setup all` included, before the setup lock or any staging. */
 function refuseUncheckedSuite(c: ReturnType<typeof context>, targets: readonly SetupTarget[], options: SetupContext): void {
   if (!c.executable) return;
-  const hosts = targets.flatMap(target => {
+  const refused = targets.flatMap(target => {
     const managed = available(c, target, options) ? suiteBinding(c, target) : undefined;
-    return managed ? [`${target}: ${suiteNpmCommand(managed.entry, target, "apply", options)}`] : [];
+    return managed ? [{ target, next: `${target}: ${suiteNpmCommand(managed.entry, target, "apply", options)}` }] : [];
   });
-  if (hosts.length) {
-    // refusal-by-design: world-action Only the npm entry can install hooks; the message names its command for each host.
-    throw Error(`${UNCHECKED_SUITE_REFUSED} ${hosts.join("; ")}${targets.length > 1 ? ". Set up any other client on its own with amem setup <client> --apply" : ""}`);
+  if (refused.length) {
+    const reason = refused.every(row => installsNoHooks(c, row.target)) ? UNCHECKED_RECEIPT_REFUSED : UNCHECKED_SUITE_REFUSED;
+    // refusal-by-design: world-action Only the npm entry can install hooks or write the receipt; the message names its command for each host.
+    throw Error(`${reason} ${refused.map(row => row.next).join("; ")}${targets.length > 1 ? ". Set up any other client on its own with amem setup <client> --apply" : ""}`);
   }
 }
 
@@ -440,9 +448,9 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
       const files = c.paths[target], availableClient = available(c, target, options);
       const hooks = managed.entry && mode !== "undo" ? plannedHooks({ ...c, entry: managed.entry }, target) : [];
       const prepared = !c.executable && managed.entry && mode !== "undo" ? prepare(c, target, options, managed.entry) : undefined;
-      const unchecked = !!c.executable && mode !== "undo";
+      const unchecked = !!c.executable && mode !== "undo", hookless = unchecked && installsNoHooks(c, target);
       const hooksCurrent = !!c.executable && mode === "undo" || !!prepared && prepared.publish.every((after, i) => sameImage(after, prepared.expected[i]!));
-      const state = unchecked ? UNCHECKED_SUITE : !managed.entry ? UNVERIFIED_SUITE : mode === "undo" ? "agent-suite manages MCP and skills"
+      const state = hookless ? uncheckedReceipt(target) : unchecked ? UNCHECKED_SUITE : !managed.entry ? UNVERIFIED_SUITE : mode === "undo" ? "agent-suite manages MCP and skills"
         : hooksCurrent ? "current (agent-suite manages MCP and skills)" : "hook changes needed (agent-suite manages MCP and skills)";
       const receiptUpdate = !!prepared && !prepared.unchanged;
       if (receiptUpdate) pluginNotes.push(`${target}: apply records the suite-managed wiring in the setup receipt.`);
@@ -450,7 +458,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
         registration: null, lifecycle: mode === "undo" ? "restore setup-owned hooks" : lifecycle(target, hooks),
         hooks: hooksCurrent || unchecked ? [] : hooks,
         mcpChange: "unchanged" as const, commands: [], state, suiteManaged: { hooksCurrent, ...(receiptUpdate ? { receiptUpdate: true as const } : {}),
-          ...(unchecked ? { hooksChecked: false as const, next: suiteNpmCommand(managed.entry, target, mode, options) } : {}) } };
+          ...(unchecked ? { hooksChecked: false as const, ...(hookless ? { hookless: true as const } : {}), next: suiteNpmCommand(managed.entry, target, mode, options) } : {}) } };
     }
     const receipted = receipt(c, target, false), files = mode === "undo" && receipted ? receipted.changes.map(change => change.path) : c.paths[target];
     for (const file of files) read(file);
@@ -794,7 +802,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
         changes[0]!.after = hookDocument(changes[0]!.after, ["SessionStart"], () => start.command, start.timeout, () => previousStarts);
       }
       // Gemini's MCP entry and hooks share settings.json; one combined image is journaled.
-      if (target === "gemini" && c.geminiHook()) {
+      if (target === "gemini" && c.geminiHook() === true) {
         const hooks = plannedHooks(c, "gemini"), end = hooks.find(hook => hook.event === "SessionEnd")!, beforeAgent = hooks.find(hook => hook.event === "BeforeAgent")!;
         changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => end.command, end.timeout,
           () => [...oldLaunches.map(launch => `${launch} ingest gemini --hook-input --json`), ...strays]);
@@ -1209,7 +1217,7 @@ function setupResultText(result: SetupResult, s: Style, plan: SetupPlan, options
 /** Compatibility formatter for confirmation-style callers: the raw plan under `--json`, the readable plan otherwise. */
 export function setupConfirmationText(plan: SetupPlan, json: boolean, s: Style = PLAIN): string { return json ? JSON.stringify(plan, null, 2) : setupPlanText(plan, s); }
 
-export interface AgyRefreshRow { workspace: string; change: "update" | "unchanged" | "missing-workspace" | "refused"; reason?: string }
+export interface AgyRefreshRow { workspace: string; change: "update" | "unchanged" | "not-checked" | "missing-workspace" | "refused"; reason?: string }
 /**
  * #659: `amem setup agy --refresh [--apply]` previews, then refreshes, every applied Antigravity receipt in one run, each through the
  * same per-workspace plan and apply as `cd <workspace> && amem setup agy --apply`. Only receipted workspaces are touched; one
@@ -1231,7 +1239,15 @@ export function refreshAgyWorkspaces(mode: "preview" | "apply", options: SetupCo
         if (agent && !configuredPolicy(memoryHome(options.env ?? process.env), workspace).screenStandalone(JSON.parse(JSON.stringify(plan)))) throw Error("Memory operation unavailable or refused; no partial result is shown.");
         return plan;
       };
-      if (planned("preview").actions.every(action => action.mcpChange === "unchanged")) return { workspace, change: "unchanged" };
+      const preview = planned("preview");
+      // #1138: a release executable cannot check a suite-managed workspace, as `amem setup agy` says there; the others still refresh.
+      if (preview.actions[0]!.suiteManaged?.hooksChecked === false) {
+        // Only an apply plan's npm command carries --apply, and the workspace may have changed since the preview.
+        const live = (mode === "apply" ? planned("apply") : preview).actions[0]!.suiteManaged;
+        if (live?.hooksChecked !== false) throw Error("the workspace's MCP configuration changed during the refresh; run amem setup agy --refresh --apply again");
+        return { workspace, change: "not-checked", reason: `setup receipt not checked by this executable; in that directory run: ${live.next}` };
+      }
+      if (preview.actions.every(action => action.mcpChange === "unchanged")) return { workspace, change: "unchanged" };
       if (mode === "apply") applySetup(planned("apply"), context);
       return { workspace, change: "update" };
     } catch (error) { return { workspace, change: "refused", reason: singleLine((error as Error).message) }; }
@@ -1239,7 +1255,7 @@ export function refreshAgyWorkspaces(mode: "preview" | "apply", options: SetupCo
   return { workspaces, incomplete: listed.incomplete };
 }
 export function agyRefreshText(result: ReturnType<typeof refreshAgyWorkspaces>, mode: "preview" | "apply"): string {
-  const verb = (row: AgyRefreshRow) => row.change === "update" && mode === "preview" ? "would update" : row.change === "update" ? "updated" : row.change;
+  const verb = (row: AgyRefreshRow) => row.change === "update" && mode === "preview" ? "would update" : row.change === "update" ? "updated" : row.change === "not-checked" ? "not checked" : row.change;
   const lines = result.workspaces.map(row => `${verb(row)}: ${row.workspace}${row.reason ? ` (${row.reason})` : ""}`);
   if (!lines.length) lines.push("No Antigravity setup receipts found.");
   if (result.incomplete) lines.push("Some Antigravity setup receipts could not be listed safely; run amem setup agy --list.");

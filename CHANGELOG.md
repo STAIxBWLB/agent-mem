@@ -7,6 +7,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - Capture offload now advances the watermark through the published rows when a hook appends after manifest publication. The next preview starts with the new rows. Refs #1116.
+- `amem setup <client>` from the release executable gives the right reason when agent-suite manages a client that gets no setup hooks: OpenCode, Antigravity or a Gemini CLI below 0.67.0. It says the setup receipt was not checked, instead of hooks. The npm command and the `--apply` refusal, including `setup all --apply`, stay. Refs #1138.
+- `amem setup agy --refresh` from the release executable no longer calls an agent-suite managed workspace `unchanged`. It reports `not checked` with the npm command to run, and `not-checked` is a new `change` value in its `--json` output. With `--apply` it still refreshes the other workspaces and then exits 1. Refs #1138.
 
 ## 0.66.0
 
