@@ -242,7 +242,9 @@ export function vaultReportText(groups: readonly { project: string; candidates: 
   report.table([...(crossed ? ["Project"] : []), "ID", "Kind", "Title"], groups.flatMap(g => g.candidates.map(row =>
     [...(crossed ? [g.project] : []), shortId(row.id), row.kind, singleLine(row.title ?? "(untitled)")])), crossed ? 3 : 2);
   report.section("Next");
-  report.note(crossed ? "Open the candidate's source repository, then review it before recording it in your vault:" : "Review a candidate before recording it in your vault:");
+  report.note(crossed ? "From the note's own repository, read it and copy its full ID:" : "Read the note and copy its full ID:");
   report.next("amem show <id>");
+  report.note("To preserve it, preview it with vmem promote-from-amem. vmem is a separate, optional tool that amem does not install. You must supply the vault, the full ID, a domain, topic notes that already exist and a log project from the vault's registry.");
+  report.note("Steps: \"Preserve a note in a vault\" in docs/cli.md. This does not extend the lifetime of review candidates or capture rows.");
   return done(report, s);
 }

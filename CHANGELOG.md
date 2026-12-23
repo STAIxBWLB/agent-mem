@@ -15,6 +15,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - `amem setup agy --refresh` from the release executable no longer calls an agent-suite managed workspace `unchanged`. It reports `not checked` with the npm command to run, and `not-checked` is a new `change` value in its `--json` output. With `--apply` it still refreshes the other workspaces and then exits 1. Refs #1138.
 - A store read or write no longer fails with `person inspection required` when another process appends to the same segment while it is being opened. Replaced, truncated or rewritten segments are still refused. Refs #1172.
 
+### Changed
+
+- `amem vault-candidates` now names the next command, `vmem promote-from-amem`, and the values you must supply. The CLI reference has the full steps, where to find each value and what to do when one is refused. `--json` output is unchanged. Refs #1165.
+
 ## 0.66.0
 
 ### Added
