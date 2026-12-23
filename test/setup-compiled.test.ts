@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,7 +11,7 @@ import { realPath } from "../src/memory/platform.ts";
 import { readSetupDrift } from "../src/setup-drift.ts";
 import { compiledMcpLauncher, mcpLauncher, mcpRecord, putMcpRecord, type ConfigImage } from "../src/setup-owned.ts";
 import { resolveSetupPaths } from "../src/setup-paths.ts";
-import { applySetup, planSetup, runSetup, SETUP_TARGETS, type SetupContext, type SetupTarget } from "../src/setup.ts";
+import { applySetup, planSetup, refreshAgyWorkspaces, runSetup, SETUP_TARGETS, type SetupContext, type SetupTarget } from "../src/setup.ts";
 
 const roots: string[] = [];
 const bun = process.execPath;
@@ -330,10 +331,23 @@ test.each(["opencode", "agy", "gemini"] as const)("#1138 a suite-managed %s with
   expect(tree(f.root)).toEqual(before);
 });
 
-test("#1138 a Gemini CLI with hook support still reports its hooks as not checked", async () => {
-  const f = fixture(); suiteHost(f, ["gemini"]);
-  const action = (await withCompiled(f.executable, () => planSetup("gemini", "preview", f.options))).actions[0]!;
-  expect(action.state).toBe(NOT_CHECKED); expect(action.suiteManaged).not.toHaveProperty("hookless");
+test.each([["supported", "0.67.0"], ["unknown after a failed probe", null], ["unparseable", "gemini dev build"]] as const)("#1138 a Gemini CLI whose hook support is %s reports its hooks as not checked", async (_name, geminiVersion) => {
+  const f = fixture(), options = { ...f.options, geminiVersion }; suiteHost(f, ["gemini"]);
+  const action = (await withCompiled(f.executable, () => planSetup("gemini", "preview", options))).actions[0]!;
+  expect(action).toMatchObject({ state: NOT_CHECKED, hooks: [] }); expect(action.suiteManaged).not.toHaveProperty("hookless");
+  const before = tree(f.root), refusal = await message(() => withCompiled(f.executable, () => runSetup("gemini", "apply", options)));
+  expect(refusal).toStartWith("this amem executable cannot check or install hooks"); expect(tree(f.root)).toEqual(before);
+});
+
+test("#1138 a real Gemini version probe that fails is not reported as an old version", async () => {
+  const f = fixture(), { geminiVersion: _version, native: _native, ...options } = f.options; suiteHost(f, ["gemini"]);
+  const state = async (script: string) => {
+    put(join(f.bin, "gemini"), script, 0o700);
+    return (await withCompiled(f.executable, () => planSetup("gemini", "preview", options))).actions[0]!.state;
+  };
+  expect(await state("#!/bin/sh\necho 0.66.0\nexit 1\n")).toBe(NOT_CHECKED);
+  expect(await state("#!/bin/sh\necho 0.66.0\n")).toBe(receiptNotChecked("gemini"));
+  expect(await state("#!/bin/sh\necho 0.67.0\n")).toBe(NOT_CHECKED);
 });
 
 test("#1138 setup all --apply still refuses as a whole for a hookless host, and a hooked one keeps the hook reason", async () => {
@@ -379,4 +393,26 @@ test("#1138 setup agy --refresh agrees with setup agy about a suite-managed work
   expect(rows).toContainEqual({ workspace: other, change: "update" });
   expect(readFileSync(f.files.agy[0]!, "utf8")).toBe(config);
   expect(readFileSync(join(other, ".agents", "mcp_config.json"), "utf8")).toContain(f.executable);
+});
+
+test("#1138 setup agy --refresh --apply refuses a workspace that stops being suite-managed between its two plans", async () => {
+  const f = fixture(), file = f.files.agy[0]!, options = { ...f.options, entry: npmEntry }; suiteHost(f, []);
+  applySetup(planSetup("agy", "apply", options), options);
+  const direct = readFileSync(file, "utf8"); suiteRecord(f, "agy");
+  const open = fs.openSync; let opens = 0, swapAt = Infinity;
+  const spy = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof open>) => {
+    if (args[0] === file && ++opens === swapAt) { swapAt = Infinity; writeFileSync(file, direct); }
+    return open(...args);
+  }) as typeof open);
+  try {
+    await withCompiled(f.executable, () => {
+      // A preview refresh reads one plan, so the next open of this file belongs to the apply run's second plan.
+      expect(refreshAgyWorkspaces("preview", f.options).workspaces[0]!.change).toBe("not-checked");
+      swapAt = opens + 1; opens = 0;
+      expect(refreshAgyWorkspaces("apply", f.options).workspaces).toEqual([{ workspace: f.cwd, change: "refused",
+        reason: "the workspace's MCP configuration changed during the refresh; run amem setup agy --refresh --apply again" }]);
+      expect(swapAt).toBe(Infinity);
+    });
+  } finally { spy.mockRestore(); }
+  expect(readFileSync(file, "utf8")).toBe(direct);
 });

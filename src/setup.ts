@@ -170,10 +170,10 @@ function context(options: SetupContext, workspace?: WorkspaceBinding) {
     const roots = [resolve(tmpdir()), realPath(tmpdir())], entries = [resolve(entry), realPath(entry)];
     if (roots.some(root => entries.some(file => { const part = relative(root, file); return part !== ".." && !part.startsWith("../") && !isAbsolute(part); }))) throw Error("setup refuses a temporary package entry; install amem in a persistent location first");
   }
-  let geminiHook: boolean | undefined;
+  let geminiHook: boolean | "unknown" | undefined;
   return { env, home, paths, legacyPaths, redirects, bun, entry, executable, root: install, workspace, state: join(setupMemoryHome(env, home), "setup"),
-    /** Gemini CLI 0.67.0 gates both SessionEnd ingest and BeforeAgent context hooks; older versions get MCP only. Probed once, lazily. */
-    geminiHook(): boolean {
+    /** Gemini CLI 0.67.0 gates both SessionEnd ingest and BeforeAgent context hooks; older and unknown versions get MCP only. Probed once, lazily. */
+    geminiHook(): boolean | "unknown" {
       if (geminiHook === undefined) geminiHook = geminiHookSupported(options.geminiVersion !== undefined ? options.geminiVersion : options.native ? null : probeGeminiVersion(env));
       return geminiHook;
     } };
@@ -181,9 +181,10 @@ function context(options: SetupContext, workspace?: WorkspaceBinding) {
 /** #647: the SessionEnd hook budget. Gemini CLI hook timeouts are milliseconds; the hook never blocks session exit. */
 export const GEMINI_HOOK_TIMEOUT_MS = 3000;
 const GEMINI_HOOK_MIN = [0, 67, 0] as const;
-export function geminiHookSupported(version: string | null): boolean {
+/** "unknown" when the probe failed, timed out or printed no version: that is not evidence of an old version. */
+export function geminiHookSupported(version: string | null): boolean | "unknown" {
   const parts = version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
-  if (!parts) return false;
+  if (!parts) return "unknown";
   for (let i = 0; i < 3; i++) if (parts[i]! !== GEMINI_HOOK_MIN[i]) return parts[i]! > GEMINI_HOOK_MIN[i]!;
   return true;
 }
@@ -257,7 +258,7 @@ function assertOpencodeLayout(c: ReturnType<typeof context>, mode: SetupPlan["mo
   for (const name of ["opencode.jsonc", "config.json"]) if (read(join(dir, name)).bytes !== null) throw Error(`OpenCode setup supports one strict-JSON global opencode.json; ${name} beside it is merged too and is not supported`);
   if ([c.bun, c.entry].some(value => /\{(?:env|file):/.test(value))) throw Error("OpenCode substitutes {env:} and {file:} in configuration; setup cannot register this runtime exactly");
 }
-function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "qwen" ? ["qwen-session-start-v1"] : []), ...(target === "kimi" ? ["kimi-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1", "gemini-before-agent-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
+function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "qwen" ? ["qwen-session-start-v1"] : []), ...(target === "kimi" ? ["kimi-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() === true ? ["gemini-hook-v1", "gemini-before-agent-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
 function journal(c: ReturnType<typeof context>, target: SetupTarget): string { return join(c.state, target === "agy" ? `agy-${digest(c.workspace!.root)}.json` : `${target}.json`); }
 function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false, strict = false): Receipt | undefined {
   const raw = read(journal(c, target), JOURNAL_MAX); if (raw.bytes === null) return;
@@ -272,13 +273,14 @@ function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRunt
   }
   return value;
 }
-/** Setup installs no hooks for these hosts, from any amem install: OpenCode, Antigravity and a Gemini CLI below 0.67.0. */
+/** Setup installs no hooks for these hosts, from any amem install: OpenCode, Antigravity and a Gemini CLI known to be below 0.67.0. */
 function installsNoHooks(c: ReturnType<typeof context>, target: SetupTarget): boolean {
-  return target === "opencode" || target === "agy" || target === "gemini" && !c.geminiHook();
+  return target === "opencode" || target === "agy" || target === "gemini" && c.geminiHook() === false;
 }
 function plannedHooks(c: ReturnType<typeof context>, target: SetupTarget): PlannedHook[] {
   if (c.executable || installsNoHooks(c, target)) return [];
   if (target === "gemini") {
+    if (c.geminiHook() !== true) return [];
     const launch = `${quote(c.bun)} --smol ${quote(c.entry)}`;
     return [
       { event: "SessionEnd", command: `${launch} ingest gemini --hook-input --json`, timeout: GEMINI_HOOK_TIMEOUT_MS },
@@ -800,7 +802,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
         changes[0]!.after = hookDocument(changes[0]!.after, ["SessionStart"], () => start.command, start.timeout, () => previousStarts);
       }
       // Gemini's MCP entry and hooks share settings.json; one combined image is journaled.
-      if (target === "gemini" && c.geminiHook()) {
+      if (target === "gemini" && c.geminiHook() === true) {
         const hooks = plannedHooks(c, "gemini"), end = hooks.find(hook => hook.event === "SessionEnd")!, beforeAgent = hooks.find(hook => hook.event === "BeforeAgent")!;
         changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => end.command, end.timeout,
           () => [...oldLaunches.map(launch => `${launch} ingest gemini --hook-input --json`), ...strays]);
@@ -1239,8 +1241,12 @@ export function refreshAgyWorkspaces(mode: "preview" | "apply", options: SetupCo
       };
       const preview = planned("preview");
       // #1138: a release executable cannot check a suite-managed workspace, as `amem setup agy` says there; the others still refresh.
-      if (preview.actions[0]!.suiteManaged?.hooksChecked === false)
-        return { workspace, change: "not-checked", reason: `setup receipt not checked by this executable; in that directory run: ${planned(mode).actions[0]!.suiteManaged!.next}` };
+      if (preview.actions[0]!.suiteManaged?.hooksChecked === false) {
+        // Only an apply plan's npm command carries --apply, and the workspace may have changed since the preview.
+        const live = (mode === "apply" ? planned("apply") : preview).actions[0]!.suiteManaged;
+        if (live?.hooksChecked !== false) throw Error("the workspace's MCP configuration changed during the refresh; run amem setup agy --refresh --apply again");
+        return { workspace, change: "not-checked", reason: `setup receipt not checked by this executable; in that directory run: ${live.next}` };
+      }
       if (preview.actions.every(action => action.mcpChange === "unchanged")) return { workspace, change: "unchanged" };
       if (mode === "apply") applySetup(planned("apply"), context);
       return { workspace, change: "update" };
