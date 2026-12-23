@@ -172,6 +172,38 @@ test("the parent rejects oversized results and caps backoff at the configured li
   } finally { await cache.close(); }
 });
 
+test.each([
+  { before: 900000, after: 30000, delay: 30000 },
+  { before: 30000, after: 900000, delay: 32000 },
+])("pending inbox backoff follows the new $after ms cap from the failure time", async ({ before, after, delay }) => {
+  const { base, set } = fixture();
+  set({ "ui.inbox.max_backoff_ms": before });
+  let now = 0, starts = 0;
+  const cache = new InboxCache(base, { now: () => now, runner: () => {
+    starts++;
+    now += 5000;
+    throw Error("worker failed");
+  } });
+  try {
+    // The sixth failure requests 32 seconds, longer than the minimum start interval.
+    for (let i = 0; i < 6; i++) {
+      now = i * 30000;
+      await cache.snapshot();
+    }
+    expect(starts).toBe(6);
+    const failedAt = now;
+    now += 10000;
+    set({ "ui.inbox.max_backoff_ms": after });
+    await cache.snapshot();
+    now = failedAt + delay - 1;
+    await cache.snapshot();
+    expect(starts).toBe(6);
+    now++;
+    await cache.snapshot();
+    expect(starts).toBe(7);
+  } finally { await cache.close(); }
+});
+
 test.each([1000, 5000])("undo and prune keep the original %i ms window", async windowMs => {
   const { root, base, project, set } = fixture(), oldHome = process.env.AMEM_HOME;
   const now = Date.now(), store = new MemoryStore({ memoryDir: base, now: () => now - 10000 });

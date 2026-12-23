@@ -115,7 +115,7 @@ export class InboxCache {
   private cache?: InboxJobResult; private capacity?: CapacityMemo; private observed?: InboxSources;
   private task?: InboxJob; private blockedTask?: InboxJob; private blockedGroup?: number; private request?: Promise<InboxSnapshot>;
   private generation = 0; private closed = false; private pending = true; private stale = false;
-  private failureCount = 0; private retryAt = 0; private lastStart?: number; private lastDuration = 0;
+  private failureCount = 0; private failedAt?: number; private lastStart?: number; private lastDuration = 0;
   private error?: "failure" | "cleanup" | "runtime"; private errorDetail?: string;
   private generatedAt?: string; private policy?: string; private capacityAt?: string; private overflowAt?: string;
   private state = ""; private stateAt = 0;
@@ -139,7 +139,11 @@ export class InboxCache {
     if (change.capacity) this.capacity = undefined;
   }
   private allowed(): boolean {
-    return this.clock() >= Math.max(this.retryAt, this.lastStart === undefined ? 0 : this.lastStart + Math.max(this.limits.minStartMs, this.lastDuration));
+    // Apply the current cap without restarting the wait on a settings edit.
+    const retryAt = this.failedAt === undefined ? 0
+      : this.failedAt + Math.min(this.limits.maxBackoffMs, 1000 * 2 ** (this.failureCount - 1));
+    const nextStart = this.lastStart === undefined ? 0 : this.lastStart + Math.max(this.limits.minStartMs, this.lastDuration);
+    return this.clock() >= Math.max(retryAt, nextStart);
   }
   private recover(): void {
     if (!this.blockedTask) return;
@@ -150,7 +154,7 @@ export class InboxCache {
   private failed(error: unknown, job?: InboxJob): void {
     if (error instanceof InboxChangedError) { this.pending = true; return; }
     this.failureCount = Math.min(20, this.failureCount + 1);
-    this.retryAt = this.clock() + Math.min(this.limits.maxBackoffMs, 1000 * 2 ** Math.min(19, this.failureCount - 1));
+    this.failedAt = this.clock();
     this.pending = true; this.error = error instanceof InboxRuntimeError ? "runtime" : error instanceof InboxCleanupError ? "cleanup" : "failure";
     if (error instanceof InboxCleanupError && job && error.group !== undefined) { this.blockedTask = job; this.blockedGroup = error.group; }
     if (error instanceof InboxRuntimeError) { this.cache = undefined; this.errorDetail = error.message; }
@@ -160,6 +164,7 @@ export class InboxCache {
   private refresh(): void {
     if (this.closed || this.task || this.blockedTask || !this.pending || !this.allowed()) return;
     const generation = this.generation, started = this.clock(), limits = this.limits; this.lastStart = started; this.pending = false; this.error = undefined; this.errorDetail = undefined;
+    this.failedAt = undefined;
     let job: InboxJob;
     try { job = this.runner(this.base, this.capacity, limits); } catch (error) { this.lastDuration = Math.max(0, this.clock() - started); this.failed(error); return; }
     this.task = job;
@@ -177,7 +182,7 @@ export class InboxCache {
       const overflow = this.cache.computation.items.find(item => item.id === "inbox:more");
       if (overflow) { this.overflowAt ??= overflow.at; overflow.at = this.overflowAt; } else this.overflowAt = undefined;
       this.policy = revision; this.generatedAt = new Date(this.now()).toISOString(); this.stale = false; this.pending = false;
-      this.failureCount = 0; this.retryAt = 0; this.error = undefined; this.errorDetail = undefined;
+      this.failureCount = 0; this.error = undefined; this.errorDetail = undefined;
     }).catch(error => this.failed(error, job)).finally(() => {
       this.lastDuration = Math.max(0, this.clock() - started); if (this.task === job) this.task = undefined;
       // No timer or completion callback spawns another process. A later snapshot services one pending rerun.
