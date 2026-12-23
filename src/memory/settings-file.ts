@@ -193,7 +193,8 @@ export function unknownSettings(values: ReadonlyMap<string, number>): ReadonlyMa
 export function ignoredSettingsWarning(maps: readonly ReadonlyMap<string, number>[], includeNames = false): string | undefined {
   const keys = maps.flatMap(values => [...unknownSettings(values).keys()]);
   if (!keys.length) return undefined;
-  const names = includeNames ? ": " + keys.map(key => JSON.stringify(key)).join(", ") : "";
+  // Match singleLine without pulling the CLI renderer into the hook reader.
+  const names = includeNames ? ": " + keys.map(key => JSON.stringify(key).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")).join(", ") : "";
   return `Ignored ${keys.length} unknown settings.json ${keys.length === 1 ? "key" : "keys"}${names}. Check spelling or upgrade amem.`;
 }
 

@@ -6,7 +6,7 @@ The machine's memory home contains `amem.config.json`. A repository's `.amem/con
 
 Run `amem config show` for effective values, sources, ranges and fixed limits. The machine file is `settings.json` in the memory home. It contains a JSON object with one numeric value per supported key. A repository can lower only repository-narrow keys in `.amem/settings.json`.
 
-If this version does not recognize a key, it ignores that entry and applies the other settings. Check the spelling before relying on the setting. A save preserves unknown keys and their JSON values. You can only set a key this version knows. Invalid JSON, a non-object, an unreadable file, a known key outside its range or repository scope, and incompatible values still invalidate the file.
+If this version does not recognize a key, it ignores that entry and applies the other settings. Check the spelling before relying on the setting. A save preserves unknown keys and their JSON values. Numbers beyond double precision are rounded on save. You can only set a key this version knows. Invalid JSON, a non-object, an unreadable file, a known key outside its range or repository scope, and incompatible values still invalidate the file.
 
 `amem config show` (including `--json`) and the `config set` preview report ignored keys from the memory home and current repository. `amem doctor`, `amem status` and the console Settings panel report only the home file. Personal CLI output names the keys. Agent-marked output, MCP text and the console can show only a count. Hooks and ingest stay silent.
 

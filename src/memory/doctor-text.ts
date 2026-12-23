@@ -218,6 +218,6 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   });
   stateRows(out, rows, s);
   if (count("skipped")) { out.line(""); out.note(`${count("skipped")} skipped: nothing to check here`); }
-  out.summary({ warnings: count("attention"), unknown: count("unavailable"), ok: count("ok") });
+  out.summary({ warnings: count("attention") + (report.settingsWarning ? 1 : 0), unknown: count("unavailable"), ok: count("ok") });
   return out.render(s.color).join("\n");
 }

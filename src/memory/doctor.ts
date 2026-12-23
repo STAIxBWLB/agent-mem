@@ -840,6 +840,6 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);
   const settingsWarning = ignoredSettingsWarning([settings.values], options.includeSettingNames);
-  return { schema: DOCTOR_SCHEMA, ...(settingsWarning && { settingsWarning }), status: worst(Object.values(sections).map(section => section.status)),
+  return { schema: DOCTOR_SCHEMA, ...(settingsWarning && { settingsWarning }), status: settingsWarning ? "attention" : worst(Object.values(sections).map(section => section.status)),
     ...(peerPurge ? { peerPurge: { ...peerPurge, ...(peerPurge.status === "pending" ? { next: [PEER_PURGE_NEXT, REBIND_PURGE_NEXT] } : peerPurge.status === "advertised" ? { next: ["Run amem purge remote --peer --out <file> to verify the advertised announcement."] } : {}) } } : {}), home: { path: options.home, source: options.homeSource }, project: options.project, sections };
 }

@@ -188,12 +188,15 @@ test("D14 refuses a write that would exceed the reader limit without replacing t
 
 test("D14 CLI warnings name ignored keys only for people and only on reporting commands", async () => {
   await withHome(async (base, cli) => {
-    writeFileSync(settingsPath(base), JSON.stringify({ "private-key\nline": "private-value", "decay.days": 40 }));
+    // C1 CSI, DEL, right-to-left override and pop directional formatting.
+    const controls = "‮‬";
+    writeFileSync(settingsPath(base), JSON.stringify({ ["private-key\nline" + controls]: "private-value", "decay.days": 40 }));
     for (const args of [["config", "show"], ["config", "set", "decay.days", "60"], ["status"], ["doctor"]]) {
       for (const flags of [[], ["--json"]]) {
         const text = await cli(...args, ...flags);
         expect(text).toContain("private-key");
         expect(text).not.toContain("private-key\nline");
+        for (const control of controls) expect(text.includes(control)).toBe(false);
         expect(text).not.toContain("private-value");
         expect(text).not.toContain("commands that need the settings refuse");
         const marked = await runCli([...args, ...flags], { cwd: base, env: { AGENTHUB_PEER_ID: "fixture", AMEM_HOME: base } });
@@ -205,5 +208,24 @@ test("D14 CLI warnings name ignored keys only for people and only on reporting c
     expect(await cli("list", "--json")).not.toContain("private-key");
     expect(await cli("config", "set", "ui.undo_ms", "5000")).toContain("0.66.0");
     expect(await cli("config", "set", "decay.days", "60")).not.toContain("0.66.0");
+  });
+});
+
+test("D14 ignored settings count as a doctor warning without changing section states or exit code", async () => {
+  await withHome(async base => {
+    const exits: number[] = [];
+    const doctor = (...flags: string[]) => runCli(["doctor", ...flags], {
+      cwd: base, env: { HOME: base, AMEM_HOME: base }, stdinTTY: false, onExitCode: code => exits.push(code),
+    });
+    const states = (report: { sections: Record<string, { status: string }> }) =>
+      Object.entries(report.sections).map(([key, section]) => [key, section.status]);
+    const before = JSON.parse(await doctor("--json"));
+    expect(before.status).not.toBe("attention");
+    writeFileSync(settingsPath(base), '{"future":1,"other":2}');
+    const after = JSON.parse(await doctor("--json"));
+    expect(after.status).toBe("attention");
+    expect(states(after)).toEqual(states(before));
+    expect((await doctor()).trimEnd().split("\n").at(-1)).toContain("1 warning");
+    expect(exits).toEqual([]);
   });
 });
