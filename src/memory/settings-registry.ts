@@ -32,6 +32,7 @@ import { MUTATION_BUSY_TIMEOUT_MS } from "./mutation.ts";
 import { MAX_CONFIG_BYTES } from "./config.ts";
 import { HOOK_CONTEXT_BYTES, HOOK_INPUT_BYTES, HOOK_OUTPUT_BYTES } from "../hook-contract.ts";
 import { HANDLER_MS } from "../hooks.ts";
+import { UI_INBOX_MAX_ITEMS, UI_INBOX_MAX_BYTES, UI_INBOX_WORK_MS, UI_INBOX_MIN_START_MS, UI_INBOX_MAX_BACKOFF_MS, UI_UNDO_MS, UI_PLAN_MS, MCP_MAX_SESSIONS, SKILLS_MAX_FILES, SKILLS_MAX_FILE_BYTES } from "./settings-ui-defaults.ts";
 
 export type SettingScope = "machine" | "repository-narrow" | "store-wide";
 export type SettingGroup = "A" | "B";
@@ -78,6 +79,16 @@ export const CLI_DEFAULTS = {
 } as const;
 
 export const SETTINGS: readonly SettingDef[] = [
+  a("ui.inbox.max_items", "ui", "count", UI_INBOX_MAX_ITEMS, 1, 50, ["settings-ui-defaults.ts:UI_INBOX_MAX_ITEMS"]),
+  a("ui.inbox.max_bytes", "ui", "bytes", UI_INBOX_MAX_BYTES, 4_096, 65_536, ["settings-ui-defaults.ts:UI_INBOX_MAX_BYTES"]),
+  a("ui.inbox.work_ms", "ui", "ms", UI_INBOX_WORK_MS, 1_000, 30_000, ["settings-ui-defaults.ts:UI_INBOX_WORK_MS"]),
+  a("ui.inbox.min_start_ms", "ui", "ms", UI_INBOX_MIN_START_MS, 30_000, 300_000, ["settings-ui-defaults.ts:UI_INBOX_MIN_START_MS"]),
+  a("ui.inbox.max_backoff_ms", "ui", "ms", UI_INBOX_MAX_BACKOFF_MS, 30_000, 900_000, ["settings-ui-defaults.ts:UI_INBOX_MAX_BACKOFF_MS"]),
+  a("ui.undo_ms", "ui", "ms", UI_UNDO_MS, 1_000, 60_000, ["settings-ui-defaults.ts:UI_UNDO_MS"]),
+  a("ui.plan_ms", "ui", "ms", UI_PLAN_MS, 1_000, 120_000, ["settings-ui-defaults.ts:UI_PLAN_MS"]),
+  a("mcp.max_sessions", "mcp", "count", MCP_MAX_SESSIONS, 1, 64, ["settings-ui-defaults.ts:MCP_MAX_SESSIONS"]),
+  a("skills.max_files", "skills", "count", SKILLS_MAX_FILES, 1, 256, ["settings-ui-defaults.ts:SKILLS_MAX_FILES"]),
+  a("skills.max_file_bytes", "skills", "bytes", SKILLS_MAX_FILE_BYTES, 1_024, 1_048_576, ["settings-ui-defaults.ts:SKILLS_MAX_FILE_BYTES"]),
   // Per-run defaults. A missing socket timer is distinct from a zero millisecond timer.
   a("mcp.idle_exit_ms", "cli", "ms", CLI_DEFAULTS["mcp.idle_exit_ms"], 0, 2_147_483_647, ["settings-registry.ts:CLI_DEFAULTS"]),
   a("capacity.disk_share", "cli", "ratio", DEFAULT_DISK_SHARE, Number.MIN_VALUE, 1, ["capacity-bounds.ts:DEFAULT_DISK_SHARE"]),

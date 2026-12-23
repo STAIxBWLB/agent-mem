@@ -3,8 +3,9 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSy
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalPath, realPath } from "./memory/platform.ts";
-import { memoryHome } from "./memory/home.ts";
-import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
+import { machineSettings } from "./memory/settings-file.ts";
+import { SKILLS_MAX_FILES, SKILLS_MAX_FILE_BYTES } from "./memory/settings-ui-defaults.ts";
+import { resolveSetupPaths, setupMemoryHome, type SetupEnvironment } from "./setup-paths.ts";
 import type { SetupTarget } from "./setup.ts";
 
 export const SKILL_NAMES = ["amem-status", "amem-recall", "amem-remember", "amem-review", "amem-ops"] as const;
@@ -14,8 +15,9 @@ type RootBinding = { root: string; linkedFrom?: string };
 type Marker = { tool: "amem"; version: string; sha256: string };
 type Tree = Map<string, Buffer>;
 const markerName = ".amem-skill.json";
-// ponytail: Limit each skill to 256 files and 1 MiB per file; make these configurable if larger packaged skills are needed.
-const maxFiles = 256, maxBytes = 1024 * 1024;
+// Keep ownership and recovery checks independent of stricter limits on new package input.
+type SkillLimits = { maxFiles: number; maxFileBytes: number };
+const protocolLimits: SkillLimits = { maxFiles: 256, maxFileBytes: 1024 * 1024 };
 const defaultRoot = fileURLToPath(new URL("..", import.meta.url));
 
 export function skillRoot(target: SetupTarget, env: SetupEnvironment, givenHome?: string): string | undefined {
@@ -26,7 +28,7 @@ export function skillRoot(target: SetupTarget, env: SetupEnvironment, givenHome?
 }
 function exists(path: string): boolean { try { lstatSync(path); return true; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; } }
 class SkillTreeError extends Error {}
-function tree(root: string, skipMarker = false): Tree {
+function tree(root: string, skipMarker = false, limits = protocolLimits): Tree {
   const result: Tree = new Map();
   function visit(dir: string, prefix: string): void {
     const stat = lstatSync(dir);
@@ -39,10 +41,10 @@ function tree(root: string, skipMarker = false): Tree {
       if (st.isSymbolicLink()) throw new SkillTreeError(`symlink refused: ${rel}`);
       if (st.isDirectory()) visit(path, rel);
       else if (st.isFile()) {
-        if (st.size > maxBytes) throw new SkillTreeError(`skill file size limit ${maxBytes} bytes exceeded: ${rel}`);
-        if (result.size >= maxFiles) throw new SkillTreeError(`skill file count limit ${maxFiles} exceeded: ${rel}`);
+        if (st.size > limits.maxFileBytes) throw new SkillTreeError(`skill file size limit ${limits.maxFileBytes} bytes exceeded: ${rel}`);
+        if (result.size >= limits.maxFiles) throw new SkillTreeError(`skill file count limit ${limits.maxFiles} exceeded: ${rel}`);
         const data = readFileSync(path);
-        if (data.length > maxBytes) throw new SkillTreeError(`skill file size limit ${maxBytes} bytes exceeded: ${rel}`);
+        if (data.length > limits.maxFileBytes) throw new SkillTreeError(`skill file size limit ${limits.maxFileBytes} bytes exceeded: ${rel}`);
         result.set(rel, data);
       } else throw new SkillTreeError(`non-regular file refused: ${rel}`);
     }
@@ -84,15 +86,18 @@ function matches(dir: string, expected: Marker): boolean {
   const current = owned(dir);
   return !!current && current.sha256 === expected.sha256 && current.version === expected.version;
 }
-function packageTree(packageRoot: string, name: string): Tree {
+function packageTree(packageRoot: string, name: string, limits: SkillLimits): Tree {
   safeInput(join(packageRoot, "skills", name));
   safeInput(join(packageRoot, "skills", "_shared", "amem-adapter.md"));
-  const files = tree(join(packageRoot, "skills", name));
+  const files = tree(join(packageRoot, "skills", name), false, limits);
   if (files.has(markerName)) throw new Error("reserved packaged file");
   const adapter = join(packageRoot, "skills", "_shared", "amem-adapter.md"), st = lstatSync(adapter);
   const packaged = files.get("references/amem-adapter.md");
-  if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes || (!packaged && files.size >= maxFiles)) throw new Error("invalid adapter");
+  if (!st.isFile() || st.isSymbolicLink()) throw new Error("invalid adapter");
+  if (!packaged && files.size >= limits.maxFiles) throw new SkillTreeError(`skill file count limit ${limits.maxFiles} exceeded: references/amem-adapter.md`);
+  if (st.size > limits.maxFileBytes) throw new SkillTreeError(`skill file size limit ${limits.maxFileBytes} bytes exceeded: references/amem-adapter.md`);
   const shared = readFileSync(adapter);
+  if (shared.length > limits.maxFileBytes) throw new SkillTreeError(`skill file size limit ${limits.maxFileBytes} bytes exceeded: references/amem-adapter.md`);
   // #709: each packaged skill ships its own copy so a directly linked skill is self-contained; it must equal _shared.
   if (packaged && !packaged.equals(shared))
     // refusal-by-design: world-action reinstalling the npm package restores the packaged skill files
@@ -120,7 +125,7 @@ function safeRoot(root: string, packageRoot: string, env: SetupEnvironment): Roo
     try { physical = realPath(absolute); }
     catch { throw new Error(`Skill root link ${absolute} targets ${target}, which is unavailable; repair the link and retry`); }
     if (!lstatSync(physical).isDirectory()) throw new Error(`Skill root link ${absolute} targets ${physical}, which is not a directory; choose a directory and retry`);
-    const home = canonicalPath(memoryHome(env)), source = canonicalPath(join(packageRoot, "skills"));
+    const home = setupMemoryHome(env), source = canonicalPath(join(packageRoot, "skills"));
     if (within(physical, home) || within(physical, source)) throw new Error(`Skill root link ${absolute} targets ${physical}, inside the memory home or package skills; choose another directory and retry`);
     return { root: physical, linkedFrom: absolute };
   }
@@ -158,6 +163,14 @@ export function installSkills(root: string, mode: "preview" | "apply" | "undo" |
     if (!st.isDirectory() || st.isSymbolicLink() || identity && (st.dev !== identity.dev || st.ino !== identity.ino)) throw new Error(`Skill root ${root} changed; inspect it and rerun ${retryCommand}`);
   };
   let version = packageVersion;
+  let limits = protocolLimits;
+  if (!rootError && (mode === "preview" || mode === "apply")) try {
+    const setting = machineSettings(setupMemoryHome(env));
+    limits = {
+      maxFiles: Math.min(protocolLimits.maxFiles, setting("skills.max_files", SKILLS_MAX_FILES)),
+      maxFileBytes: Math.min(protocolLimits.maxFileBytes, setting("skills.max_file_bytes", SKILLS_MAX_FILE_BYTES)),
+    };
+  } catch (e) { rootError = `${message(e)}; fix the memory settings and rerun ${retryCommand}`; }
   if (mode !== "undo" && mode !== "undo-preview" && version === undefined) { try { version = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version; if (typeof version !== "string") throw new Error("invalid version"); } catch (e) { rootError = `${message(e)}; check the package and rerun ${retryCommand}`; } }
   for (const name of SKILL_NAMES) {
     const path = join(root, name);
@@ -194,7 +207,7 @@ export function installSkills(root: string, mode: "preview" | "apply" | "undo" |
         if (!matches(backup, old)) { renameSync(backup, path); action("modified", "Skill changed before removal"); continue; }
         rmSync(backup, { recursive: true }); action("remove"); continue;
       }
-      const files = packageTree(packageRoot, name), expected = digest(files);
+      const files = packageTree(packageRoot, name, limits), expected = digest(files);
       if (old && old.sha256 === expected && old.version === version) { action("unchanged"); continue; }
       if (mode === "preview") { action(old ? "replace" : "install"); continue; }
       if (exists(root)) checkRoot();

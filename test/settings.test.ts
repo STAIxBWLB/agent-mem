@@ -34,6 +34,32 @@ test("registry: every key is unique, ranged, and its built-in default lies in ra
   expect(SETTINGS.some(s => s.key.startsWith("note."))).toBe(false);
 });
 
+test("console, listener and skill settings validate both ends of their machine ranges", () => {
+  const base = temp();
+  for (const [key, value, min, max] of [
+    ["ui.inbox.max_items", 50, 1, 50],
+    ["ui.inbox.max_bytes", 65536, 4096, 65536],
+    ["ui.inbox.work_ms", 30000, 1000, 30000],
+    ["ui.inbox.min_start_ms", 30000, 30000, 300000],
+    ["ui.inbox.max_backoff_ms", 300000, 30000, 900000],
+    ["ui.undo_ms", 60000, 1000, 60000],
+    ["ui.plan_ms", 120000, 1000, 120000],
+    ["mcp.max_sessions", 64, 1, 64],
+    ["skills.max_files", 256, 1, 256],
+    ["skills.max_file_bytes", 1048576, 1024, 1048576],
+  ] as const) {
+    expect(SETTINGS.find(def => def.key === key)).toMatchObject({ default: value, min, max, integer: true, scope: "machine" });
+    for (const limit of [min, max]) {
+      settings(base, { [key]: limit });
+      expect(resolveSetting(key, { base })).toEqual({ value: limit, source: "home" });
+    }
+    for (const invalid of [min - 1, max + 1, min + 0.5]) {
+      settings(base, { [key]: invalid });
+      expect(refusal(() => loadSettings(base)).message).toContain(key);
+    }
+  }
+});
+
 test("resolver: built-in, then the settings file, each with its source", () => {
   const base = temp();
   expect(resolveSetting("decay.days", { base })).toEqual({ value: 90, source: "built-in" });

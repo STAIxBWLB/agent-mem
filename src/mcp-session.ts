@@ -4,8 +4,9 @@ import { userInfo } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { MemoryConfigError } from "./memory/config.ts";
-import { MemorySettingsError } from "./memory/settings-file.ts";
-import { resolveMemoryHome } from "./memory/home.ts";
+import { machineSettings, MemorySettingsError } from "./memory/settings-file.ts";
+import { MCP_MAX_SESSIONS } from "./memory/settings-ui-defaults.ts";
+import { memoryHome, resolveMemoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { withMemorySessionPlatform } from "./memory/platform.ts";
 import { PlacementRealmRefusal } from "./memory/shard.ts";
@@ -34,7 +35,6 @@ function bindMcpSession(context: Pick<SessionContext, "cwd" | "env">) {
 }
 
 type Session = { context: SessionContext; bound: ReturnType<typeof bindMcpSession>; memory: MemoryMcp; busy: number; lastUsed: number };
-const maxSessions = 64;
 class SessionCapacityError extends Error {}
 function use<T>(session: Session, work: () => T | Promise<T>): Promise<T> {
   session.busy++;
@@ -99,6 +99,9 @@ export async function stdioMcpSessionOptions(
 export function mcpSessionOptions(options: {
   version: string; skills: boolean; preload(): Promise<unknown>; storeIdleMs?: number;
 }): ContextualMcpOptions {
+  // The listener owns admission. A connecting client's AMEM_HOME cannot change its capacity.
+  const setting = machineSettings(memoryHome());
+  const maxSessions = setting("mcp.max_sessions", MCP_MAX_SESSIONS);
   const idleMs = options.storeIdleMs ?? 60_000;
   const byContext = new WeakMap<SessionContext, Session>();
   const active = new Set<Session>();

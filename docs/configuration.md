@@ -14,6 +14,27 @@ Each command, and each console action, reads `settings.json` once, when it first
 
 The limit keys are `list.limit`, `search.limit`, `usage.limit`, `vault_candidates.limit`, `review.targets_limit`, `review.list_limit`, `import.claude_mem_limit` and `project.export_page_limit`. Omit a key to keep the handler's existing default, including the MCP default for marked reads. Read-only project export uses the page default only for paged requests. The group C whole-export safety bound (`READ_ONLY_PROJECT_EXPORT_MAX_ROWS`, 20,000 rows) also caps the page size.
 
+## Console, MCP sessions and skills
+
+These machine settings take whole numbers. The console gives each inbox job its result limits and discards cached rows when the limits change. An invalid settings file restores the built-in inbox limits so the console can show the settings alert. Worker cleanup deadlines stay fixed. Existing undo and prune confirmations keep their original expiry.
+
+| Setting | Default | Range | Effect |
+| --- | ---: | --- | --- |
+| `ui.inbox.max_items` | 50 | 1 to 50 | Rows per inbox result, including the overflow hint |
+| `ui.inbox.max_bytes` | 65536 | 4096 to 65536 | Bytes per inbox result, including 512 reserved bytes |
+| `ui.inbox.work_ms` | 30000 | 1000 to 30000 | Worker time budget in milliseconds, excluding cleanup |
+| `ui.inbox.min_start_ms` | 30000 | 30000 to 300000 | Minimum milliseconds between worker starts |
+| `ui.inbox.max_backoff_ms` | 300000 | 30000 to 900000 | Maximum failure backoff in milliseconds |
+| `ui.undo_ms` | 60000 | 1000 to 60000 | Milliseconds to undo a new reversible review action |
+| `ui.plan_ms` | 120000 | 1000 to 120000 | Milliseconds to confirm a new prune preview |
+| `mcp.max_sessions` | 64 | 1 to 64 | Concurrent sessions per MCP listener |
+| `skills.max_files` | 256 | 1 to 256 | Files per packaged skill, including the adapter |
+| `skills.max_file_bytes` | 1048576 | 1024 to 1048576 | Bytes per packaged skill file |
+
+The MCP listener reads its session limit from its own memory home at startup. Restart it to apply a new limit. At capacity it refuses new sessions and continues serving existing ones.
+
+Skill limits apply to package input during setup preview, installation and export. Lowering them leaves ownership checks and removal of previously installed skills unchanged.
+
 ## Import and ingest limits
 
 Each operation reads the machine settings once. Set whole numbers in the memory home's `settings.json`. For example, `amem config set ingest.max_records 500` previews a lower per-call limit. Run the confirmation command from the preview to apply it.

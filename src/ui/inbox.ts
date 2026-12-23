@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync } from "node:fs";
 import { join, relative } from "node:path";
 import { withPendingCandidates, type Candidate, type CandidateInput } from "../memory/candidates.ts";
-import { MemorySettingsError } from "../memory/settings-file.ts";
+import { MemorySettingsError, SETTING_BOUNDS, builtInSettings, machineSettings, type SettingReader } from "../memory/settings-file.ts";
+import { UI_INBOX_MAX_ITEMS, UI_INBOX_MAX_BYTES, UI_INBOX_WORK_MS, UI_INBOX_MIN_START_MS, UI_INBOX_MAX_BACKOFF_MS } from "../memory/settings-ui-defaults.ts";
 import { capacityReport } from "../memory/capacity.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead } from "../memory/curated-read.ts";
@@ -33,7 +34,36 @@ export function inboxPolicyDefaults(): InboxDefaults {
 export function inboxPolicyVersion(base: string): string {
   return createHash("sha256").update(JSON.stringify({ options: configuredPolicyOptions(base), defaults: inboxPolicyDefaults() })).digest("hex");
 }
-export const INBOX_MAX_ITEMS = 50, INBOX_MAX_BYTES = 64 * 1024;
+export { UI_INBOX_MAX_ITEMS as INBOX_MAX_ITEMS, UI_INBOX_MAX_BYTES as INBOX_MAX_BYTES } from "../memory/settings-ui-defaults.ts";
+export interface InboxBounds { maxItems: number; maxBytes: number }
+export interface InboxLimits extends InboxBounds { workMs: number; minStartMs: number; maxBackoffMs: number }
+
+function readLimits(setting: SettingReader): InboxLimits {
+  return {
+    maxItems: setting("ui.inbox.max_items", UI_INBOX_MAX_ITEMS),
+    maxBytes: setting("ui.inbox.max_bytes", UI_INBOX_MAX_BYTES),
+    workMs: setting("ui.inbox.work_ms", UI_INBOX_WORK_MS),
+    minStartMs: setting("ui.inbox.min_start_ms", UI_INBOX_MIN_START_MS),
+    maxBackoffMs: setting("ui.inbox.max_backoff_ms", UI_INBOX_MAX_BACKOFF_MS),
+  };
+}
+const defaultLimits = readLimits(builtInSettings);
+export function inboxLimits(base: string): InboxLimits {
+  try { return readLimits(machineSettings(base)); }
+  catch (error) {
+    // D11: keep the settings alert visible even when its own limits cannot be read.
+    if (!(error instanceof MemorySettingsError)) throw error;
+    return { ...defaultLimits };
+  }
+}
+
+export function validInboxBounds(value: unknown): value is InboxBounds {
+  if (!value || typeof value !== "object") return false;
+  const { maxItems, maxBytes } = value as Partial<InboxBounds>;
+  const items = SETTING_BOUNDS["ui.inbox.max_items"]!, bytes = SETTING_BOUNDS["ui.inbox.max_bytes"]!;
+  return typeof maxItems === "number" && Number.isSafeInteger(maxItems) && maxItems >= items.min && maxItems <= items.max
+    && typeof maxBytes === "number" && Number.isSafeInteger(maxBytes) && maxBytes >= bytes.min && maxBytes <= bytes.max;
+}
 export const CAPACITY_CACHE_MS = 5 * 60_000;
 const oneLine = (text: string, max = 120) => { const flat = text.replace(/\s+/g, " ").trim(); return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat; };
 export function candidateText(input: CandidateInput): string {
@@ -70,12 +100,12 @@ export function inboxCaptureConfigVersion(base: string): string { return JSON.st
 export interface InboxComputation { items: InboxItem[]; more: number; policy: string; capacity: CapacityMemo; expiresAt: number | null }
 const order = (a: InboxItem, b: InboxItem) => Number(b.group === "alert") - Number(a.group === "alert") || b.at.localeCompare(a.at) || a.id.localeCompare(b.id);
 /** Only row-rendered fields cross the worker boundary; details stay in the item's panel. */
-export function computeInbox(base: string, previous?: CapacityMemo, beforeProject?: (project: string) => void): InboxComputation {
+export function computeInbox(base: string, previous?: CapacityMemo, beforeProject?: (project: string) => void, bounds: InboxBounds = inboxLimits(base)): InboxComputation {
   const revision = inboxPolicyVersion(base), policy = configuredPolicy(base), active = lifecycleResolver(base), aliases = effectiveAliases(base);
   const items: InboxItem[] = [], captureConfig = inboxCaptureConfigVersion(base); let count = 0, expiresAt: number | null = null, refused: MemorySettingsError | undefined;
   const add = (item: InboxItem) => {
     if (!policy.screenStandalone(item)) return;
-    count++; items.push(item); items.sort(order); if (items.length > INBOX_MAX_ITEMS) items.pop();
+    count++; items.push(item); items.sort(order); if (items.length > bounds.maxItems) items.pop();
   };
   try { withPendingCandidates(base, reader => {
     expiresAt = reader.nextExpiry();
@@ -135,26 +165,34 @@ export function computeInbox(base: string, previous?: CapacityMemo, beforeProjec
     capacity = { policy: revision, until: Date.now() + CAPACITY_CACHE_MS, item, captureConfig };
   }
   if (capacity.item) add(capacity.item);
-  const bounded = boundedInboxRows(items, count);
+  const bounded = boundedInboxRows(items, count, bounds);
   if (inboxPolicyVersion(base) !== revision) throw Error("inbox policy changed");
   return { ...bounded, policy: revision, capacity, expiresAt };
 }
 
+export function inboxRowsFit({ items, more }: Pick<InboxComputation, "items" | "more">, bounds: InboxBounds): boolean {
+  return items.length <= bounds.maxItems && Buffer.byteLength(JSON.stringify({ items, more })) <= bounds.maxBytes - 512;
+}
+
 /** totalCount counts real visible capacity/candidate rows, never the synthetic overflow hint. */
-export function boundedInboxRows(input: readonly InboxItem[], totalCount: number): { items: InboxItem[]; more: number } {
+export function boundedInboxRows(input: readonly InboxItem[], totalCount: number, bounds: InboxBounds = defaultLimits): { items: InboxItem[]; more: number } {
+  if (!validInboxBounds(bounds)) throw Error(/* refusal-by-design: operator-knowledge only the caller can repair an invalid internal inbox job. */ "invalid inbox bounds");
   const previous = input.find(item => item.id === "inbox:more"), real = input.filter(item => item.id !== "inbox:more").sort(order);
   if (!Number.isSafeInteger(totalCount) || totalCount < real.length) throw Error("inbox overflow count is invalid");
   const at = previous?.at ?? new Date().toISOString();
   const make = () => {
     const more = totalCount - real.length;
+    // With one slot, keep the capacity alert and report hidden candidates through more alone.
+    if (bounds.maxItems === 1 && (real[0]?.id === "capacity:settings" || real[0]?.id === "capacity:proposal"))
+      return { items: [...real], more };
     const hint: InboxItem = { id: "inbox:more", group: "alert", kind: "overflow", title: `${more} more in Review`, at, verbs: [], link: { panel: "review" } };
     const capacity = real.filter(item => item.id === "capacity:proposal"), other = real.filter(item => item.id !== "capacity:proposal");
     return { items: [...capacity, ...(more ? [hint] : []), ...other], more };
   };
-  while (real.length > INBOX_MAX_ITEMS || totalCount > real.length && real.length >= INBOX_MAX_ITEMS) real.pop();
+  if (real.length > bounds.maxItems) real.length = bounds.maxItems;
   let result = make();
-  while ((result.items.length > INBOX_MAX_ITEMS || Buffer.byteLength(JSON.stringify(result)) > INBOX_MAX_BYTES - 512) && real.length) { real.pop(); result = make(); }
-  if (result.items.length > INBOX_MAX_ITEMS || Buffer.byteLength(JSON.stringify(result)) > INBOX_MAX_BYTES - 512) throw Error("inbox rows exceed their bound");
+  while (!inboxRowsFit(result, bounds) && real.length) { real.pop(); result = make(); }
+  if (!inboxRowsFit(result, bounds)) throw Error("inbox rows exceed their bound");
   return result;
 }
 

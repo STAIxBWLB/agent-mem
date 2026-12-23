@@ -23,12 +23,12 @@ import { capacityReport } from "../memory/capacity.ts";
 import { readCaptureConfigFile } from "../memory/capture.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "../memory/capture-windows.ts";
 import { withSettingsScope } from "../memory/settings-scope.ts";
-import { strictAuthoredFloorDays } from "../memory/settings-file.ts";
+import { decayDays, machineSettings, MemorySettingsError, strictAuthoredFloorDays } from "../memory/settings-file.ts";
+import { UI_PLAN_MS, UI_UNDO_MS } from "../memory/settings-ui-defaults.ts";
 import { type CatalogScanOptions, catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { strictSettings } from "../memory/wait-settings.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback, requireShard } from "../memory/curated-read.ts";
-import { decayDays, MemorySettingsError } from "../memory/settings-file.ts";
 import { applyDecay, assertExactDecayForget, decayPreview, readDecayCounters } from "../memory/decay-review.ts";
 import { DECAY_DAYS_ERROR, validDecayWindow } from "../memory/decay-input.ts";
 import { planGc, runGc } from "../memory/gc.ts";
@@ -64,7 +64,7 @@ const asset = (name: string) => readFileSync(new URL(name, import.meta.url), "ut
 const VERSION = (JSON.parse(asset("../../package.json")) as { version: string }).version;
 /** agent-mem#143: actions from the console are the person's; the console is never an agent session's surface. */
 const ACTOR = "person" as const;
-const UNDO_MS = 60_000, PLAN_MS = 120_000, PLAN_MAX = 16;
+const PLAN_MAX = 16;
 const ACTIONS = ["accept", "reject", "edit_accept", "accept_undo", "reject_undo", "gc", "capacity_apply", "project_forget", "decay_apply", "prune"];
 const str = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v : undefined;
 const sha = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -308,7 +308,7 @@ export const plugin = {
     // Undo stays bound to what this console just did: an accepted or edited note to forget, a rejection to withdraw.
     // A rejected candidate is held here too: retention may delete it before the undo arrives, and reopen() writes it back from this copy.
     const undo = new Map<string, { kind: "accept" | "reject"; project: string; noteId?: string; reopen?: boolean; candidate?: Candidate; until: number }>();
-    // Previewed prune plans by seal, for the console's confirm window (60 s) plus slack; bounded by the console's own confirm limit.
+    // Previewed prune plans keep their original expiry even when the configured window changes.
     const prunePlans = new Map<string, { plan: ReturnType<typeof planPrune>; project: string; cutoff: string; until: number }>();
     function candidateFor(args: Args): Found | string {
       const id = str(args.id);
@@ -327,7 +327,7 @@ export const plugin = {
       finally { store?.close(); }
     }
 
-    async function accept({ id, project, candidate }: Found): Promise<ActionResult> {
+    async function accept({ id, project, candidate }: Found, undoMs: number): Promise<ActionResult> {
       const p = policy();
       if (candidate.input.kind === "decay") return { ok: false, error: "decay candidates are listing-only; use amem demote or amem forget after review" };
       // `amem review accept`: the current policy screens the proposal, then acceptance screens the note it writes with its target and goal.
@@ -343,14 +343,14 @@ export const plugin = {
           } }));
         // A promotion hides its short-term source; forgetting the copy would not bring that back, so it gets no undo.
         const reversible = candidate.input.kind !== "promotion" && !result.alreadyAccepted;
-        if (reversible) undo.set(id, { kind: "accept", project, noteId: result.noteId, until: Date.now() + UNDO_MS });
+        if (reversible) undo.set(id, { kind: "accept", project, noteId: result.noteId, until: Date.now() + undoMs });
         return { ok: true, message: `Accepted as note ${result.noteId.slice(0, 8)}`, noteId: result.noteId, ...(reversible ? { undo: { action: "accept_undo", id, project } } : {}) };
       } catch (e) {
         if (declined !== undefined) return refusal(declined, p);
         return { ok: false, error: errorText(e) };
       } finally { store.close(); }
     }
-    function editAccept({ id, project, candidate }: Found, text: string | undefined): ActionResult {
+    function editAccept({ id, project, candidate }: Found, text: string | undefined, undoMs: number): ActionResult {
       const input = candidate.input;
       if (input.kind !== "memory" && input.kind !== "fail") return { ok: false, error: "edit is for memory and fail candidates; accept or reject this one" };
       if (!text) return { ok: false, error: "the edited text is required" };
@@ -366,7 +366,7 @@ export const plugin = {
         return /privacy policy/.test(errorText(e)) ? refusal({ text, ...title }, p) : { ok: false, error: errorText(e) };
       } finally { store.close(); }
       withCandidates(project, c => c.reject(id, { project, actor: ACTOR, verdict: "public" }));
-      undo.set(id, { kind: "accept", project, noteId, reopen: true, candidate, until: Date.now() + UNDO_MS });
+      undo.set(id, { kind: "accept", project, noteId, reopen: true, candidate, until: Date.now() + undoMs });
       return { ok: true, message: `Saved your edit as note ${noteId.slice(0, 8)}; the candidate is closed`, noteId, undo: { action: "accept_undo", id, project } };
     }
     function undoFor(args: Args, kind: "accept" | "reject") {
@@ -452,6 +452,8 @@ export const plugin = {
           } finally { store.close(); }
         }
         case "prune": {
+          const setting = machineSettings(base);
+          const planMs = setting("ui.plan_ms", UI_PLAN_MS);
           const project = projectArg(input), cutoff = str(input.cutoff);
           if (!cutoff) return { ok: false, error: "cutoff is required (UTC time)" };
           if (!validPruneCutoff(cutoff, Date.now())) return { ok: false, error: PRUNE_CUTOFF_ERROR };
@@ -469,7 +471,7 @@ export const plugin = {
             }
             const plan = planPrune(port, { cutoff }, auth);
             if (prunePlans.size >= PLAN_MAX) prunePlans.delete(prunePlans.keys().next().value!);
-            prunePlans.set(plan.seal, { plan, project, cutoff, until: Date.now() + PLAN_MS });
+            prunePlans.set(plan.seal, { plan, project, cutoff, until: Date.now() + planMs });
             return { ok: false, needsConfirm: true, fingerprint: plan.seal, verb: "Prune expired notes", preview: pruneText(plan).split("\n"),
               changes: plan.rows.map(r => ({ op: "log", target: `${r.placement} prune row`, note: `${r.payload.targets.length} targets` })) };
           } finally { store.close(); }
@@ -586,14 +588,15 @@ export const plugin = {
         try {
           switch (input.action) {
             case "accept": case "reject": case "edit_accept": {
+              const setting = machineSettings(base), undoMs = setting("ui.undo_ms", UI_UNDO_MS);
               const found = candidateFor(args);
               if (typeof found === "string") return { ok: false, error: found };
               const hidden = hiddenReason(found);
               if (hidden) return { ok: false, error: hidden };
-              if (input.action === "accept") return await accept(found);
-              if (input.action === "edit_accept") return editAccept(found, str(args.text));
+              if (input.action === "accept") return await accept(found, undoMs);
+              if (input.action === "edit_accept") return editAccept(found, str(args.text), undoMs);
               withCandidates(found.project, c => c.reject(found.id, { project: found.project, actor: ACTOR, verdict: "public" }));
-              undo.set(found.id, { kind: "reject", project: found.project, candidate: found.candidate, until: Date.now() + UNDO_MS });
+              undo.set(found.id, { kind: "reject", project: found.project, candidate: found.candidate, until: Date.now() + undoMs });
               // agent-mem stores no reject reason (no new storage, #158 non-goals); the reply says so instead of dropping it silently.
               return { ok: true, message: str(args.reason) ? "Rejected; agent-mem keeps no reject reason, so it was not recorded" : "Rejected", undo: { action: "reject_undo", id: found.id, project: found.project } };
             }
