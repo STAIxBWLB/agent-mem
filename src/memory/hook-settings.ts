@@ -11,10 +11,13 @@ function reader(paths: readonly string[], read: () => ReadonlyMap<string, number
   // A person's command has its own snapshot and refuses an invalid file; the process-wide cache below could hold another version.
   if (inSettingsScope()) values = read();
   else try {
-    // A path that cannot be checked (`.amem` is a plain file: ENOTDIR) only skips the cache; `read` judges each file on its own.
+    // Same-size rewrites can share a timestamp tick. Only cache files older than 50 ms at stat time.
+    const cutoff = Date.now() - 50;
     const stats = paths.map(path => { try { return lstatSync(path, { bigint: true, throwIfNoEntry: false }); } catch { return null; } });
-    if (stats.includes(null)) values = read();
-    else if (stats.some(Boolean)) {
+    if (stats.some(s => s === null || (s && s.ctimeMs >= cutoff))) {
+      kept.delete(paths.join("\0"));
+      values = read();
+    } else if (stats.some(Boolean)) {
       const id = paths.join("\0"), stamp = stats.map(s => s ? `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` : "").join("|");
       let entry = kept.get(id);
       if (entry?.stamp !== stamp) {
