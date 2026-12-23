@@ -9,7 +9,7 @@ type Pair = { kind: "standalone" } | { kind: "invalid"; check: string }
 const invalid = (check: string): Pair => ({ kind: "invalid", check });
 
 function layout(image: string) {
-  // ponytail: follows the suite layout on disk until agent-suite#220 publishes its versioned fixture.
+  // Suite store-layout-v1 permits nested executables under compiled/.
   return /^(.*)\/pkgs\/amem\/([^/]+)\/compiled\/(?:[^/]+\/)*amem$/.exec(image);
 }
 

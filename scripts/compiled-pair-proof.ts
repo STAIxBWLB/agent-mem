@@ -26,8 +26,7 @@ function success(result: ReturnType<typeof invoke>) {
   return result.stdout;
 }
 
-// ponytail: infer only the fields checked by the resolver until agent-suite#220
-// publishes a layout fixture. Vendor it from the exact release tag with its digest.
+// Keep illustrative store metadata from store-layout-v1 and bind the selected files to this build.
 function installPair(binary: string, scratch: string, version: string, archive?: string) {
   const store = join(scratch, "suite"), bin = join(store, "bin"), pkgs = join(store, "pkgs/amem");
   const install = join(pkgs, version), suffix = "node_modules/@staix/agent-mem", root = join(install, suffix);
@@ -36,6 +35,7 @@ function installPair(binary: string, scratch: string, version: string, archive?:
   mkdirSync(root, { recursive: true });
   mkdirSync(dirname(image), { recursive: true });
   writeFileSync(join(bin, ".asuite-launcher"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+  chmodSync(join(bin, ".asuite-launcher"), 0o755);
   symlinkSync(".asuite-launcher", join(bin, "asuite"));
   symlinkSync(version, join(pkgs, "current"));
   copyFileSync(binary, image);
@@ -44,8 +44,9 @@ function installPair(binary: string, scratch: string, version: string, archive?:
   execFileSync("tar", ["-xzf", join(scratch, pack), "-C", root, "--strip-components=1"]);
   for (const name of Object.keys(json(join(root, "package.json")).dependencies))
     symlinkSync(join(repo, "node_modules", name), join(install, "node_modules", name));
-  const receipt = { version, source: "npm", tree_sha256: "a".repeat(64),
-    compiled_sha256: archive ? createHash("sha256").update(readFileSync(archive)).digest("hex") : "b".repeat(64),
+  const template = json(join(repo, "test/fixtures/store-layout-v1/fixtures/compiled/pkgs/fixture/1.0.0/.suite.json"));
+  const receipt = { ...template, version, source: "@staix/agent-mem",
+    compiled_sha256: createHash("sha256").update(readFileSync(archive ?? image)).digest("hex"),
     resolved_versions: { [suffix]: version }, binaries: { amem: relative } };
   const update = (changes: object) => writeFileSync(join(install, ".suite.json"),
     JSON.stringify({ ...receipt, ...changes }), { mode: 0o600 });
@@ -85,6 +86,8 @@ export async function proveCompiledPair(binary: string, scratch: string, version
       ...(marked ? { CLAUDECODE: "1" } : {}) };
   };
   assert.equal(success(invoke(binary, ["--version"], cwd, fresh())).trim(), "amem " + version);
+  const preview = success(invoke(binary, ["setup", "kimi", "--json"], cwd, fresh()));
+  assert(preview.includes("@staix/agent-mem@" + version) && !preview.includes("<root>"), preview);
   assert.equal(success(invoke(image, ["--version"], cwd, fresh())).trim(), "amem " + version);
   const refused = (check: string) => {
     const result = invoke(image, ["version"], cwd, fresh());
@@ -124,6 +127,11 @@ export async function proveCompiledPair(binary: string, scratch: string, version
   await placementSync(image, root, store);
   await liveWriter(image, root);
 
+  // Both capacity previews need the same free space even when other jobs write between calls.
+  writeFileSync(join(bin, "df"), `#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = "-k" ] || exit 2
+echo 'fixture-disk 1073741824 536870912 536870912 50% /'
+`, { mode: 0o700 });
   for (const marked of [false, true]) for (const { path, args } of pairCases) {
     const expected = invoke(entry, args, cwd, fresh(marked));
     const actual = invoke(image, args, cwd, fresh(marked));

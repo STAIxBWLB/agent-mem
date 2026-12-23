@@ -129,8 +129,8 @@ function suiteAmemBinding(shim: string, env: SetupEnvironment, installVersion: (
     : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => resolvedPath(join(folder, shim))).find(Boolean);
   if (!executable || basename(dirname(executable)) !== "bin") return;
   if (requireManagedLauncher && suiteLauncherStore(executable) === undefined) return;
-  // ponytail: follows the on-disk shim and current layout (STAIxBWLB/agent-suite#1).
-  // Use a suite-published layout version or resolver file when that layout changes.
+  // ponytail: store-layout-v1 omits activation pointers. Follow bin and pkgs/amem/current
+  // until Suite publishes a shim-to-current mapping.
   const current = join(dirname(dirname(executable)), "pkgs", "amem", "current");
   for (const path of [current, join(current, "node_modules", "@staix", "agent-mem")]) {
     const root = resolvedPath(path);
