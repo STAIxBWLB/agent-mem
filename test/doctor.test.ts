@@ -1229,3 +1229,12 @@ test("doctor reports wal pending for agy only when its WAL is not replayable", a
     expect(text).toContain(warning);
   }
 });
+
+test("#1121 an unsafe machine root is unavailable, not a missing hook history", async () => {
+  const r = rig(); r.note("n"); r.capture("codex", new Date().toISOString());
+  const machine = join(r.memory, "projects", readdirSync(join(r.memory, "projects"))[0]!, "machine");
+  renameSync(machine, join(r.root, "outside")); symlinkSync(join(r.root, "outside"), machine);
+  const section = (await doctor(r)).sections.capture;
+  expect(section.status).toBe("unavailable");
+  expect(section.clis?.codex?.capture).not.toBe("never");
+});

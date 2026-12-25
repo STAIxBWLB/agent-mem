@@ -424,3 +424,11 @@ test("#905: a pre-existing journal or a held work mutex still prevents retiremen
   } finally { held.close(); }
   expect(existsSync(dir)).toBe(true);
 });
+
+test("#1121 empty-shard retirement excludes oversized descriptors", () => {
+  const base = home(), dir = shard(base, "launch@0000aaaa"), file = join(dir, "project.json");
+  writeFileSync(file, readFileSync(file, "utf8").padEnd(4097));
+  age(dir, 7 * DAY);
+  expect(retireEmptyShards(base, { confirm: true, idleMs: 1 }).retired).toEqual([]);
+  expect(existsSync(dir)).toBe(true);
+});

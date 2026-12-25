@@ -3,7 +3,8 @@ import { sqliteWaitMs } from "./wait-settings.ts";
 import { Database } from "bun:sqlite";
 import { closeSync, constants, existsSync, lstatSync, openSync, rmSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { walkShards } from "./catalog.ts";
+import { discoverShards } from "./shard-discovery.ts";
+import { resolveAlias } from "./shard.ts";
 import { openCuratedForRead, requireShard } from "./curated-read.ts";
 import { projectState } from "./lifecycle.ts";
 import { hashJSON } from "./generation.ts";
@@ -160,6 +161,11 @@ function markdownRecord(section: ExportSection, value: unknown): string {
 
 export async function exportProject(base: string, key: string, opts: { to: string; policy?: MemoryPolicy; format?: ProjectExportFormat; includeCapture?: boolean }): Promise<ExportResult> {
   const includeCapture = opts.includeCapture === true;
+  const discovery = includeCapture ? discoverShards(base, { targetKey: resolveAlias(base, key.trim()) }) : undefined;
+  if (discovery?.unsafe.length) {
+    // refusal-by-design: world-action the selected shard needs a safe directory chain and its own descriptor.
+    throw new Error("Unsafe capture shard. Restore regular directories and a matching project.json before retrying amem project export.");
+  }
   const project = requireShard(base, key), format = opts.format ?? "json";
   if (!["json", "jsonl", "markdown"].includes(format)) throw new Error("export format must be json, jsonl or markdown");
   if (projectState(base, project) === "forgotten") throw new Error(`project ${project} is forgotten: it cannot be exported`);
@@ -192,7 +198,7 @@ export async function exportProject(base: string, key: string, opts: { to: strin
     begin(`{"schema":${JSON.stringify(EXPORT_SCHEMA)},"project":${JSON.stringify(project)},"exportedAt":${JSON.stringify(exportedAt)},"capture":[`, "capture", "Capture");
     // #582: capture is opt-in. Without it no capture database is opened at all; the section stays, empty.
     if (!includeCapture && format === "markdown") out("excluded; add --include-capture to export capture rows\n");
-    const shard = includeCapture ? walkShards(base).find(candidate => candidate.key === project) : undefined;
+    const shard = discovery?.shards.find(candidate => candidate.key === project);
     for (const dir of shard?.machineDirs ?? []) {
       const dbFile = join(dir, "capture.db");
       if (!existsSync(dbFile)) continue;

@@ -1,3 +1,4 @@
+import { discoverShards } from "./shard-discovery.ts";
 import { hookSettings } from "./hook-settings.ts";
 import { SETTING_VALUES, sqliteWaitMs, STORE_SETTINGS, type StrictSettings } from "./wait-settings.ts";
 import { captureSettingsFrom, settingsReader, type SettingReader } from "./settings-file.ts";
@@ -8,7 +9,7 @@ import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync } from "nod
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { memoryBase } from "./home.ts";
-import { effectiveAliases, PlacementRealmRefusal, readShardDescriptor, shardKeyHash, SHARD_SCHEMA, SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
+import { effectiveAliases, PlacementRealmRefusal, shardKeyHash, SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
 import { readProfileJSON, validGeneration } from "./generation.ts";
 import { captureShardStats } from "./capture.ts";
 import { openCuratedForRead } from "./curated-read.ts";
@@ -113,48 +114,14 @@ export function directoryBytes(dir: string, depth = 0): number {
 
 /** Every readable shard with its machine-scope directories; the walk behind the catalog and the capacity advisor. */
 export function walkShards(base: string): { hash: string; key: string; local: boolean; machineDirs: string[] }[] {
-  const projectsDir = join(base, "projects");
-  let hashes: string[] = [];
-  try { hashes = readdirSync(projectsDir, { withFileTypes: true }).filter((e) => e.isDirectory() && /^[0-9a-f]{16}$/.test(e.name)).map((e) => e.name).sort(); } catch { /* no shards yet */ }
-  const out: { hash: string; key: string; local: boolean; machineDirs: string[] }[] = [];
-  for (const hash of hashes) {
-    const descriptor = readShardDescriptor(base, hash);
-    if (!descriptor) continue; // a half-created or corrupt shard is skipped, never fatal
-    const machineDirs: string[] = [];
-    try {
-      for (const entry of readdirSync(join(projectsDir, hash, "machine"), { withFileTypes: true })) if (entry.isDirectory()) machineDirs.push(join(projectsDir, hash, "machine", entry.name));
-    } catch { /* no machine scope yet */ }
-    out.push({ hash, key: descriptor.key, local: descriptor.local, machineDirs: machineDirs.sort() });
-  }
-  return out;
+  return discoverShards(base).shards;
 }
 
-/**
- * #359: the catalog's project keys, in scanCatalog's order, without per-shard stats (no store open, no SQLite read, no directory sizing).
- * It keeps scanCatalog's placement selection guard, so a home scanCatalog refuses is refused here too. For pickers; `amem projects`/usage keep scanCatalog.
- */
+/** Picker keys share the catalog's path checks without opening stores or sizing databases. */
 export function catalogKeys(base: string): string[] {
   capturedSelection(base);
-  // Unlike walkShards, a read failure other than absence throws: a picker cache must never keep an inventory a transient error cut short.
-  const projectsDir = join(base, "projects");
-  let hashes: string[];
-  try { hashes = readdirSync(projectsDir, { withFileTypes: true }).filter((e) => e.isDirectory() && /^[0-9a-f]{16}$/.test(e.name)).map((e) => e.name); }
-  catch (e) { if (absent(e)) return []; throw e; }
-  const keys: string[] = [];
-  for (const hash of hashes) {
-    // One read: a transient failure throws instead of reading as a skipped shard. Absent or readable-but-invalid stays skipped, as in walkShards.
-    let text: string;
-    try { text = readFileSync(join(projectsDir, hash, "project.json"), "utf8"); }
-    catch (e) { if (absent(e)) continue; throw e; }
-    let d: unknown;
-    try { d = JSON.parse(text); } catch { continue; }
-    const v = d as { schema?: unknown; key?: unknown; local?: unknown } | null;
-    if (v?.schema === SHARD_SCHEMA && typeof v.key === "string" && typeof v.local === "boolean") keys.push(v.key);
-  }
-  return keys.sort((a, b) => a.localeCompare(b));
+  return discoverShards(base, "keys").shards.map(shard => shard.key).sort((a, b) => a.localeCompare(b));
 }
-
-const absent = (e: unknown): boolean => (e as NodeJS.ErrnoException)?.code === "ENOENT" || (e as NodeJS.ErrnoException)?.code === "ENOTDIR";
 
 /** What the shards and the alias log say, before anything is persisted. */
 export function scanCatalog(base: string, opts: CatalogScanOptions = {}): CatalogProject[] {
@@ -164,7 +131,7 @@ export function scanCatalog(base: string, opts: CatalogScanOptions = {}): Catalo
   const latest = effectiveAliases(base);
   const stateOf = lifecycleResolver(base);
   const out: CatalogProject[] = [];
-  for (const shard of walkShards(base)) {
+  for (const shard of discoverShards(base, "catalog").shards) {
     let rows = 0, bytes = 0, lastAt: string | null = null;
     for (const dir of shard.machineDirs) {
       const stats = captureShardStats(dir, waitMs);
@@ -172,7 +139,7 @@ export function scanCatalog(base: string, opts: CatalogScanOptions = {}): Catalo
       bytes += stats.bytes;
       if (stats.lastAt && (lastAt === null || stats.lastAt > lastAt)) lastAt = stats.lastAt;
     }
-    const { config } = effectiveCaptureConfig(shard.machineDirs[shard.machineDirs.length - 1] ?? join(base, "projects", shard.hash, "machine", "_"), base, false, undefined, captureSettings);
+    const { config } = effectiveCaptureConfig(shard.machineDirs.at(-1), base, false, undefined, captureSettings);
     const curated = curatedStats(base, shard.key, captured, opts.unadmitted === "inspect", setting);
     out.push({ hash: shard.hash, key: shard.key, local: shard.local,
       aliases: [...latest.entries()].filter(([, key]) => key === shard.key).map(([alias]) => alias).sort(),

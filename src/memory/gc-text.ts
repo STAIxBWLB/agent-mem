@@ -17,7 +17,7 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
   if (render) {
     const s = render.style ?? PLAIN, out = new Report(render.columns ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
     out.header("amem", retired ? "Memory cleanup" : "Capture cleanup"); out.section(result.dryRun ? "Preview" : "Results");
-    const countFailed = result.shards.some(row => row.remainingUnknown);
+    const countFailed = result.shards.some(row => row.remainingUnknown) || result.skipped.some(row => row.reason === "unsafe shard");
     out.bullet(result.dryRun ? "pending" : countFailed ? "warn" : "ok", result.dryRun ? "Review the cleanup before confirming." : countFailed ? "Cleanup ran, but the remaining backlog could not be verified." : "Cleanup completed.");
     if (result.shards.length) out.table(["PROJECT", "EXPIRED", "TRIMMED", "STATE"], result.shards.map(row => [row.key, String(row.expired), String(row.trimmed), [row.remainingOverCap ? "over cap" : "within cap", ...(row.remainingExpired ? [`${row.remainingExpired} expired left`] : []), ...(row.remainingUnknown && !row.heldUnknown ? ["remainder count failed"] : []), ...(row.heldUnknown ? ["held count unknown"] : []), ...(row.held ? [heldCount(row)] : []), ...(row.heldTrimmed ? [`${row.heldTrimmed} held ${result.dryRun ? "would be removed" : "removed"} as last resort`] : []), ...(row.heldLoss ? [`${row.heldLoss} held removed in total`] : [])].join(", ")]), 0);
     else out.note("No project shards.");

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, type CaptureOptions } from "./capture.ts";
 import { CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_HOLDS, CAPTURE_HOLD_COUNTS, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { heldClause, matchHeldRows, pendingRecordHolds, type HoldSnapshot } from "./candidate-pending.ts";
-import { walkShards } from "./catalog.ts";
+import { discoverShards } from "./shard-discovery.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindows } from "./capture-windows.ts";
 
@@ -34,9 +34,9 @@ export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include t
 export function planGc(base: string, opts: { now?: () => number } = {}): GcShardPlan[] { return planWith(base, (opts.now ?? Date.now)(), readSettingValues(base)); }
 
 /** `values` is one strict settings read, so the preview and the eviction of one run use the same windows. */
-function planWith(base: string, now: number, values: ReadonlyMap<string, number>): GcShardPlan[] {
+function planWith(base: string, now: number, values: ReadonlyMap<string, number>, shards = discoverShards(base).shards): GcShardPlan[] {
   const waitMs = sqliteWaitMs(settingsReader(values)), settings = captureSettingsFrom(values), stateOf = lifecycleResolver(base), out: GcShardPlan[] = [];
-  for (const shard of walkShards(base)) {
+  for (const shard of shards) {
     const state = stateOf(shard.key);
     if (state === "forgotten") continue;
     const held = pendingRecordHolds(base, shard.key, candidateLifecycle(values));
@@ -109,12 +109,14 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   const instant = (opts.now ?? Date.now)(), now = () => instant, stateOf = lifecycleResolver(base);
   const result: GcResult = { dryRun: opts.dryRun === true, shards: [], skipped: [],
     ...(opts.retiredIndexes ? { retiredIndexes: collectRetiredIndexes(planRetiredIndexes(base), opts.dryRun !== true) } : {}) };
+  const { shards, unsafe } = discoverShards(base);
+  for (const hash of unsafe) result.skipped.push({ key: hash ?? "projects", reason: "unsafe shard" });
   if (opts.dryRun === true) {
-    for (const plan of planWith(base, instant, values)) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap, ...(plan.heldUnknown ? { heldUnknown: true, remainingUnknown: true } : {}), ...(plan.heldLoss ? { heldLoss: plan.heldLoss } : {}), ...(plan.heldRows ? { held: plan.heldRows } : {}), ...(plan.heldTrimRows ? { heldTrimmed: plan.heldTrimRows } : {}) });
-    for (const shard of walkShards(base)) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });
+    for (const plan of planWith(base, instant, values, shards)) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap, ...(plan.heldUnknown ? { heldUnknown: true, remainingUnknown: true } : {}), ...(plan.heldLoss ? { heldLoss: plan.heldLoss } : {}), ...(plan.heldRows ? { held: plan.heldRows } : {}), ...(plan.heldTrimRows ? { heldTrimmed: plan.heldTrimRows } : {}) });
+    for (const shard of shards) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });
     return result;
   }
-  for (const shard of walkShards(base)) {
+  for (const shard of shards) {
     if (stateOf(shard.key) === "forgotten") { result.skipped.push({ key: shard.key, reason: "forgotten" }); continue; }
     let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0, unknown = false, heldTrimmed = 0, heldLoss = 0, held = 0;
     let heldUnknown = false, countedMachines = 0;

@@ -1148,3 +1148,52 @@ for (const bound of ["authored lower", "authored upper", "tool lower", "tool upp
     } finally { readings.mockRestore(); }
   });
 }
+
+for (const client of ["cli", "console"]) for (const fault of ["malformed", "array", "unreadable", "dangling", "directory"]) {
+  test(`#1121 ${client} capacity apply preserves ${fault} config`, async () => {
+    const f = fixture(), file = join(f.base, "capture-config.json"), missing = join(f.root, "missing");
+    const bytes = fault === "array" ? "[]" : fault === "malformed" ? "{" : '{"offload_hold":true,"unknown":123}';
+    if (fault === "directory") mkdirSync(file);
+    else if (fault === "dangling") symlinkSync(missing, file);
+    else writeFileSync(file, bytes);
+    const read = fs.readFileSync;
+    const spy = fault === "unreadable" ? spyOn(fs, "readFileSync").mockImplementation(((p: string, ...args: unknown[]) => {
+      if (String(p).endsWith("/capture-config.json")) throw Object.assign(Error("injected EACCES"), { code: "EACCES" });
+      return Reflect.apply(read, fs, [p, ...args]);
+    }) as typeof fs.readFileSync) : undefined;
+    try {
+      if (client === "cli") {
+        process.env.AMEM_HOME = f.base;
+        const args = ["capacity", "apply", "--cap-mb", "64", "--json"], context = { cwd: f.root, env: {}, stdinTTY: true };
+        await runCli(args, context);
+        await expect(runCli([...args, "--confirm"], context)).rejects.toThrow(/restore/i);
+      } else {
+        const provider = await open(f.family);
+        const preview = await provider.action({ action: "capacity_apply" }) as { fingerprint: string };
+        expect(preview.fingerprint).toBeString();
+        const result = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: preview.fingerprint });
+        expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/restore/i) });
+      }
+    } finally { spy?.mockRestore(); }
+    if (fault === "directory") expect(readdirSync(file)).toEqual([]);
+    else if (fault === "dangling") { expect(fs.readlinkSync(file)).toBe(missing); expect(existsSync(missing)).toBe(false); }
+    else expect(readFileSync(file, "utf8")).toBe(bytes);
+  });
+}
+
+test("#1121 unsafe GC returns a failing exit and console result without printing the link target", async () => {
+  const f = fixture(), provider = await open(f.family), codes: number[] = [];
+  const external = join(f.root, "outside");
+  const machine = join(shardDir(f.base, f.project), "machine");
+  fs.renameSync(machine, external);
+  symlinkSync(external, machine);
+  process.env.AMEM_HOME = f.base;
+  const out = await runCli(["gc", "--confirm"], { cwd: f.root, env: {}, stdinTTY: true, onExitCode: n => codes.push(n) });
+  expect(codes).toContain(1);
+  expect(out).toContain("unsafe shard");
+  expect(out).not.toContain("Cleanup completed.");
+  expect(out).not.toContain(external);
+  const preview = await provider.action({ action: "gc" }) as { fingerprint: string };
+  expect(await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint }))
+    .toMatchObject({ ok: false, error: expect.stringContaining("unsafe shard") });
+});

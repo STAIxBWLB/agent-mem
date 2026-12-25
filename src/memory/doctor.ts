@@ -22,7 +22,7 @@ import { pendingSummary, readCandidates } from "./candidate-pending.ts";
 import { inspectNativeRoot, nativeRoots, type NativeRootKind } from "./native-roots.ts";
 import { readCaptureDrops } from "./metrics.ts";
 import { isRecapTelemetry } from "./recap-telemetry.ts";
-import { walkShards } from "./catalog.ts";
+import { discoverShards } from "./shard-discovery.ts";
 import { countEmptyShards } from "./empty-shards.ts";
 import { SESSION_BRIEF_TOKENS } from "../brief-result.ts";
 import { ignoredSettingsWarning, DOCTOR_SETTINGS, builtInSettings, candidateLifecycle, captureSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
@@ -31,7 +31,7 @@ import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
 import { endLikeSignal, STOP_SIGNALS } from "./sync-cadence.ts";
 import { boundRepoRoot } from "./repo-scope.ts";
-import { aliasedKeys, shardDir } from "./shard.ts";
+import { aliasedKeys, shardDir, shardKeyHash } from "./shard.ts";
 import { curatedCount, projectTransition, transitionKey, transitionNotice } from "./roots.ts";
 import type { MemoryStore, NoteEntry, View } from "./store.ts";
 import { nextSyncAt, readSyncState, remoteConfigured, syncDue, syncFailingRepeatedly, usableState } from "./sync-cadence.ts";
@@ -452,8 +452,11 @@ function captureSection(setting: SettingReader, options: DoctorOptions, suiteMan
   // Machine-wide means this machine: only capture directories named by this home's machine.json count, read without creating it.
   // Another machine's synced rows must not mask a stale local CLI (#510 AC2). No readable identity: the machine-wide state is unknown.
   const local = localMachineId(options.home);
-  let readable = true, othersUnreadable = local === undefined;
-  for (const shard of walkShards(options.home)) {
+  const { shards, unsafe } = discoverShards(options.home);
+  if (unsafe.includes(null) || keys.some(key => unsafe.includes(shardKeyHash(key))))
+    return unavailable("Unsafe capture shard. Restore regular directories and a matching project.json, then retry amem doctor.");
+  let readable = true, othersUnreadable = local === undefined || unsafe.length > 0;
+  for (const shard of shards) {
     const own = keys.includes(shard.key);
     for (const dir of shard.machineDirs) {
       const thisMachine = local !== undefined && basename(dir) === local;
