@@ -314,6 +314,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
             if (!fallback || !compact || compact.event !== "Compact" || !source.session || compact.session !== source.session
               || !await usable(fallback) || expired(compact)) { coverage.capture = "partial"; continue; }
             row = fallback; source = compact;
+            if (row.partial) coverage.capture = "partial";   // the cache flag covers only the rows shown while the Recap was current
           }
           const rowKey = source.event === "Record" ? `record:${source.id}` : `${source.session ?? `row:${source.id}`}:${source.at}:${source.event}`;
           if (seen.has(rowKey)) continue;

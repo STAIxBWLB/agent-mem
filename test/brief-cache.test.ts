@@ -508,6 +508,14 @@ test("#1121 a cached brief shows the retained Compact once the session's Recap i
   expect(expired.context).not.toContain("retained compact"); expect(expired.coverage.capture).toBe("partial");
 });
 
+test("#1121 a retained Compact shortened for display marks the section partial only when it is shown", async () => {
+  const f = await fallbackFixture([{ event: "Recap", daysAgo: 44, excerpt: "aged recap" }, { event: "Compact", daysAgo: 10, excerpt: "retained compact " + "x".repeat(600) }]);
+  expect(f.cached().rows[0]!.fallback!.partial).toBe(true);
+  expect((await f.brief(0)).coverage.capture).toBe("complete");
+  const later = await f.brief(2);
+  expect(later.context).toContain("retained compact"); expect(later.coverage.capture).toBe("partial");
+});
+
 test("#1121 the fallback stays out of the compatibility cache, and a reader without it accepts the selected cache", async () => {
   const f = await fallbackFixture(), shared = readBriefCache(f.binding)!;
   expect(JSON.stringify(shared)).not.toContain("fallback"); expect(JSON.stringify(shared)).not.toContain("retained compact");
