@@ -502,6 +502,8 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
     const proof = assertPurgeSidecarsClosed(sourceSidecars.map(source => source.file), proofOptions, "seal");
     if (proof) proofs.push(proof);
     for (const source of sourceSidecars) assertPurgeSidecarUnchanged(source);
+    // Recheck after the handle proof, including a cache-only refresh during staging.
+    for (const [path, files] of inventories) assertBriefInventory(current.source.home, path, files);
     staged.assertCurrent();
   }
   const body: Omit<PurgeReplacementReceipt, "seal"> = { schema: REPLACEMENT_SCHEMA, phase: "staged", intentSeal: state.seal,
@@ -843,7 +845,7 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
     options.checkpoint?.("retire");
   }
   for (const cut of receipt.sidecarCut ?? []) {
-    if (cut.store === "capture" && Object.keys(checkBriefCut(home, cut, true)).length) return unavailable();
+    if (cut.store === "capture" && Object.keys(checkBriefCut(home, cut)).length) return unavailable();
   }
   const handleProof = ledger && [...receipt.handleProof!, ...ledger.proofs()];
   const unreached = receipt.sidecarCut ? UNREACHED_SIDECARS : UNREACHED_CUT;
@@ -1056,14 +1058,21 @@ function legacyBriefCheck(path: string, files: BriefFiles): void {
   if (names.length) throw new Error(`Older purge cannot verify capture caches in ${dirname(path)}: ${names.join(", ")}. Stop writers, clear these files per docs/purge-design.md row 20, then run amem purge --resume.`);
 }
 
-function checkBriefCut(home: string, cut: SidecarCut, swapped: boolean): BriefFiles {
+function assertBriefInventory(home: string, path: string, expected: BriefFiles): void {
+  if (canonicalJSON(captureBriefInventory(home, path)) !== canonicalJSON(expected)) {
+    throw new Error(`Capture briefs changed in ${dirname(path)} before sealing. Stop writers, run amem purge --resume to discard the incomplete stage, then retry the purge.`);
+  }
+}
+
+function checkBriefCut(home: string, cut: SidecarCut): BriefFiles {
   const actual = captureBriefInventory(home, cut.path);
   if (!cut.briefFiles) legacyBriefCheck(cut.path, actual);
   const expected: BriefFiles = { ...cut.briefFiles };
   if (cut.brief !== null) expected[CAPTURE_BRIEF] = cut.brief;
-  if ((!swapped && Object.keys(actual).length !== Object.keys(expected).length)
-    || Object.entries(actual).some(([name, hash]) => expected[name] !== hash)) {
-    throw new Error(`Capture briefs changed in ${dirname(cut.path)}. Stop writers, restore the files present at the cut and retry amem purge --resume.`);
+  // Removal is already the desired outcome, even before the database swap.
+  const changed = Object.keys(actual).filter(name => actual[name] !== expected[name]);
+  if (changed.length) {
+    throw new Error(`Capture briefs changed in ${dirname(cut.path)}: ${changed.join(", ")}. Stop writers, remove only these files and retry amem purge --resume.`);
   }
   return actual;
 }
@@ -1123,6 +1132,7 @@ function stageSidecarCut(home: string, stage: string, sources: readonly Verified
     buildPurgeSidecar(root, source);
     const path = relative(home, source.file);
     const files = source.store === "capture" ? inventories.get(path) ?? unavailable() : {};
+    if (source.store === "capture") assertBriefInventory(home, path, files);
     const { [CAPTURE_BRIEF]: brief = null, ...briefFiles } = files;
     return { store: source.store, location: source.location, path, stamp: source.stamp,
       companions: source.companions, brief, ...(source.store === "capture" ? { briefFiles } : {}), removed: source.matches.length };
@@ -1174,7 +1184,7 @@ function installSidecarCut(home: string, stage: string, cut: SidecarCut, artifac
   const live = readPurgeArtifact(home, cut.path)?.hash;
   if (live !== expected) {
     if (readPurgeArtifact(stage, staged)?.hash !== expected) return unavailable();
-    if (cut.store === "capture") checkBriefCut(home, cut, false);
+    if (cut.store === "capture") checkBriefCut(home, cut);
     assertPurgeSidecarUnchanged({ ...cut, file: path, matches: [] });
     const proof = assertPurgeSidecarsClosed([path], options, "swap");
     if (ledger) {
@@ -1184,7 +1194,7 @@ function installSidecarCut(home: string, stage: string, cut: SidecarCut, artifac
     assertPurgeSidecarUnchanged({ ...cut, file: path, matches: [] });
     // Brief publication holds the capture DB open through both renames. The
     // intent excludes new publishers and the swap proof checks existing handles.
-    if (cut.store === "capture") checkBriefCut(home, cut, false);
+    if (cut.store === "capture") checkBriefCut(home, cut);
     movePurgeArtifact(artifactPath(stage, staged)!, path);
   }
   if (readPurgeArtifact(home, cut.path)?.hash !== expected || (ledger && !ledger.contains(cut))) return unavailable();
@@ -1198,7 +1208,7 @@ function installSidecarCut(home: string, stage: string, cut: SidecarCut, artifac
     fsyncDirectory(dirname(path));
   }
   if (cut.store === "capture") {
-    for (const [name, hash] of Object.entries(checkBriefCut(home, cut, true))) {
+    for (const [name, hash] of Object.entries(checkBriefCut(home, cut))) {
       const brief = dirname(cut.path) + "/" + name;
       if (readPurgeArtifact(home, brief, true)?.hash !== hash) return unavailable();
       unlinkSync(artifactPath(home, brief)!);
