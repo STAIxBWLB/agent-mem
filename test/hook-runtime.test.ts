@@ -556,19 +556,33 @@ for (const name of ["codex", "gemini"]) {
     } finally { logs.mockRestore(); }
   });
 
-  test(`#1209 ${event} two JIT deadlines still require matching filesystem paths`, async () => {
+  test(`#1209 ${event} checks both deadline path inventories and logs only allowed compiled additions`, async () => {
     const candidate = call("compiled"), first = call("jit", "empty"), second = call("jit", "partial");
+    const withPaths = (row: typeof candidate, ...paths: string[]) => ({ ...row, view: { ...row.view, paths } });
     const notices: string[] = [];
-    for (const path of ["hook-project/<hex64>.json", "unexpected"]) {
-      const withPath = (row: typeof candidate) => ({ ...row, view: { ...row.view, paths: [path] } });
-      const compiled = withPath(candidate), jit = withPath(second);
-      expect(await compareManagedHost(name, compiled, first, async () => second, notices)).toBe("failed");
-      expect(await compareManagedHost(name, candidate, first, async () => jit, notices)).toBe("failed");
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const path of ["hook-project", "hook-project/<hex64>.json", "roots.jsonl"]) {
+        const compiled = withPaths(candidate, path);
+        expect(await compareManagedHost(name, compiled, first, async () => second, notices)).toBe("not-compared");
+        expect(await compareManagedHost(name, compiled, call("jit"), noRetry)).toBe("failed");
+        expect(await compareManagedHost(name, compiled, first, async () => call("jit"))).toBe("failed");
+        expect(await compareManagedHost(name, candidate, withPaths(first, path), async () => second)).toBe("failed");
+        expect(await compareManagedHost(name, candidate, first, async () => withPaths(second, path))).toBe("failed");
+      }
+      const skipped = logs.mock.calls.map(([line]) => JSON.parse(line)).filter(row => row.compared === false);
+      expect(skipped).toHaveLength(3);
+      expect(skipped[1].pathDeltas.map((delta: { compiledOnly: { paths: string[] } }) => delta.compiledOnly.paths))
+        .toEqual([["hook-project/<hex64>.json"], ["hook-project/<hex64>.json"]]);
+      expect(notices).toHaveLength(3);
+      // An unrecognized path is redacted in diagnostics but still blocks the verdict.
+      const wrong = withPaths(candidate, "unexpected");
+      expect(await compareManagedHost(name, wrong, first, async () => second)).toBe("failed");
+      expect(await compareManagedHost(name, wrong, withPaths(first, "unexpected"), async () => second)).toBe("failed");
+      expect(await compareManagedHost(name, wrong, first, async () => withPaths(second, "unexpected"))).toBe("failed");
       expect(await compareManagedHost(name, call("compiled", "empty"), first,
-        async arm => arm === "compiled" ? compiled : second, notices)).toBe("failed");
-      expect(notices).toEqual([]);
-      expect(await compareManagedHost(name, compiled, withPath(first), async () => jit, [])).toBe("not-compared");
-    }
+        async arm => arm === "compiled" ? wrong : second)).toBe("failed");
+    } finally { logs.mockRestore(); }
   });
 
   test(`#1209 ${event} never excuses a dirty arm, an unrelated omission or a cache path mismatch`, async () => {

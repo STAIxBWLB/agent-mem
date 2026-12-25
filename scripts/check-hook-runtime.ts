@@ -1,7 +1,6 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, openSync, readSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { recordContextData } from "../src/hook-record.ts";
 import { briefObservation } from "../src/memory/metrics.ts";
@@ -678,6 +677,19 @@ function completeHost(row: ManagedCall, arm: SessionArm, gemini: boolean): boole
   } catch { return false; }
 }
 
+// #1209, Path check for part 2: a JIT deadline can precede project cache
+// publication or root observation. A completed reference gets no exception.
+const compiledOnlyAfterJitDeadlines = new Set(["hook-project", "hook-project/<hex64>.json", "roots.jsonl"]);
+
+function deadlinePaths(candidate: ManagedCall, reference: ManagedCall) {
+  const compiled = hostComparisonView(candidate, reference).paths;
+  const jit = hostComparisonView(reference, candidate).paths;
+  // Decide on the full inventories before diagnostics redact or truncate names.
+  const valid = jit.every(path => compiled.includes(path)) &&
+    compiled.every(path => jit.includes(path) || compiledOnlyAfterJitDeadlines.has(path));
+  return { valid, delta: fixturePathDelta(jit, compiled) };
+}
+
 // Only a clean, complete candidate can stand on its own when both reference
 // observations were explicitly omitted. Never use this rule for seeded calls.
 export async function compareManagedHost(name: string, compiled: ManagedCall, jit: ManagedCall,
@@ -689,12 +701,15 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
   const valid = completeHost(candidate, "compiled", gemini);
   if (valid) {
     warnSlowCall("compiled host " + name, candidate.wallMs, notices);
-    // Only the context comparison can be skipped. Managed calls never replay,
-    // so their final path inventories must agree without cache exceptions.
-    if (deadlineOnly(jit, "jit", gemini) && deadlineOnly(reference, "jit", gemini) &&
-        isDeepStrictEqual(candidate.view.paths, reference.view.paths)) {
+    if (deadlineOnly(jit, "jit", gemini) && deadlineOnly(reference, "jit", gemini)) {
+      const checks = [deadlinePaths(candidate, jit), deadlinePaths(candidate, reference)];
+      const pathDeltas = checks.map(check => check.delta);
+      if (!checks.every(check => check.valid)) {
+        difference({ name, event, pathDeltas }, "unresolved", "host-mismatch", false);
+        return "failed";
+      }
       notices.push(name + " " + event + " not compared: both JIT calls recorded deadline omissions");
-      difference({ name, event, compared: false }, "not-compared", "jit-deadline-twice", true);
+      difference({ name, event, compared: false, pathDeltas }, "not-compared", "jit-deadline-twice", true);
       return "not-compared";
     }
     if (completeHost(reference, "jit", gemini) && sameHostView(candidate, reference)) return "compared";

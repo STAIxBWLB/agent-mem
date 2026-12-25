@@ -6,7 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
-- The installed hook check retries a Gemini BeforeAgent deadline once per runtime. When both JIT reference calls miss their deadline and the compiled host passes its own checks with matching final filesystem paths, the check now warns and counts that host as not compared. BeforeAgent still writes no metrics. Refs #1209.
+- The installed hook check retries a Gemini BeforeAgent deadline once per runtime. When both JIT reference calls miss their deadline and the compiled host passes its own checks including the path checks against both JIT calls, the check now warns and counts that host as not compared. BeforeAgent still writes no metrics. Refs #1209.
 
 - Capture appends now remove expired tool rows behind retained notes on new or compacted shards. Cap trimming checks for expired tools before removing retained notes. For existing shards, preview `amem capture compact` to add the index. Use the updated purge command on indexed shards. Refs #1117.
 

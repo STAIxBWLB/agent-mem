@@ -535,7 +535,7 @@ The installed check runs and logs seeded warm-ups (-3 through -1) without compar
 
 In the per-host check, the same one-repeat limit applies to SessionStart and Gemini BeforeAgent. BeforeAgent records a deadline only for the checker and writes no metric. An empty response without an explicit deadline fails. A quoted deadline inside a memory entry never qualifies. A second compiled omission always fails.
 
-If both JIT calls record clean deadline omissions, the checker still requires a complete compiled response, the expected capture row, clean exits, the applicable metric checks and matching final filesystem paths, including the `hook-project` cache. Only then does it warn, log and count the host as not compared because the reference context is unavailable. Otherwise the normal strict comparison applies. This exception does not apply to seeded calls (#1209).
+If both JIT calls record clean deadline omissions, the checker still requires a complete compiled response, the expected capture row, clean exits and the applicable metric checks. It compares the compiled paths separately with each JIT observation using the normal path normalization. Any JIT-only path fails. Only `hook-project`, `hook-project/<hex64>.json` and `roots.jsonl` may appear solely in the compiled result because the deadline can interrupt JIT before those writes. If both checks pass, the checker warns, logs both path differences and counts the host as not compared. A completed JIT reference and all measured seeded calls retain strict comparison (#1209).
 
 ### Capture admission
 
