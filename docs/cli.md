@@ -275,7 +275,7 @@ A plan is saved only when every note is `ready` or `already-linked`; otherwise t
 
 If you edit a note before the first complete check, it stays `partial`, because amem can no longer confirm the text vmem wrote. Your change is kept. If amem's link to a note is gone, the note is reported as not checked, not as missing. While vmem may still be working, missing parts are `unknown`.
 
-If a run is interrupted, check it with `--result <plan-id>`, then run the same `--confirm` again. It first reads back what exists, then does only the missing step, and never creates a second note. Closing amem does not stop a vmem that is already writing. A started plan can be finished after it expires, but no new note is created from it. amem never writes the vault log: if a log event is missing, the report prints the commands to check for it and add it. The plan and its result stay for 30 days after the last `--confirm`.
+If a run is interrupted, check it with `--result <plan-id>`, then run the same `--confirm` again. It first reads back what exists, then does only the missing step, and never creates a second note. If a command is refused before it starts, for example because vmem is missing, the refusal says whether an earlier run may have written notes and how to check them. Closing amem does not stop a vmem that is already writing. A started plan can be finished after it expires, but no new note is created from it. amem never writes the vault log: if a log event is missing, the report prints the commands to check for it and add it. The plan and its result stay for 30 days after the last `--confirm`.
 
 ## Compiled hook setup
 

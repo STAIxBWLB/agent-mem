@@ -2,9 +2,9 @@ import { hashJSON, validVaultPath } from "./generation.ts";
 import { acquireMutation } from "./mutation.ts";
 import type { View } from "./store.ts";
 export { PLAN_ID } from "./vault-plan-store.ts";
-import { plansDir, readStartedVaultPlan, readVaultPlan, type StoredVaultPlanItem, type VaultPlanBody } from "./vault-plan-store.ts";
+import { plansDir, privatePlansDir, readStartedVaultPlan, readVaultPlan, type StoredVaultPlanItem, type VaultPlanBody } from "./vault-plan-store.ts";
 import { unrecordable, vaultContentDigest } from "./vault-promote.ts";
-import { readVaultResult, saveVaultResult, type VaultFieldState, type VaultResultItem, type VaultResultRecord, type VaultResultState } from "./vault-result-store.ts";
+import { earlierVaultWrite, readVaultResult, saveVaultResult, sentBefore, type VaultFieldState, type VaultResultItem, type VaultResultRecord, type VaultResultState } from "./vault-result-store.ts";
 import { VaultPromoteRefusal, type VmemClient, type VmemIssue, type VmemPreview, type VmemPreviewRequest, type VmemVault } from "./vmem-client.ts";
 
 /**
@@ -44,14 +44,15 @@ const STILL_OPEN = "vmem gave no answer for this note and may still be working o
 const VAULT_LOCKED = "The vault's mutation.lock is held. Wait for other vmem commands. vmem recover does not cover this lock: only if no vmem is running, remove mutation.lock from the vault directory yourself.";
 const NOTHING = { note: "not-expected", link: "not-expected", log: "not-expected" } as const;
 
-const REFUSED = "vmem or amem refused a step [cause: vault_step_refused]. Check that vmem runs (vmem --version) and lists the vault (vmem vaults list), and that only you can access the vault-plans directory in the memory home. After that,";
+const STEP_REFUSED = "vmem or amem refused a step [cause: vault_step_refused].";
+const REFUSED = `${STEP_REFUSED} Check that vmem runs (vmem --version) and lists the vault (vmem vaults list), and that only you can access the vault-plans directory in the memory home. After that,`;
 /**
  * What a refusal says without its own advice. Here "nothing was saved" would read as a statement about the notes, and "run amem vault-promote
  * again" would start a new plan although notes may exist.
  */
 function causeOf(refusal: VaultPromoteRefusal): string {
-  const text = /^(.*)[;.] nothing was (?:saved|written)\b/i.exec(refusal.message)?.[1] ?? /^(.*?)\. (?:Make|Inspect) /.exec(refusal.message)?.[1] ?? refusal.message.replace(/\.$/, "");
-  return `${text}. Once this is solved,`;
+  return /^(.*)(?:[;.]|, so) (?:nothing was (?:saved|written)|it is unknown)\b/i.exec(refusal.message)?.[1] ?? /^(.*?)\. (?:Make|Inspect) /.exec(refusal.message)?.[1]
+    ?? /^(.*), then run amem vault-promote again\./.exec(refusal.message)?.[1] ?? refusal.message.replace(/\.$/, "");
 }
 
 /**
@@ -66,13 +67,55 @@ export class VaultConfirmInterrupted extends VaultPromoteRefusal {
     const what = refusal && !sentNow ? `The confirm of ${planId} was refused before this run sent anything, but an earlier run may have written notes.`
       : `The confirm of ${planId} stopped with an error${shown} after it had started, so notes may have been written.`;
     super(refusal ? `${what} Cause: ${REFUSED} run ${check}` : `${what} Run ${check}`);
-    this.forPerson = refusal ? `${what} Cause: ${causeOf(refusal)} run ${check}` : this.message;
+    this.forPerson = refusal ? `${what} Cause: ${causeOf(refusal)}. Once this is solved, run ${check}` : this.message;
     this.name = "VaultConfirmInterrupted";
   }
 }
 
+/**
+ * #1198: refused before the item step, while an earlier run of the plan may have written notes or its record cannot tell. `message` holds the
+ * cause, so a marked session sees it only when the policy admits it, and `withheld` otherwise.
+ */
+export class VaultStartRefused extends VaultPromoteRefusal {
+  readonly withheld: string;
+  /** `solvable`: the same command can work once the cause is gone. A changed plan or an unreadable result stays as it is, for `--result` too. */
+  constructor(planId: string, error: unknown, earlier: "sent" | "unknown", reading: boolean, solvable: boolean) {
+    const code = (error as { code?: unknown } | null)?.code, shown = typeof code === "string" && /^E[A-Z0-9]{2,20}$/.test(code) ? ` (${code})` : "";
+    const what = `${reading ? `The saved result of ${planId} was not checked` : `The confirm of ${planId} was refused before this run sent anything`}${earlier === "sent" ? ", but an earlier run may have written notes." : ". It is unknown whether an earlier run wrote notes."}`;
+    // A system error's own text can name a path.
+    const cause = error instanceof VaultPromoteRefusal ? causeOf(error) : `the saved plan or its result could not be read${shown}`;
+    const check = `run amem vault-promote --result ${planId} to check them before you do anything else.`;
+    const next = solvable ? `Once this is solved, ${check}` : reading ? "Check the notes with vmem log grep and amem vault-candidates, then make a new plan for those that are still listed." : `R${check.slice(1)}`;
+    super(`${what} Cause: ${cause}. ${next}`);
+    this.withheld = `${what} Cause: ${solvable ? `${REFUSED} ${check}` : `${STEP_REFUSED} ${next}`}`;
+    this.name = "VaultStartRefused";
+  }
+}
+class ForeignResult extends VaultPromoteRefusal {}
+/** Passes `beforeItems` as it is: it must not tell a session of another project about an earlier run. */
+class ForeignProject extends VaultPromoteRefusal {}
+/** The session's own project is unknown, so it is refused like a foreign one. The text is fixed, so no policy needs to admit it. */
+class UnknownProject extends ForeignProject {
+  readonly withheld: string;
+  constructor() {
+    super("This session's project could not be determined, so the plan was not checked and this run sent nothing. Check that the working directory still exists, is a readable project directory and that amem status works there, then run the same command again.");
+    this.withheld = this.message;
+  }
+}
+/** The one way out for every refusal before the item step. Without an earlier write the refusal keeps its own text. */
+function beforeItems<T>(base: string, planId: string, reading: boolean, step: "plan" | "vmem", work: () => T): T {
+  try { return work(); } catch (error) {
+    if (error instanceof ForeignProject) throw error;
+    const saved = earlierVaultWrite(base, planId), earlier = saved === "none" && error instanceof ForeignResult ? "unknown" : saved;
+    if (earlier === "none") throw error;
+    let solvable = step === "vmem" || !(error instanceof VaultPromoteRefusal);
+    if (!solvable) try { privatePlansDir(plansDir(base)); } catch { solvable = true; }
+    throw new VaultStartRefused(planId, error, earlier, reading, solvable);
+  }
+}
+
 export async function confirmVaultPlan(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions): Promise<VaultResultReport> {
-  loadPlan(base, planId, options.now());
+  checkPlan(base, planId, access, options.now(), false);
   // Held for the whole run and released by the system when this process ends. vmem never takes it.
   const release = acquireMutation(plansDir(base), base, undefined, 0);
   if (!release) throw new VaultPromoteRefusal("Another vault-promote confirm is running in this memory home, so nothing was written. Wait for it, then run the same command again.");
@@ -86,25 +129,33 @@ export async function readVaultPlanResult(base: string, planId: string, client: 
   return run(base, planId, client, access, options, false, { earlier: false, now: false });
 }
 
-function loadPlan(base: string, planId: string, now: number): { body: VaultPlanBody; expired: boolean; record: VaultResultRecord } {
+/** Everything that can refuse the whole plan without vmem. The project is checked before anything of the saved result is read or reported. */
+function loadPlan(base: string, planId: string, access: VaultItemAccess, now: number): { body: VaultPlanBody; expired: boolean; record: VaultResultRecord } {
+  let started: ReturnType<typeof readStartedVaultPlan>;
+  // Without the plan the project is unknown. A result that cannot be read either is then the more exact cause.
+  try { started = readStartedVaultPlan(base, planId, now); } catch (error) { readVaultResult(base, planId); throw error; }
+  const { body, expired } = started;
+  let allowed: boolean;
+  try { allowed = body.items.every(item => access.allowed(item.project)); } catch { throw new UnknownProject(); }
+  if (!allowed) throw new ForeignProject("This plan holds notes of another project. An agent-marked session can confirm only notes of its own project. Nothing was written.");
   const saved = readVaultResult(base, planId);
-  const { body, expired } = saved ? readStartedVaultPlan(base, planId, now) : { body: readVaultPlan(base, planId, now), expired: false };
-  if (saved && (saved.items.length !== body.items.length || saved.items.some((item, i) => item.id !== body.items[i]!.id))) throw new VaultPromoteRefusal(`The saved result of ${planId} does not belong to its plan, so nothing was written. Make a new plan with amem vault-promote --select.`);
-  return { body, expired, record: saved ?? { schema: "agent-mem.vault-result/v1", planId, updatedAt: new Date(now).toISOString(), items: body.items.map(item => ({ id: item.id, phase: "pending", state: "not-started" })) } };
+  if (!saved) readVaultPlan(base, planId, now); // a plan that was never confirmed is refused once it has expired
+  if (saved && (saved.items.length !== body.items.length || saved.items.some((item, i) => item.id !== body.items[i]!.id))) throw new ForeignResult(`The saved result of ${planId} does not belong to its plan, so it is unknown whether notes were written. Check the notes with vmem log grep and amem vault-candidates, then make a new plan for those that are still listed.`);
+  return { body, expired: saved !== undefined && expired, record: saved ?? { schema: "agent-mem.vault-result/v1", planId, updatedAt: new Date(now).toISOString(), items: body.items.map(item => ({ id: item.id, phase: "pending", state: "not-started" })) } };
 }
-
-/** Everything that can refuse the whole plan without vmem. */
-export function checkVaultPlanStart(base: string, planId: string, access: VaultItemAccess, now: number): ReturnType<typeof loadPlan> {
-  const loaded = loadPlan(base, planId, now);
-  if (loaded.body.items.some(item => !access.allowed(item.project))) throw new VaultPromoteRefusal("This plan holds notes of another project. An agent-marked session can confirm only notes of its own project. Nothing was written.");
-  return loaded;
+const checkPlan = (base: string, planId: string, access: VaultItemAccess, now: number, reading: boolean) => beforeItems(base, planId, reading, "plan", () => loadPlan(base, planId, access, now));
+/** The plan is checked before vmem is started. */
+export function startVaultPlan(base: string, planId: string, access: VaultItemAccess, now: number, open: () => VmemClient, reading: boolean): VmemClient {
+  checkPlan(base, planId, access, now, reading);
+  return beforeItems(base, planId, reading, "vmem", open);
 }
 
 async function run(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions, writes: boolean, progress: VaultProgress): Promise<VaultResultReport> {
-  const { body, expired, record } = checkVaultPlanStart(base, planId, access, options.now());
-  progress.earlier = record.items.some(item => item.phase !== "pending");
+  const { body, expired, record } = checkPlan(base, planId, access, options.now(), !writes);
+  progress.earlier = sentBefore(record);
   const save = () => { if (!writes) return; record.updatedAt = new Date(options.now()).toISOString(); saveVaultResult(base, record); };
-  const vault = client.vaults().find(entry => entry.id === body.vault.id);
+  const vaults = writes ? client.vaults() : beforeItems(base, planId, true, "vmem", () => client.vaults()); // a confirm reports it through `progress`
+  const vault = vaults.find(entry => entry.id === body.vault.id);
   const sameRoot = vault !== undefined && hashJSON(vault.path) === body.vault.rootDigest;
   const samePolicy = sameRoot && vault.kind === "personal" && vault.write !== "none" && hashJSON(vault.policyDigestInput) === body.vault.policyDigest;
   save(); // from here on the plan is kept with its result

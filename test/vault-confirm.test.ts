@@ -272,7 +272,7 @@ test("--result writes nothing, and its exit code follows what it finds", async (
   f.setState(state => { state.log = []; }); const missing = await f.result(id); expect(states(missing)).toEqual(["partial"]); expect(f.exit()).toBe(1);
   expect([readFileSync(file, "utf8"), statSync(file).mtimeMs, f.writesSent()]).toEqual([before[0]!, before[1]!, before[3]!]);
   for (const args of [["--confirm", id, "--vault", "example"], ["--confirm", id, "--result", id], ["--result", id, "--select", f.ids[0]!]]) await expect(f.run(args)).rejects.toThrow(/take one plan ID/);
-  writeFileSync(file, "{}"); await expect(f.run(["--confirm", id])).rejects.toThrow(/cannot be read, so nothing was written/);
+  writeFileSync(file, "{}"); await expect(f.run(["--confirm", id])).rejects.toThrow(/It is unknown whether an earlier run wrote notes\. Cause: The saved result of vp-[a-f0-9]{12} cannot be read\. Run amem vault-promote --result/);
 }, 60_000);
 
 test("--result reads a note back that was linked between the preview and the confirm", async () => {
@@ -477,3 +477,163 @@ test("a second run that is refused before it sends anything gives the cause, the
     f.configure(); expect(states(await f.confirm(id, { marked }))).toEqual(["done", "done"]); f.single(2);
   }
 }, 240_000);
+
+const HOW = "to check them before you do anything else.", MANUAL = "Check the notes with vmem log grep and amem vault-candidates, then make a new plan for those that are still listed.";
+/** Every file under vault-plans with its bytes: a refusal must change none of them. */
+const planFiles = (dir: string) => Object.fromEntries(readdirSync(dir).sort().map(name => [name, readFileSync(join(dir, name), "utf8")]));
+const SENT = { confirm: (id: string) => `The confirm of ${id} was refused before this run sent anything, but an earlier run may have written notes. Cause: `, result: (id: string) => `The saved result of ${id} was not checked, but an earlier run may have written notes. Cause: ` };
+const UNKNOWN = { confirm: (id: string) => `The confirm of ${id} was refused before this run sent anything. It is unknown whether an earlier run wrote notes. Cause: `, result: (id: string) => `The saved result of ${id} was not checked. It is unknown whether an earlier run wrote notes. Cause: ` };
+
+test("#1198 AC1, AC4b: after a write, a changed or missing plan names --result, and --result names the manual check", async () => {
+  for (const marked of [false, true]) for (const gone of [false, true]) {
+    const f = await rig(1), id = await f.plan(), dir = join(f.base, "vault-plans"), file = join(dir, `${id}.json`);
+    expect(states(await f.confirm(id))).toEqual(["done"]);
+    if (gone) unlinkSync(file); else writeFileSync(file, readFileSync(file, "utf8").replace("data-tools", "data-toolz"));
+    const before = planFiles(dir), calls = f.calls().length;
+    expect((await failure(f.run(["--confirm", id], { marked }))).message).toBe(`${SENT.confirm(id)}No such vault plan, or it was changed. Run amem vault-promote --result ${id} ${HOW}`);
+    expect((await failure(f.run(["--result", id], { marked }))).message).toBe(`${SENT.result(id)}No such vault plan, or it was changed. ${MANUAL}`);
+    expect(planFiles(dir)).toEqual(before); expect(f.calls()).toHaveLength(calls); f.single(1);
+  }
+}, 120_000);
+
+test("#1198 AC1, AC2: after a write, a vmem that cannot be used names --result, on an expired plan too", async () => {
+  const f = await rig(1), id = await f.plan(), dir = join(f.base, "vault-plans"), path = f.env.PATH!;
+  expect(states(await f.confirm(id))).toEqual(["done"]);
+  const hang = join(f.root, "hang"); mkdirSync(hang); writeFileSync(join(hang, "vmem"), "#!/bin/sh\nexec sleep 60\n"); chmodSync(join(hang, "vmem"), 0o755);
+  const before = planFiles(dir), sent = f.writesSent();
+  const cases: [string, () => void][] = [
+    ["vmem is not installed or not on PATH. Install vault-mem 0.26.2 or later", () => { f.env.PATH = "/usr/bin:/bin"; }],
+    ["vmem 0.26.1 is not supported. Install vault-mem 0.26.2 or a later release", () => { f.env.PATH = path; f.configure({ version: "0.26.1" }); }],
+  ];
+  for (const [cause, arrange] of cases) {
+    arrange();
+    for (const marked of [false, true]) for (const now of [NOON, NOON + 2 * HOUR]) for (const mode of ["confirm", "result"] as const)
+      expect((await failure(f.run([`--${mode}`, id], { marked, now }))).message).toBe(`${SENT[mode](id)}${cause}. Once this is solved, run amem vault-promote --result ${id} ${HOW}`);
+  }
+  // The version check timeout, with a short limit instead of the 30 seconds of the command.
+  const { startVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
+  for (const mode of ["confirm", "result"] as const)
+    expect(() => startVaultPlan(f.base, id, accessOf(f), NOON, () => openVmem(f.base, { env: { ...f.env, PATH: `${hang}:/usr/bin:/bin` }, remaining: () => 200 }), mode === "result"))
+      .toThrow(`${SENT[mode](id)}vmem did not answer in time. Once this is solved, run amem vault-promote --result ${id} ${HOW}`);
+  // vmem starts, but cannot list the vaults.
+  f.configure({ fail: "vaults list" });
+  expect((await failure(f.run(["--result", id]))).message).toBe(`${SENT.result(id)}vmem refused the vault list: fixture failure. Once this is solved, run amem vault-promote --result ${id} ${HOW}`);
+  expect(planFiles(dir)).toEqual(before); expect(f.writesSent()).toBe(sent); f.single(1);
+  // Expiry alone never refuses a started plan.
+  f.configure(); expect(states(await f.confirm(id, { now: NOON + 2 * HOUR }))).toEqual(["done"]);
+}, 120_000);
+
+test("#1198 AC3: without an earlier write attempt every refusal keeps its text", async () => {
+  const NEW = "Make a new one with amem vault-promote --select.";
+  for (const started of [false, true]) {
+    const f = await rig(1), id = await f.plan(), dir = join(f.base, "vault-plans"), file = join(dir, `${id}.json`), path = f.env.PATH!, plan = readFileSync(file, "utf8");
+    if (started) { f.configure({ refuse: { [f.ids[0]!]: { code: "L09", message: "refused" } } }); expect(states(await f.confirm(id))).toEqual(["refused"]); expect(f.record(id).items[0]!.phase).toBe("pending"); }
+    for (const option of ["--confirm", "--result"]) for (const marked of [false, true]) {
+      const refused = async (now = NOON) => (await failure(f.run([option, id], { marked, now }))).message;
+      f.env.PATH = "/usr/bin:/bin"; expect(await refused()).toBe("vmem is not installed or not on PATH. Install vault-mem 0.26.2 or later, then run amem vault-promote again. Other amem commands do not need it.");
+      f.env.PATH = path; f.configure({ version: "0.26.1" }); expect(await refused()).toBe("vmem 0.26.1 is not supported. Install vault-mem 0.26.2 or a later release, then run amem vault-promote again.");
+      f.configure(); if (!started) expect(await refused(NOON + 2 * HOUR)).toBe(`This vault plan has expired. ${NEW}`);
+      writeFileSync(file, plan.replace("data-tools", "data-toolz")); expect(await refused()).toBe(`No such vault plan, or it was changed. ${NEW}`);
+      unlinkSync(file); expect(await refused()).toBe(`No such vault plan, or it was changed. ${NEW}`); writeFileSync(file, plan, { mode: 0o600 });
+    }
+  }
+}, 120_000);
+
+test("#1198 AC4, AC4b: a result that cannot be used is unknown, never nothing written", async () => {
+  for (const marked of [false, true]) {
+    const f = await rig(2), id = await f.plan([], [f.ids[0]!]), dir = join(f.base, "vault-plans"), file = join(dir, `${id}.result.json`);
+    const both = async (cause: string, solvable: boolean) => {
+      for (const mode of ["confirm", "result"] as const) {
+        const { message } = await failure(f.run([`--${mode}`, id], { marked })), check = `un amem vault-promote --result ${id} ${HOW}`;
+        expect(message).toBe(`${UNKNOWN[mode](id)}${cause}. ${solvable ? `Once this is solved, r${check}` : mode === "result" ? MANUAL : `R${check}`}`);
+        expect(message).not.toMatch(/nothing was/i); expect(message).not.toContain(f.root);
+      }
+    };
+    // Never confirmed: amem still reads no result in a directory that others can open.
+    chmodSync(dir, 0o755); try { await both("The vault-plans directory in the memory home is not a private directory of this user", true); } finally { chmodSync(dir, 0o700); }
+    // A system error names its code only.
+    chmodSync(dir, 0o000);
+    try { accessSync(dir, constants.X_OK); throw new Error("this test needs a user bound by file modes, not root"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error; }
+    try { await both("the saved plan or its result could not be read (EACCES)", true); } finally { chmodSync(dir, 0o700); }
+    expect(states(await f.confirm(id))).toEqual(["done"]);
+    const good = f.record(id), foreign = { ...good, items: [{ ...good.items[0]!, id: f.ids[1]! }] };
+    writeFileSync(file, "{}"); await both(`The saved result of ${id} cannot be read`, false);
+    writeFileSync(file, JSON.stringify({ ...foreign, items: [{ id: f.ids[1]!, phase: "pending", state: "not-started" }] })); await both(`The saved result of ${id} does not belong to its plan`, false);
+    // A foreign result that shows a sent item says so.
+    writeFileSync(file, JSON.stringify(foreign)); expect((await failure(f.run(["--confirm", id], { marked }))).message).toStartWith(SENT.confirm(id));
+    expect(readdirSync(dir).filter(name => name.endsWith(".tmp"))).toEqual([]); f.single(1);
+  }
+}, 120_000);
+
+test("#1198 AC5: a marked session gets fixed text when the policy withholds the cause, and nothing about a foreign project", async () => {
+  const f = await rig(1), id = await f.plan(), file = join(f.base, "vault-plans", `${id}.json`), plan = readFileSync(file, "utf8"), path = f.env.PATH!;
+  expect(states(await f.confirm(id))).toEqual(["done"]);
+  const elsewhere = join(f.root, "elsewhere"); mkdirSync(elsewhere); f.env.PATH = "/usr/bin:/bin";
+  const other = await failure(runCli(["vault-promote", "--confirm", id], { cwd: elsewhere, env: { ...f.env, CODEX_THREAD_ID: "fixture" }, stdinTTY: false, now: () => NOON }));
+  expect(other.message).toContain("another project"); expect(other.message).not.toMatch(/earlier run|--result/);
+  // The project is checked before the saved result, whatever state that is in, at the start and in the checks repeated by the run itself.
+  const resultFile = join(f.base, "vault-plans", `${id}.result.json`), good = readFileSync(resultFile, "utf8"), swapped = (phase: string) => JSON.stringify({ ...JSON.parse(good), items: [{ ...JSON.parse(good).items[0], id: "0".repeat(32), phase }] });
+  const { confirmVaultPlan, readVaultPlanResult } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts"), client = openVmem(f.base, { env: { ...f.env, PATH: path } });
+  for (const content of [good, good.replaceAll('"phase":"verified"', '"phase":"pending"'), swapped("verified"), swapped("pending"), "{}"]) {
+    writeFileSync(resultFile, content);
+    for (const option of ["--confirm", "--result"])
+      expect((await failure(runCli(["vault-promote", option, id], { cwd: elsewhere, env: { ...f.env, CODEX_THREAD_ID: "fixture" }, stdinTTY: false, now: () => NOON }))).message).toBe(other.message);
+    for (const run of [confirmVaultPlan, readVaultPlanResult])
+      expect((await failure(run(f.base, id, client, { ...accessOf(f), allowed: () => false }, { now: () => NOON, remaining: () => 60_000 }))).message).toBe(other.message);
+  }
+  expect(good).toContain('"phase":"verified"'); // so the all-pending case above differs from the sent one
+  writeFileSync(resultFile, good);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["vault-mem", "No such"] }), { mode: 0o600 });
+  const STEP = "vmem or amem refused a step [cause: vault_step_refused].", check = `amem vault-promote --result ${id} ${HOW}`;
+  for (const mode of ["confirm", "result"] as const) {
+    const withheld = (await failure(f.run([`--${mode}`, id], { marked: true }))).message;
+    expect(withheld).toStartWith(`${SENT[mode](id)}${STEP} Check that vmem runs`); expect(withheld).toEndWith(`After that, run ${check}`); expect(withheld).not.toContain("vault-mem");
+    expect((await failure(f.run([`--${mode}`, id]))).message).toContain("Install vault-mem");
+    writeFileSync(file, plan.replace("data-tools", "data-toolz"));
+    expect((await failure(f.run([`--${mode}`, id], { marked: true }))).message).toBe(`${SENT[mode](id)}${STEP} ${mode === "result" ? MANUAL : `Run ${check}`}`);
+    writeFileSync(file, plan);
+  }
+  // A policy that cannot be read withholds the cause in the same way.
+  writeFileSync(join(f.base, "amem.config.json"), "{", { mode: 0o600 });
+  for (const mode of ["confirm", "result"] as const) {
+    const unread = (await failure(f.run([`--${mode}`, id], { marked: true }))).message;
+    expect(unread).toStartWith(`${SENT[mode](id)}${STEP} Check that vmem runs`); expect(unread).toEndWith(`After that, run ${check}`); expect(unread).not.toContain("vault-mem");
+  }
+  f.env.PATH = path;
+}, 120_000);
+
+const NO_PROJECT = "This session's project could not be determined, so the plan was not checked and this run sent nothing. Check that the working directory still exists, is a readable project directory and that amem status works there, then run the same command again.";
+test("#1198 AC5b: a session whose project cannot be determined learns nothing about the saved result", async () => {
+  const f = await rig(1), id = await f.plan(), file = join(f.base, "vault-plans", `${id}.result.json`);
+  expect(states(await f.confirm(id))).toEqual(["done"]);
+  const good = readFileSync(file, "utf8"), record = JSON.parse(good), item = record.items[0], pending = { ...item, phase: "pending" }, other = "0".repeat(32);
+  expect(item.phase).toBe("verified");
+  const { confirmVaultPlan, readVaultPlanResult, startVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts"), client = openVmem(f.base, { env: f.env });
+  const access = { ...accessOf(f), allowed: (): boolean => { throw new Error(`EACCES: ${f.root}`); } }, options = { now: () => NOON, remaining: () => 60_000 };
+  let opened = 0; const open = () => { opened++; return client; }, sent = f.writesSent();
+  for (const items of [[item], [pending], [{ ...item, id: other }], [{ ...pending, id: other }], "unreadable", undefined]) {
+    if (items === undefined) unlinkSync(file); else writeFileSync(file, items === "unreadable" ? "{}" : JSON.stringify({ ...record, items }));
+    for (const reading of [false, true]) expect((await failure((async () => startVaultPlan(f.base, id, access, NOON, open, reading))())).message).toBe(NO_PROJECT);
+    for (const run of [confirmVaultPlan, readVaultPlanResult]) expect((await failure(run(f.base, id, client, access, options))).message).toBe(NO_PROJECT);
+  }
+  expect(opened).toBe(0); expect(f.writesSent()).toBe(sent);
+  // Through the CLI, a working directory that was removed is refused even earlier, with one generic text for every saved result.
+  const seen = new Set<string>();
+  for (const [n, content] of [good, "{}", undefined].entries()) for (const option of ["--confirm", "--result"]) {
+    if (content === undefined) rmSync(file, { force: true }); else writeFileSync(file, content);
+    const gone = join(f.root, `gone${n}${option}`); mkdirSync(gone);
+    const child = Bun.spawnSync(["/bin/sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", gone, process.execPath, join(import.meta.dir, "../bin/amem.js"), "vault-promote", option, id], { env: { ...f.env, AMEM_HOME: f.base, CODEX_THREAD_ID: "fixture" }, stdout: "pipe", stderr: "pipe" });
+    expect(child.exitCode).not.toBe(0); seen.add(child.stdout.toString() + child.stderr.toString());
+  }
+  expect(seen.size).toBe(1); expect([...seen][0]).toContain("amem: "); expect([...seen][0]).not.toMatch(/earlier run|--result|vp-/);
+}, 120_000);
+
+test("#1198: the plan check repeated under the lock names --result as well", async () => {
+  const f = await rig(1), id = await f.plan(), file = join(f.base, "vault-plans", `${id}.json`);
+  expect(states(await f.confirm(id))).toEqual(["done"]);
+  const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts"), client = openVmem(f.base, { env: f.env });
+  let reads = 0; // the first clock read belongs to the check before the lock
+  const now = () => { if (++reads === 2) unlinkSync(file); return NOON; };
+  expect((await failure(confirmVaultPlan(f.base, id, client, accessOf(f), { now, remaining: () => 60_000 }))).message).toBe(`${SENT.confirm(id)}No such vault plan, or it was changed. Run amem vault-promote --result ${id} ${HOW}`);
+  expect(reads).toBe(2);
+}, 60_000);
