@@ -1,3 +1,4 @@
+import { legacySummaryReceipt } from "../src/memory/capture-input.ts";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -41,4 +42,59 @@ test("receipt capture requires a stable timestamp and a bounded opaque digest be
     for (const receipt of ["", "not-a-digest", "a".repeat(65)]) expect(() => (store as ReceiptStore).append(input, { receipt })).toThrow();
     expect(store.rows()).toEqual([]);
   } finally { store.close(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("#1162 changed limits on a contended retry preserve the committed row and distinct publications", () => {
+  const home = mkdtempSync(join(tmpdir(), "amem-retry-"));
+  const options = { home, project: input.project, now: () => Date.parse(at), busyTimeoutMs: 0 };
+  const first = new CaptureStore(options);
+  const holder = new Database(join(first.dir, "capture.db"));
+  const stop = { ...input, event: "Stop", paths: ["a.ts", "b.ts"] };
+  const receipt = "a".repeat(64);
+  try {
+    first.append(stop, { receipt });
+    const original = first.rows();
+    holder.run("BEGIN IMMEDIATE");
+    const queued = new CaptureStore({ ...options, excerptBytes: 3, capturePaths: 1 });
+    try {
+      expect(queued.append(stop, { receipt })).toEqual({ spooled: true });
+      expect(queued.append(stop, { receipt: "b".repeat(64) })).toEqual({ spooled: true });
+    } finally { queued.close(); holder.run("ROLLBACK"); }
+    expect(first.drain()).toEqual({ drained: 1, skipped: 0 });
+    expect(first.rows()).toEqual([...original, expect.objectContaining({ excerpt: "pub", paths: ["a.ts"] })]);
+  } finally { holder.close(); first.close(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("#1162 bounded fallback inserts on overflow and leaves exact matches indexed", () => {
+  const home = mkdtempSync(join(tmpdir(), "amem-window-"));
+  const options = { home, project: input.project, now: () => Date.parse(at) };
+  const store = new CaptureStore(options);
+  const stop = { ...input, event: "Stop" };
+  const receipt = "a".repeat(64);
+  try {
+    const first = store.append(stop, { receipt });
+    for (let i = 0; i < 32; i++) store.append(stop);
+    expect(store.append(stop, { receipt })).toEqual({ ...first, already: true });
+    const tight = new CaptureStore({ ...options, excerptBytes: 3 });
+    try {
+      expect(tight.append(stop, { receipt })).toEqual({ id: 34 });
+      expect(tight.rows()).toHaveLength(34);
+    } finally { tight.close(); }
+  } finally { store.close(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("#1162 a direct summary retry can reconstruct either generation of key after a cap change", () => {
+  const home = mkdtempSync(join(tmpdir(), "amem-summary-"));
+  const options = { home, project: input.project, now: () => Date.parse(at) };
+  const store = new CaptureStore(options);
+  const tight = new CaptureStore({ ...options, excerptBytes: 3 });
+  try {
+    const recap = { ...input, event: "Recap", session: "a".repeat(16) };
+    for (const [receipt, legacy, key] of [["a", "b", "a"], ["c", "d", "d"]] as const) {
+      const first = store.append(recap, { receipt: key.repeat(64) });
+      const pair = { receipt: receipt.repeat(64), [legacySummaryReceipt]: legacy.repeat(64) };
+      expect(tight.append(recap, pair)).toEqual({ ...first, already: true });
+    }
+    expect(store.rows()).toHaveLength(2);
+  } finally { tight.close(); store.close(); rmSync(home, { recursive: true, force: true }); }
 });

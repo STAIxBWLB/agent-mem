@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - Matcher purges now complete when a capture database holds an offload watermark, a count of unarchived rows removed by the size cap, or the claude-mem prune mark. The rebuilt database keeps these values. If capture metadata is not recognized, the refusal now names `amem purge --resume`, which discards the incomplete stage and reopens the home. Refs #1190.
+- Hook replay now recognizes a committed row after excerpt, path or screening settings change. It keeps the first copy and checks up to 32 rows at the same timestamp. Refs #1162.
 
 ## 0.67.0
 
