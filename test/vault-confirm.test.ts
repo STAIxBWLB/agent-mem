@@ -571,6 +571,17 @@ test("#1198 AC5: a marked session gets fixed text when the policy withholds the 
   const elsewhere = join(f.root, "elsewhere"); mkdirSync(elsewhere); f.env.PATH = "/usr/bin:/bin";
   const other = await failure(runCli(["vault-promote", "--confirm", id], { cwd: elsewhere, env: { ...f.env, CODEX_THREAD_ID: "fixture" }, stdinTTY: false, now: () => NOON }));
   expect(other.message).toContain("another project"); expect(other.message).not.toMatch(/earlier run|--result/);
+  // The project is checked before the saved result, whatever state that is in, at the start and in the checks repeated by the run itself.
+  const resultFile = join(f.base, "vault-plans", `${id}.result.json`), good = readFileSync(resultFile, "utf8"), swapped = (phase: string) => JSON.stringify({ ...JSON.parse(good), items: [{ ...JSON.parse(good).items[0], id: "0".repeat(32), phase }] });
+  const { confirmVaultPlan, readVaultPlanResult } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts"), client = openVmem(f.base, { env: { ...f.env, PATH: path } });
+  for (const content of [good, swapped("verified"), swapped("pending"), "{}"]) {
+    writeFileSync(resultFile, content);
+    for (const option of ["--confirm", "--result"])
+      expect((await failure(runCli(["vault-promote", option, id], { cwd: elsewhere, env: { ...f.env, CODEX_THREAD_ID: "fixture" }, stdinTTY: false, now: () => NOON }))).message).toBe(other.message);
+    for (const run of [confirmVaultPlan, readVaultPlanResult])
+      expect((await failure(run(f.base, id, client, { ...accessOf(f), allowed: () => false }, { now: () => NOON, remaining: () => 60_000 }))).message).toBe(other.message);
+  }
+  writeFileSync(resultFile, good);
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["vault-mem", "No such"] }), { mode: 0o600 });
   const STEP = "vmem or amem refused a step [cause: vault_step_refused].", check = `amem vault-promote --result ${id} ${HOW}`;
   for (const mode of ["confirm", "result"] as const) {
@@ -580,6 +591,12 @@ test("#1198 AC5: a marked session gets fixed text when the policy withholds the 
     writeFileSync(file, plan.replace("data-tools", "data-toolz"));
     expect((await failure(f.run([`--${mode}`, id], { marked: true }))).message).toBe(`${SENT[mode](id)}${STEP} ${mode === "result" ? MANUAL : `Run ${check}`}`);
     writeFileSync(file, plan);
+  }
+  // A policy that cannot be read withholds the cause in the same way.
+  writeFileSync(join(f.base, "amem.config.json"), "{", { mode: 0o600 });
+  for (const mode of ["confirm", "result"] as const) {
+    const unread = (await failure(f.run([`--${mode}`, id], { marked: true }))).message;
+    expect(unread).toStartWith(`${SENT[mode](id)}${STEP} Check that vmem runs`); expect(unread).toEndWith(`After that, run ${check}`); expect(unread).not.toContain("vault-mem");
   }
   f.env.PATH = path;
 }, 120_000);

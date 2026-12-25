@@ -41,9 +41,11 @@ export function readVaultResult(base: string, id: string): VaultResultRecord | u
   } catch { /* refused below */ }
   throw new VaultPromoteRefusal(`The saved result of ${id} cannot be read, so it is unknown whether notes were written. Check the notes with vmem log grep and amem vault-candidates, then make a new plan for those that are still listed.`);
 }
+/** Whether vmem may have been asked to write any item of this record. */
+export const sentBefore = (record: VaultResultRecord): boolean => record.items.some(item => item.phase !== "pending");
 /** Whether an earlier confirm of this plan may have asked vmem to write. Only reads; a record that cannot be read is unknown, never "none". */
 export function earlierVaultWrite(base: string, id: string): "none" | "sent" | "unknown" {
-  try { return readVaultResult(base, id)?.items.some(item => item.phase !== "pending") ? "sent" : "none"; } catch { return "unknown"; }
+  try { const record = readVaultResult(base, id); return record && sentBefore(record) ? "sent" : "none"; } catch { return "unknown"; }
 }
 /** Replaced as a whole and flushed: after a crash the file holds the old record or the new one. */
 export function saveVaultResult(base: string, record: VaultResultRecord): void {

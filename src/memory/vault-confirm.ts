@@ -4,7 +4,7 @@ import type { View } from "./store.ts";
 export { PLAN_ID } from "./vault-plan-store.ts";
 import { plansDir, privatePlansDir, readStartedVaultPlan, readVaultPlan, type StoredVaultPlanItem, type VaultPlanBody } from "./vault-plan-store.ts";
 import { unrecordable, vaultContentDigest } from "./vault-promote.ts";
-import { earlierVaultWrite, readVaultResult, saveVaultResult, type VaultFieldState, type VaultResultItem, type VaultResultRecord, type VaultResultState } from "./vault-result-store.ts";
+import { earlierVaultWrite, readVaultResult, saveVaultResult, sentBefore, type VaultFieldState, type VaultResultItem, type VaultResultRecord, type VaultResultState } from "./vault-result-store.ts";
 import { VaultPromoteRefusal, type VmemClient, type VmemIssue, type VmemPreview, type VmemPreviewRequest, type VmemVault } from "./vmem-client.ts";
 
 /**
@@ -92,9 +92,12 @@ export class VaultStartRefused extends VaultPromoteRefusal {
   }
 }
 class ForeignResult extends VaultPromoteRefusal {}
+/** Passes `beforeItems` as it is: it must not tell a session of another project about an earlier run. */
+class ForeignProject extends VaultPromoteRefusal {}
 /** The one way out for every refusal before the item step. Without an earlier write the refusal keeps its own text. */
 function beforeItems<T>(base: string, planId: string, reading: boolean, step: "plan" | "vmem", work: () => T): T {
   try { return work(); } catch (error) {
+    if (error instanceof ForeignProject) throw error;
     const saved = earlierVaultWrite(base, planId), earlier = saved === "none" && error instanceof ForeignResult ? "unknown" : saved;
     if (earlier === "none") throw error;
     let solvable = step === "vmem" || !(error instanceof VaultPromoteRefusal);
@@ -104,7 +107,7 @@ function beforeItems<T>(base: string, planId: string, reading: boolean, step: "p
 }
 
 export async function confirmVaultPlan(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions): Promise<VaultResultReport> {
-  beforeItems(base, planId, false, "plan", () => loadPlan(base, planId, options.now()));
+  checkPlan(base, planId, access, options.now(), false);
   // Held for the whole run and released by the system when this process ends. vmem never takes it.
   const release = acquireMutation(plansDir(base), base, undefined, 0);
   if (!release) throw new VaultPromoteRefusal("Another vault-promote confirm is running in this memory home, so nothing was written. Wait for it, then run the same command again.");
@@ -118,29 +121,28 @@ export async function readVaultPlanResult(base: string, planId: string, client: 
   return run(base, planId, client, access, options, false, { earlier: false, now: false });
 }
 
-function loadPlan(base: string, planId: string, now: number): { body: VaultPlanBody; expired: boolean; record: VaultResultRecord } {
+/** Everything that can refuse the whole plan without vmem. The project is checked before anything of the saved result is read or reported. */
+function loadPlan(base: string, planId: string, access: VaultItemAccess, now: number): { body: VaultPlanBody; expired: boolean; record: VaultResultRecord } {
+  let started: ReturnType<typeof readStartedVaultPlan>;
+  // Without the plan the project is unknown. A result that cannot be read either is then the more exact cause.
+  try { started = readStartedVaultPlan(base, planId, now); } catch (error) { readVaultResult(base, planId); throw error; }
+  const { body, expired } = started;
+  if (body.items.some(item => !access.allowed(item.project))) throw new ForeignProject("This plan holds notes of another project. An agent-marked session can confirm only notes of its own project. Nothing was written.");
   const saved = readVaultResult(base, planId);
-  const { body, expired } = saved ? readStartedVaultPlan(base, planId, now) : { body: readVaultPlan(base, planId, now), expired: false };
-  if (saved && (saved.items.length !== body.items.length || saved.items.some((item, i) => item.id !== body.items[i]!.id))) throw new ForeignResult(`The saved result of ${planId} does not belong to its plan, so nothing was written. Make a new plan with amem vault-promote --select.`);
-  return { body, expired, record: saved ?? { schema: "agent-mem.vault-result/v1", planId, updatedAt: new Date(now).toISOString(), items: body.items.map(item => ({ id: item.id, phase: "pending", state: "not-started" })) } };
+  if (!saved) readVaultPlan(base, planId, now); // a plan that was never confirmed is refused once it has expired
+  if (saved && (saved.items.length !== body.items.length || saved.items.some((item, i) => item.id !== body.items[i]!.id))) throw new ForeignResult(`The saved result of ${planId} does not belong to its plan, so it is unknown whether notes were written. Check the notes with vmem log grep and amem vault-candidates, then make a new plan for those that are still listed.`);
+  return { body, expired: saved !== undefined && expired, record: saved ?? { schema: "agent-mem.vault-result/v1", planId, updatedAt: new Date(now).toISOString(), items: body.items.map(item => ({ id: item.id, phase: "pending", state: "not-started" })) } };
 }
-
-/** Everything that can refuse the whole plan without vmem. */
-function checkVaultPlanStart(base: string, planId: string, access: VaultItemAccess, now: number, reading: boolean): ReturnType<typeof loadPlan> {
-  const loaded = beforeItems(base, planId, reading, "plan", () => loadPlan(base, planId, now));
-  // Outside beforeItems: this refusal must not tell another project's session about an earlier run.
-  if (loaded.body.items.some(item => !access.allowed(item.project))) throw new VaultPromoteRefusal("This plan holds notes of another project. An agent-marked session can confirm only notes of its own project. Nothing was written.");
-  return loaded;
-}
+const checkPlan = (base: string, planId: string, access: VaultItemAccess, now: number, reading: boolean) => beforeItems(base, planId, reading, "plan", () => loadPlan(base, planId, access, now));
 /** The plan is checked before vmem is started. */
 export function startVaultPlan(base: string, planId: string, access: VaultItemAccess, now: number, open: () => VmemClient, reading: boolean): VmemClient {
-  checkVaultPlanStart(base, planId, access, now, reading);
+  checkPlan(base, planId, access, now, reading);
   return beforeItems(base, planId, reading, "vmem", open);
 }
 
 async function run(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions, writes: boolean, progress: VaultProgress): Promise<VaultResultReport> {
-  const { body, expired, record } = checkVaultPlanStart(base, planId, access, options.now(), !writes);
-  progress.earlier = record.items.some(item => item.phase !== "pending");
+  const { body, expired, record } = checkPlan(base, planId, access, options.now(), !writes);
+  progress.earlier = sentBefore(record);
   const save = () => { if (!writes) return; record.updatedAt = new Date(options.now()).toISOString(); saveVaultResult(base, record); };
   const vaults = writes ? client.vaults() : beforeItems(base, planId, true, "vmem", () => client.vaults()); // a confirm reports it through `progress`
   const vault = vaults.find(entry => entry.id === body.vault.id);
