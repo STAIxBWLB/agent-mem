@@ -602,6 +602,32 @@ test("#1198 AC5: a marked session gets fixed text when the policy withholds the 
   f.env.PATH = path;
 }, 120_000);
 
+const NO_PROJECT = "This session's project could not be determined, so the plan was not checked and this run sent nothing. Check that the working directory still exists, is a readable project directory and that amem status works there, then run the same command again.";
+test("#1198 AC5b: a session whose project cannot be determined learns nothing about the saved result", async () => {
+  const f = await rig(1), id = await f.plan(), file = join(f.base, "vault-plans", `${id}.result.json`);
+  expect(states(await f.confirm(id))).toEqual(["done"]);
+  const good = readFileSync(file, "utf8"), record = JSON.parse(good), item = record.items[0], pending = { ...item, phase: "pending" }, other = "0".repeat(32);
+  expect(item.phase).toBe("verified");
+  const { confirmVaultPlan, readVaultPlanResult, startVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts"), client = openVmem(f.base, { env: f.env });
+  const access = { ...accessOf(f), allowed: (): boolean => { throw new Error(`EACCES: ${f.root}`); } }, options = { now: () => NOON, remaining: () => 60_000 };
+  let opened = 0; const open = () => { opened++; return client; }, sent = f.writesSent();
+  for (const items of [[item], [pending], [{ ...item, id: other }], [{ ...pending, id: other }], "unreadable", undefined]) {
+    if (items === undefined) unlinkSync(file); else writeFileSync(file, items === "unreadable" ? "{}" : JSON.stringify({ ...record, items }));
+    for (const reading of [false, true]) expect((await failure((async () => startVaultPlan(f.base, id, access, NOON, open, reading))())).message).toBe(NO_PROJECT);
+    for (const run of [confirmVaultPlan, readVaultPlanResult]) expect((await failure(run(f.base, id, client, access, options))).message).toBe(NO_PROJECT);
+  }
+  expect(opened).toBe(0); expect(f.writesSent()).toBe(sent);
+  // Through the CLI, a working directory that was removed is refused even earlier, with one generic text for every saved result.
+  const seen = new Set<string>();
+  for (const [n, content] of [good, "{}", undefined].entries()) for (const option of ["--confirm", "--result"]) {
+    if (content === undefined) rmSync(file, { force: true }); else writeFileSync(file, content);
+    const gone = join(f.root, `gone${n}${option}`); mkdirSync(gone);
+    const child = Bun.spawnSync(["/bin/sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", gone, process.execPath, join(import.meta.dir, "../bin/amem.js"), "vault-promote", option, id], { env: { ...f.env, AMEM_HOME: f.base, CODEX_THREAD_ID: "fixture" }, stdout: "pipe", stderr: "pipe" });
+    expect(child.exitCode).not.toBe(0); seen.add(child.stdout.toString() + child.stderr.toString());
+  }
+  expect(seen.size).toBe(1); expect([...seen][0]).toContain("amem: "); expect([...seen][0]).not.toMatch(/earlier run|--result|vp-/);
+}, 120_000);
+
 test("#1198: the plan check repeated under the lock names --result as well", async () => {
   const f = await rig(1), id = await f.plan(), file = join(f.base, "vault-plans", `${id}.json`);
   expect(states(await f.confirm(id))).toEqual(["done"]);

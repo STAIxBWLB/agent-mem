@@ -94,6 +94,14 @@ export class VaultStartRefused extends VaultPromoteRefusal {
 class ForeignResult extends VaultPromoteRefusal {}
 /** Passes `beforeItems` as it is: it must not tell a session of another project about an earlier run. */
 class ForeignProject extends VaultPromoteRefusal {}
+/** The session's own project is unknown, so it is refused like a foreign one. The text is fixed, so no policy needs to admit it. */
+class UnknownProject extends ForeignProject {
+  readonly withheld: string;
+  constructor() {
+    super("This session's project could not be determined, so the plan was not checked and this run sent nothing. Check that the working directory still exists, is a readable project directory and that amem status works there, then run the same command again.");
+    this.withheld = this.message;
+  }
+}
 /** The one way out for every refusal before the item step. Without an earlier write the refusal keeps its own text. */
 function beforeItems<T>(base: string, planId: string, reading: boolean, step: "plan" | "vmem", work: () => T): T {
   try { return work(); } catch (error) {
@@ -127,7 +135,9 @@ function loadPlan(base: string, planId: string, access: VaultItemAccess, now: nu
   // Without the plan the project is unknown. A result that cannot be read either is then the more exact cause.
   try { started = readStartedVaultPlan(base, planId, now); } catch (error) { readVaultResult(base, planId); throw error; }
   const { body, expired } = started;
-  if (body.items.some(item => !access.allowed(item.project))) throw new ForeignProject("This plan holds notes of another project. An agent-marked session can confirm only notes of its own project. Nothing was written.");
+  let allowed: boolean;
+  try { allowed = body.items.every(item => access.allowed(item.project)); } catch { throw new UnknownProject(); }
+  if (!allowed) throw new ForeignProject("This plan holds notes of another project. An agent-marked session can confirm only notes of its own project. Nothing was written.");
   const saved = readVaultResult(base, planId);
   if (!saved) readVaultPlan(base, planId, now); // a plan that was never confirmed is refused once it has expired
   if (saved && (saved.items.length !== body.items.length || saved.items.some((item, i) => item.id !== body.items[i]!.id))) throw new ForeignResult(`The saved result of ${planId} does not belong to its plan, so it is unknown whether notes were written. Check the notes with vmem log grep and amem vault-candidates, then make a new plan for those that are still listed.`);
