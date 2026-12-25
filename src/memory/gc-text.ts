@@ -3,12 +3,15 @@ import { Report } from "@staix/cli-output";
 import { PLAIN, singleLine, type Style } from "./style.ts";
 import type { GcResult, GcShardResult } from "./gc.ts";
 
+const unsafeRetry = "Restore regular directories and a matching project.json, then retry amem gc";
 const holdRetry = "Check the capture store, candidate store and alias log, then retry amem gc --confirm.";
 const heldCount = (row: GcShardResult) => `${row.heldUnknown ? "at least " : ""}${row.held} held for pending candidates`;
 
 /** #592: the human gc output, kept out of gc.ts so the write path never imports the output package. */
 /** The non-JSON rendering of `amem gc`. */
 export function gcText(result: GcResult, render?: { columns?: number; style?: Style; next?: string }): string {
+  const unsafe = result.skipped.some(row => row.reason === "unsafe shard");
+  const remedy = unsafeRetry + (result.dryRun ? "." : " --confirm.");
   const retired = result.retiredIndexes;
   const indexes = retired && [
     `Retired index files ${result.dryRun ? "eligible" : "removed"}: ${retired.files} (${retired.bytes} bytes).`,
@@ -17,10 +20,15 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
   if (render) {
     const s = render.style ?? PLAIN, out = new Report(render.columns ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
     out.header("amem", retired ? "Memory cleanup" : "Capture cleanup"); out.section(result.dryRun ? "Preview" : "Results");
-    const countFailed = result.shards.some(row => row.remainingUnknown) || result.skipped.some(row => row.reason === "unsafe shard");
-    out.bullet(result.dryRun ? "pending" : countFailed ? "warn" : "ok", result.dryRun ? "Review the cleanup before confirming." : countFailed ? "Cleanup ran, but the remaining backlog could not be verified." : "Cleanup completed.");
+    const countFailed = result.shards.some(row => row.remainingUnknown);
+    if (unsafe) {
+      out.bullet("warn", "Cleanup skipped unsafe shards.");
+      out.note(remedy);
+    } else {
+      out.bullet(result.dryRun ? "pending" : countFailed ? "warn" : "ok", result.dryRun ? "Review the cleanup before confirming." : countFailed ? "Cleanup ran, but the remaining backlog could not be verified." : "Cleanup completed.");
+    }
     if (result.shards.length) out.table(["PROJECT", "EXPIRED", "TRIMMED", "STATE"], result.shards.map(row => [row.key, String(row.expired), String(row.trimmed), [row.remainingOverCap ? "over cap" : "within cap", ...(row.remainingExpired ? [`${row.remainingExpired} expired left`] : []), ...(row.remainingUnknown && !row.heldUnknown ? ["remainder count failed"] : []), ...(row.heldUnknown ? ["held count unknown"] : []), ...(row.held ? [heldCount(row)] : []), ...(row.heldTrimmed ? [`${row.heldTrimmed} held ${result.dryRun ? "would be removed" : "removed"} as last resort`] : []), ...(row.heldLoss ? [`${row.heldLoss} held removed in total`] : [])].join(", ")]), 0);
-    else out.note("No project shards.");
+    else if (!unsafe) out.note("No project shards.");
     for (const row of result.skipped) out.bullet("absent", `${row.key}: skipped (${row.reason})`);
     if (indexes) for (const line of indexes) out.note(line);
     // #1104 AC5: a bounded run can leave expired rows; the next confirmed run continues, then `amem capture compact` returns the space.
@@ -37,5 +45,6 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
   }
   const lines = result.shards.map(s => `${s.key}: ${result.dryRun ? `${s.expired} expired row(s) would go` : `${s.expired} expired, ${s.trimmed} trimmed`}${s.remainingOverCap ? "; still over its cap, run gc again" : ""}${s.remainingExpired ? `; ${s.remainingExpired} expired left, run gc again` : ""}${s.remainingUnknown && !s.heldUnknown ? "; could not count the expired rows left" : ""}${s.heldUnknown ? `; held count unknown. ${holdRetry}` : ""}${s.held ? `; ${heldCount(s)}` : ""}${s.heldTrimmed ? `; ${s.heldTrimmed} held ${result.dryRun ? "would be removed" : "removed"} as last resort` : ""}${s.heldLoss ? `; ${s.heldLoss} held removed in total` : ""}`);
   for (const s of result.skipped) lines.push(`${s.key}: skipped (${s.reason})`);
+  if (unsafe) lines.push(remedy);
   return [...(lines.length ? lines : ["no project shards"]), ...(indexes ?? [])].join("\n");
 }

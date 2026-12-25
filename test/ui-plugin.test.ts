@@ -1190,10 +1190,16 @@ test("#1121 unsafe GC returns a failing exit and console result without printing
   process.env.AMEM_HOME = f.base;
   const out = await runCli(["gc", "--confirm"], { cwd: f.root, env: {}, stdinTTY: true, onExitCode: n => codes.push(n) });
   expect(codes).toContain(1);
-  expect(out).toContain("unsafe shard");
   expect(out).not.toContain("Cleanup completed.");
-  expect(out).not.toContain(external);
+  expect(out).not.toContain("remaining backlog could not be verified");
   const preview = await provider.action({ action: "gc" }) as { fingerprint: string };
-  expect(await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint }))
-    .toMatchObject({ ok: false, error: expect.stringContaining("unsafe shard") });
+  const result = await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint }) as { ok: boolean; error: string };
+  expect(result.ok).toBe(false);
+  for (const text of [out, result.error]) {
+    expect(text).toContain("unsafe shard");
+    expect(text).toContain("Restore regular directories");
+    expect(text).toContain("matching project.json");
+    expect(text).toMatch(/amem\s+gc\s+--confirm/);
+    expect(text).not.toContain(external);
+  }
 });
