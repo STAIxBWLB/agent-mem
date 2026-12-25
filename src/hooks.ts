@@ -169,34 +169,26 @@ const publicBefore = async (policy: MemoryPolicy, value: unknown, deadline: numb
   return approved == null ? approved : approved === true;
 };
 
-async function validateGeminiBeforeAgentInput(input: Record<string, string>, options: HookOptions, base: string, deadline: number): Promise<Record<string, string> | undefined> {
-  if (options.policy?.host) return undefined;
-  try {
-    const policy = createStandalonePolicy(configuredPolicyOptions(base, options.cwd, options.policy));
-    if (!await publicBefore(policy, input, deadline)) return undefined;
-    const clone: unknown = structuredClone(input);
-    if (!clone || typeof clone !== "object" || Array.isArray(clone)
-      || (Object.getPrototypeOf(clone) !== Object.prototype && Object.getPrototypeOf(clone) !== null)
-      || Buffer.byteLength(JSON.stringify(clone)) > HOOK_INPUT_BYTES) return undefined;
-    const value = clone as Record<string, string>;
-    if (!await publicBefore(policy, value, deadline) || value.hook_event_name !== "BeforeAgent"
-      || realPath(value.cwd!) !== realPath(options.cwd)) return undefined;
-    if (!await publicBefore(policy, { cwd: realPath(options.cwd) }, deadline)) return undefined;
-    return value;
-  } catch { return undefined; }
+function geminiDeadline(): undefined {
+  const token = process.env.AMEM_REAP_DIAGNOSTIC;
+  if (token?.startsWith("before-agent:")) {
+    try { require("./gemini-transcript.ts").writeGeminiDeadline(token, compiled); } catch { /* check only */ }
+  }
 }
 
 /** Gemini's transcript probe runs before any brief work; a used or unreadable session stays silent. */
-async function geminiBeforeAgentContext(input: Record<string, string>, options: HookOptions, base: string, deadline: number): Promise<string | undefined> {
-  const { probeGeminiTranscriptState } = await import("./gemini-transcript.ts");
-  const clean = await validateGeminiBeforeAgentInput(input, options, base, deadline);
+async function geminiBeforeAgentContext(input: Record<string, string>, options: HookOptions, base: string, deadline: number, expired?: () => undefined): Promise<string | undefined> {
+  const { probeGeminiTranscriptState, validateGeminiBeforeAgentInput } = await import("./gemini-transcript.ts");
+  const clean = await validateGeminiBeforeAgentInput(input, options, base, deadline, publicBefore, expired);
   if (!clean) return undefined;
   const cwd = realPath(options.cwd);
-  const state = await probeGeminiTranscriptState(clean.transcript_path!, { cwd: clean.cwd!, base, deadline, policy: options.policy });
-  if (state !== "fresh" || deadline - performance.now() <= 0) return undefined;
+  const state = await probeGeminiTranscriptState(clean.transcript_path!, { cwd: clean.cwd!, base, deadline, policy: options.policy, expired });
+  if (state !== "fresh") return;
+  if (deadline - performance.now() <= 0) return expired?.();
 
   const scope = hookCaptureScope(cwd, base), remaining = () => deadline - performance.now();
-  if (!scope || remaining() <= 0) return undefined;
+  if (!scope) return;
+  if (remaining() <= 0) return expired?.();
   const projectUsage: HookNativeUsage = { rssKB: 0, rawRssKB: 0 }, signatureUsage: HookNativeUsage = { rssKB: 0, rawRssKB: 0 };
   const nativeRemaining = () => remaining() - 15;
   const metadata = await Promise.allSettled([
@@ -205,7 +197,14 @@ async function geminiBeforeAgentContext(input: Record<string, string>, options: 
     import("./session-brief.ts"),
   ] as const);
   const [identity, owner, briefModule] = metadata;
-  if (identity.status !== "fulfilled" || owner.status !== "fulfilled" || briefModule.status !== "fulfilled" || remaining() <= 0) return undefined;
+  if (briefModule.status !== "fulfilled") return;
+  if (identity.status !== "fulfilled" || owner.status !== "fulfilled") {
+    // An incomplete pipe alone cannot prove the native watchdog fired.
+    if ([identity, owner].every(r => r.status === "fulfilled" || (r.reason instanceof Error &&
+      (r.reason.message === "native metadata deadline" || r.reason.message === "project deadline")))) return expired?.();
+    return;
+  }
+  if (remaining() <= 0) return expired?.();
   try {
     const project = resolveAlias(base, identity.value);
     roots().observeRoot(base, cwd, identity.value);
@@ -215,7 +214,10 @@ async function geminiBeforeAgentContext(input: Record<string, string>, options: 
       cwd, base, project, maxTokens,
       policy: options.policy, nativeSession: { signature: owner.value }, projectFromCwd: true, timeRemaining: remaining,
     });
-    if (remaining() <= 0 || hookCaptureScope(cwd, base) !== scope || !await publicBefore(policy, { context: brief.context }, deadline)) return undefined;
+    if (remaining() <= 0) return brief.context ? expired?.() : undefined;
+    if (hookCaptureScope(cwd, base) !== scope) return;
+    const approved = await publicBefore(policy, { context: brief.context }, deadline);
+    if (!approved) return approved === undefined && brief.context ? expired?.() : undefined;
     const context = joinedContext(brief.context, "", maxTokens);
     return context || undefined;
   } catch { return undefined; }
@@ -707,7 +709,10 @@ export async function hookMain(args: readonly string[], startedAt = performance.
     const intakeDeadline = performance.now() + 50;
     for (;;) {
       const next = await before(reader.read(), intakeDeadline, null);
-      if (!next) { decision?.skip("deadline", next === null ? "error" : "deadline"); return ""; }
+      if (!next) {
+        if (geminiBeforeAgent && next === undefined) geminiDeadline();
+        decision?.skip("deadline", next === null ? "error" : "deadline"); return "";
+      }
       if (next.done) break;
       if (length + next.value.byteLength > HOOK_INPUT_BYTES) return "";
       chunks.push(next.value); length += next.value.byteLength;
@@ -721,7 +726,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
       const { sanitizeGeminiBeforeAgentInput } = await import("./gemini-transcript.ts");
       const sanitized = sanitizeGeminiBeforeAgentInput(input);
       if (!sanitized) return "";
-      const context = await geminiBeforeAgentContext(sanitized, { cwd: process.cwd(), geminiBeforeAgent: true }, canonicalPath(memoryHome()), startedAt + deadlineMs - 3);
+      const context = await geminiBeforeAgentContext(sanitized, { cwd: process.cwd(), geminiBeforeAgent: true }, canonicalPath(memoryHome()), startedAt + deadlineMs - 3, geminiDeadline);
       return context === undefined ? "" : JSON.stringify({ hookSpecificOutput: { hookEventName: "BeforeAgent", additionalContext: context } });
     }
     if (args[0] === "SessionStart" && metricInputString(input, "source") !== "resume") brief = { work: "unknown", curated: "unknown", capture: "unknown" };

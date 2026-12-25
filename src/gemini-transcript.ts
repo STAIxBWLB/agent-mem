@@ -1,6 +1,9 @@
+import { HOOK_INPUT_BYTES } from "./hook-contract.ts";
+import type { HookOptions } from "./hooks.ts";
+import type { MemoryPolicy } from "./memory/policy.ts";
 import { types } from "node:util";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
@@ -84,15 +87,15 @@ export function geminiTranscriptHasPriorTurn(replay: GeminiReplay): boolean | un
 }
 
 /** Classify a Gemini transcript with bounded, policy-screened reads and without retaining prompt text. */
-export async function probeGeminiTranscriptState(transcriptPath: string, options: { cwd: string; base: string; deadline: number; maxBytes?: number; policy?: StandalonePolicyOptions }): Promise<"fresh" | "used" | undefined> {
+export async function probeGeminiTranscriptState(transcriptPath: string, options: { cwd: string; base: string; deadline: number; maxBytes?: number; policy?: StandalonePolicyOptions; expired?: () => undefined }): Promise<"fresh" | "used" | undefined> {
   const maxBytes = options.maxBytes ?? GEMINI_TRANSCRIPT_PROBE_BYTES;
   if (!isAbsolute(transcriptPath) || transcriptPath.length > 4096 || transcriptPath.includes("\0")
     || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(transcriptPath) || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > GEMINI_TRANSCRIPT_PROBE_BYTES) return;
   const within = async <T>(work: Promise<T>): Promise<T | undefined> => {
     const remaining = options.deadline - performance.now();
-    if (remaining <= 0) return;
+    if (remaining <= 0) return options.expired?.();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    try { return await Promise.race([work.catch(() => undefined), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), remaining); })]); }
+    try { return await Promise.race([work.catch(() => undefined), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(options.expired?.()), remaining); })]); }
     finally { if (timer) clearTimeout(timer); }
   };
   let fd: number | undefined;
@@ -110,7 +113,7 @@ export async function probeGeminiTranscriptState(transcriptPath: string, options
     const bytes = Buffer.alloc(initial.size);
     let offset = 0;
     while (offset < bytes.length) {
-      if (options.deadline - performance.now() <= 0) return;
+      if (options.deadline - performance.now() <= 0) return options.expired?.();
       const read = readSync(fd, bytes, offset, Math.min(bytes.length - offset, 16 * 1024), offset);
       if (read <= 0) return;
       offset += read;
@@ -120,8 +123,51 @@ export async function probeGeminiTranscriptState(transcriptPath: string, options
       || initial.dev !== final.dev || initial.ino !== final.ino || initial.size !== final.size || initial.mtimeMs !== final.mtimeMs
       || finalPath.dev !== final.dev || finalPath.ino !== final.ino || finalPath.size !== final.size || finalPath.mtimeMs !== final.mtimeMs) return;
     const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    const state = geminiTranscriptHasPriorTurn(replayGemini(source, { timeRemaining: () => options.deadline - performance.now() }));
+    const replay = replayGemini(source, { timeRemaining: () => options.deadline - performance.now() });
+    if (replay.interrupted && !replay.invalid) return options.expired?.();
+    const state = geminiTranscriptHasPriorTurn(replay);
     return state === undefined ? undefined : state ? "used" : "fresh";
   } catch { return; }
   finally { if (fd !== undefined) try { closeSync(fd); } catch { /* A refused probe never changes hook output. */ } }
+}
+
+export async function validateGeminiBeforeAgentInput(input: Record<string, string>, options: HookOptions, base: string, deadline: number,
+  publicBefore: (policy: MemoryPolicy, value: unknown, deadline: number) => Promise<boolean | null | undefined>, expired?: () => undefined): Promise<Record<string, string> | undefined> {
+  if (options.policy?.host) return undefined;
+  try {
+    const policy = createStandalonePolicy(configuredPolicyOptions(base, options.cwd, options.policy));
+    const first = await publicBefore(policy, input, deadline);
+    if (!first) return first === undefined ? expired?.() : undefined;
+    const clone: unknown = structuredClone(input);
+    if (!clone || typeof clone !== "object" || Array.isArray(clone)
+      || (Object.getPrototypeOf(clone) !== Object.prototype && Object.getPrototypeOf(clone) !== null)
+      || Buffer.byteLength(JSON.stringify(clone)) > HOOK_INPUT_BYTES) return undefined;
+    const value = clone as Record<string, string>;
+    const second = await publicBefore(policy, value, deadline);
+    if (!second) return second === undefined ? expired?.() : undefined;
+    if (value.hook_event_name !== "BeforeAgent"
+      || realPath(value.cwd!) !== realPath(options.cwd)) return undefined;
+    const directory = await publicBefore(policy, { cwd: realPath(options.cwd) }, deadline);
+    if (!directory) return directory === undefined ? expired?.() : undefined;
+    return value;
+  } catch { return undefined; }
+}
+
+// Installed check only. No path comes from the diagnostic value. "1" remains
+// the worker reap diagnostic and cannot select a BeforeAgent marker.
+export function writeGeminiDeadline(token: string, compiled: boolean): void {
+  try {
+    const base = process.env.AMEM_HOME;
+    if (!base || !isAbsolute(base) || basename(base) !== "memory") return;
+    const root = dirname(base), dir = lstatSync(root);
+    if (!basename(root).startsWith("amem-hooks-") || !dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o077)) return;
+    const file = join(root, "before-agent.fifo");
+    const matches = (stat: import("node:fs").BigIntStats) => stat.isFIFO() && stat.nlink === 1n &&
+      stat.uid === BigInt(dir.uid) && (stat.mode & 0o7777n) === 0o600n &&
+      token === `before-agent:${compiled ? "compiled" : "jit"}:${stat.dev}:${stat.ino}`;
+    if (!matches(lstatSync(file, { bigint: true }))) return;
+    const fd = openSync(file, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try { if (matches(fstatSync(fd, { bigint: true }))) writeSync(fd, "D"); }
+    finally { closeSync(fd); }
+  } catch { /* Failed diagnostics cannot affect a hook. */ }
 }

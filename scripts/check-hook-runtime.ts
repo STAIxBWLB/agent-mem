@@ -1,5 +1,5 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, openSync, readSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { recordContextData } from "../src/hook-record.ts";
@@ -407,15 +407,21 @@ export function seededDifference(event: string, run: number, reference: CallResu
 }
 
 type SessionArm = "compiled" | "jit";
-type SessionObservation = CallResult | {
+type SessionObservation = CallResult | HostObservation;
+type HostObservation = {
+  beforeAgentOmission?: "deadline";
   view: HostView;
   metric: Record<string, unknown>;
   wallMs: number;
 };
 
-function partialDeadline(stdout: string): boolean {
+function partialDeadline(stdout: string, expectedEvent?: string): boolean {
   let context: unknown;
-  try { context = JSON.parse(stdout).hookSpecificOutput.additionalContext; } catch { return false; }
+  try {
+    const output = JSON.parse(stdout).hookSpecificOutput;
+    if (expectedEvent && output.hookEventName !== expectedEvent) return false;
+    context = output.additionalContext;
+  } catch { return false; }
   if (typeof context !== "string") return false;
   // Only the hook's header can supply a reason. An entry can itself quote an entire header.
   const header = recordContextData(context).split("\n", 1)[0]!;
@@ -428,39 +434,46 @@ function partialDeadline(stdout: string): boolean {
   return false;
 }
 
-function deadlineOnly(row: SessionObservation, arm: SessionArm): "empty" | "partial" | undefined {
+function cleanHost(row: HostObservation, arm: SessionArm, gemini: boolean): boolean {
+  const { view, metric } = row;
+  if (!Number.isFinite(row.wallMs) || row.wallMs < 0 || view.exit !== 0 || view.signal !== null || view.stderr !== "" ||
+      view.spool !== 0 || view.rows?.length !== 1 || view.rows[0] !== seedRow) return false;
+  if (gemini) return Object.keys(metric).length === 0;
+  return !row.beforeAgentOmission && metric.hookRuntime === (arm === "compiled" ? "parent" : undefined)
+    && !metric.abandonedChildren && !metric.captureDrops && Number.isFinite(metric.wallMs)
+    && (arm !== "compiled" || typeof metric.rssMB === "number" && metric.rssMB > 0 && metric.rssMB < R2_RSS_CEILING_MB);
+}
+
+function deadlineOnly(row: SessionObservation, arm: SessionArm, gemini = false): "empty" | "partial" | undefined {
   if (!Number.isFinite(row.wallMs) || row.wallMs < 0) return;
   const runtime = arm === "compiled" ? "parent" : undefined;
-  const rss = "view" in row ? row.metric.rssMB : row.rssMB;
-  if (arm === "compiled" && !(typeof rss === "number" && rss > 0 && rss < R2_RSS_CEILING_MB)) return;
   if ("view" in row) {
-    const { view, metric } = row;
-    if (metric.hookRuntime !== runtime || metric.abandonedChildren || metric.captureDrops || !Number.isFinite(metric.wallMs) ||
-        view.exit !== 0 || view.signal !== null || view.stderr !== "" ||
-        view.spool !== 0 || view.rows?.length !== 1 || view.rows[0] !== seedRow) return;
-  } else if (row.event !== "SessionStart" || row.run < 0 || row.arm !== arm || row.masked.stderr !== "" ||
+    if (!cleanHost(row, arm, gemini)) return;
+  } else if (arm === "compiled" && !(typeof row.rssMB === "number" && row.rssMB > 0 && row.rssMB < R2_RSS_CEILING_MB)
+      || row.event !== "SessionStart" || row.run < 0 || row.arm !== arm || row.masked.stderr !== "" ||
       row.hookRuntime !== runtime || !cleanMetric(row.metric) || row.outcome !== "complete" ||
       callOutcome(row, 1) !== "complete" || !row.rows.includes(seedRow) || !Number.isFinite(row.handlerMs) ||
       (row.stdoutBytes === 0) !== (row.masked.stdout === "")) return;
   const stdout = "view" in row ? row.view.stdout : row.masked.stdout;
-  const omission = "view" in row ? row.metric.sessionStartOmission : row.sessionStartOmission;
+  const omission = "view" in row ? (gemini ? row.beforeAgentOmission : row.metric.sessionStartOmission) : row.sessionStartOmission;
   if (!stdout) return omission === "deadline" ? "empty" : undefined;
-  return omission === undefined && partialDeadline(stdout) ? "partial" : undefined;
+  const event = "view" in row ? (gemini ? "BeforeAgent" : "SessionStart") : undefined;
+  return omission === undefined && partialDeadline(stdout, event) ? "partial" : undefined;
 }
 
-// Keep every original observation. A second omission goes straight to the strict comparison.
-export function sessionStartCell(cell: string) {
+// Keep the original observation. Never replace a replacement.
+export function sessionStartCell(cell: string, gemini = false) {
   const counts = { compiled: 0, jit: 0 };
   return async <T extends SessionObservation>(arm: SessionArm, first: T, take: () => Promise<T>): Promise<T> => {
-    const form = deadlineOnly(first, arm);
+    const form = deadlineOnly(first, arm, gemini);
     if (counts[arm] || !form) return first;
     counts[arm]++;
-    if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted SessionStart", first.wallMs);
+    if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted " + (gemini ? "BeforeAgent" : "SessionStart"), first.wallMs);
     const next = await take();
     const timing = (row: SessionObservation) => ({
       wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
     });
-    log("session-start-replacement", { cell, arm, reason: "deadline", form,
+    log(gemini ? "before-agent-replacement" : "session-start-replacement", { cell, arm, reason: "deadline", form,
       original: timing(first), replacement: timing(next), counts });
     return next;
   };
@@ -628,6 +641,64 @@ export async function hostReference<T extends { view: { stdout: string } }>(firs
   return retake();
 }
 
+// The checker owns the reader outside the memory home. execve need not
+// preserve extra descriptors. An empty or malformed message proves nothing.
+export function beforeAgentMarker(root: string, arm: SessionArm) {
+  const file = join(root, "before-agent.fifo");
+  const made = Bun.spawnSync(["mkfifo", "-m", "600", file], { timeout: 3000 });
+  strictEqual(made.exitCode, 0, "cannot create BeforeAgent fixture FIFO");
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    return {
+      token: `before-agent:${arm}:${stat.dev}:${stat.ino}`,
+      read(): "deadline" | undefined {
+        const bytes = Buffer.alloc(2);
+        try { if (readSync(fd, bytes) === 1 && bytes[0] === "D".charCodeAt(0)) return "deadline"; }
+        catch { /* No reason. */ }
+      },
+      close() { closeSync(fd); rmSync(file); },
+    };
+  } catch (error) { closeSync(fd); throw error; }
+}
+
+type ManagedCall = HostSnapshot & HostObservation;
+
+function completeHost(row: ManagedCall, arm: SessionArm, gemini: boolean): boolean {
+  if (!cleanHost(row, arm, gemini) || row.beforeAgentOmission || row.metric.sessionStartOmission !== undefined ||
+      partialDeadline(row.view.stdout)) return false;
+  try {
+    const output = JSON.parse(row.view.stdout).hookSpecificOutput;
+    if (output.hookEventName !== (gemini ? "BeforeAgent" : "SessionStart")) return false;
+    const [header, ...lines] = recordContextData(output.additionalContext).split("\n");
+    if (!header || briefObservation(header)?.work !== "complete") return false;
+    return lines.map(line => JSON.parse(line)).some(row => row.section === "work" && row.data?.list === "p3-budget-work" &&
+      row.data.items?.some((item: { task?: string }) => item.task === "p3-work-marker"));
+  } catch { return false; }
+}
+
+// Only a clean, complete candidate can stand on its own when both reference
+// observations were explicitly omitted. Never use this rule for seeded calls.
+export async function compareManagedHost(name: string, compiled: ManagedCall, jit: ManagedCall,
+  repeat: (arm: SessionArm) => Promise<ManagedCall>, notices = warnings) {
+  const gemini = name === "gemini", event = gemini ? "BeforeAgent" : "SessionStart";
+  const replace = sessionStartCell(name, gemini);
+  const candidate = await replace("compiled", compiled, () => repeat("compiled"));
+  const reference = await replace("jit", jit, () => repeat("jit"));
+  const valid = completeHost(candidate, "compiled", gemini);
+  if (valid) {
+    warnSlowCall("compiled host " + name, candidate.wallMs, notices);
+    if (deadlineOnly(jit, "jit", gemini) && deadlineOnly(reference, "jit", gemini)) {
+      notices.push(name + " " + event + " not compared: both JIT calls recorded deadline omissions");
+      difference({ name, event, compared: false }, "not-compared", "jit-deadline-twice", true);
+      return "not-compared";
+    }
+    if (completeHost(reference, "jit", gemini) && sameHostView(candidate, reference)) return "compared";
+  }
+  difference({ name, event, ...hostComparisonDiagnostics(candidate, reference) }, valid ? "unresolved" : "compiled", "host-mismatch", false);
+  return "failed";
+}
+
 // Cover the remaining host transports without installing any real client configuration.
 async function hostMatrix(root: string, home: string, jitHome: string): Promise<string[]> {
   const problems: string[] = [];
@@ -654,12 +725,18 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const env = { ...f.env, ...reapFixtureEnv, HOME: home, TMPDIR: tmpdir(), AMEM_HOOK_WORKER: '["invalid-worker-override"]',
           ...(jcode ? { JCODE_HOOK_EVENT: name, JCODE_HOOK_STATUS: "ok", JCODE_HOOK_CWD: f.cwd, JCODE_HOOK_SESSION_ID: session,
             JCODE_HOOK_TOOL_NAME: "Bash", JCODE_HOOK_TOOL_INPUT: JSON.stringify(input.tool_input), JCODE_HOOK_LAST_ASSISTANT_TEXT: marker } : {}) };
+        const diagnostic = name === "gemini" ? beforeAgentMarker(f.root, arm) : undefined;
+        if (diagnostic) env.AMEM_REAP_DIAGNOSTIC = diagnostic.token;
         const started = performance.now();
-        const result = Bun.spawnSync([...command(root), "hook", event, ...(managed ? ["--host", name] : [])], {
-          cwd: f.cwd, env, stdin: jcode ? "ignore" : Buffer.from(name === "malformed" ? "{" : JSON.stringify(input)),
-          stdout: "pipe", stderr: "pipe", timeout: 3000,
-        });
-        const wallMs = performance.now() - started;
+        let result, wallMs, beforeAgentOmission;
+        try {
+          result = Bun.spawnSync([...command(root), "hook", event, ...(managed ? ["--host", name] : [])], {
+            cwd: f.cwd, env, stdin: jcode ? "ignore" : Buffer.from(name === "malformed" ? "{" : JSON.stringify(input)),
+            stdout: "pipe", stderr: "pipe", timeout: 3000,
+          });
+          wallMs = performance.now() - started;
+          beforeAgentOmission = diagnostic?.read();
+        } finally { diagnostic?.close(); }
         const spool = readHookSpoolStatus(f.base);
         // BeforeAgent is deliberately metric-free. Check the absence on both paths.
         const metrics = join(f.base, "metrics.jsonl");
@@ -672,7 +749,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const view = { exit: result.exitCode, signal: result.signalCode ?? null, stdout: maskVolatile(result.stdout.toString(), f.root),
           stderr: maskVolatile(result.stderr.toString(), f.root), paths,
           spool: spool.complete ? spool.active.files + spool.reserve.files : -1, rows };
-        log("host", { name, arm, event, ...hostCallDiagnostics(event, name === "gemini" ? undefined : metric, wallMs, result.stdout), ...view });
+        log("host", { name, arm, event, beforeAgentOmission, ...hostCallDiagnostics(event, name === "gemini" ? undefined : metric, wallMs, result.stdout), ...view });
         const proof = reapProof(metric);
         const complete = async () => {
           const gone = !!proof && workersGone(proof);
@@ -693,7 +770,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
           const resolvedReap = !!(capture && metric.abandonedChildren && gone && exact && !metric.captureDrops &&
             final.exit === 0 && !final.signal && !final.stdout && !final.stderr);
           if (resolvedReap) reapsAtEnd.push({ label: `${home === jitHome ? "jit" : "compiled"} host ${name}`, proof: proof! });
-          return { view: final, metric, resolvedReap, saved: !!saved, wallMs, descriptor: descriptorFixture(f.base) };
+          return { view: final, metric, beforeAgentOmission, resolvedReap, saved: !!saved, wallMs, descriptor: descriptorFixture(f.base) };
         };
         if (metric.abandonedChildren && proof && !workersGone(proof)) {
           retained = true;
@@ -709,20 +786,20 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const retake = await take(arm === "jit" ? jitHome : home, arm);
         return retake.observed ?? await retake.complete!();
       };
-      let candidate = compiled.observed ?? await compiled.complete!();
-      let reference = jit.observed ?? await jit.complete!();
-      if (event === "SessionStart") {
-        const replace = sessionStartCell(name);
-        candidate = await replace("compiled", candidate, () => repeat("compiled"));
-        reference = await replace("jit", reference, () => repeat("jit"));
-      } else reference = await hostReference(reference, () => repeat("jit"));
+      const candidate = compiled.observed ?? await compiled.complete!();
+      const first = jit.observed ?? await jit.complete!();
+      if (managed) {
+        if (await compareManagedHost(name, candidate, first, repeat) === "failed") problems.push(name);
+        return;
+      }
+      const reference = await hostReference(first, () => repeat("jit"));
       const view = candidate.view;
-      const valid = (!candidate.metric.abandonedChildren || candidate.resolvedReap) && !candidate.metric.captureDrops && (candidate.metric.hookRuntime === (name === "gemini" ? undefined : capture ? "pair" : "parent") || candidate.saved && candidate.metric.hookRuntime === "parent") &&
+      const valid = (!candidate.metric.abandonedChildren || candidate.resolvedReap) && !candidate.metric.captureDrops && (candidate.metric.hookRuntime === (capture ? "pair" : "parent") || candidate.saved && candidate.metric.hookRuntime === "parent") &&
         view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&
-        view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
+        view.rows.includes(seedRow) && !view.stdout &&
         (!capture || view.rows.includes(own));
       if (valid) warnSlowCall(`compiled host ${name}`, candidate.wallMs);
-      if (valid && !(event === "SessionStart" && partialDeadline(view.stdout)) && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && sameHostView(candidate, reference)) return;
+      if (valid && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && sameHostView(candidate, reference)) return;
       difference({ name, event, ...hostComparisonDiagnostics(candidate, reference) }, valid ? "unresolved" : "compiled", "host-mismatch", false);
       problems.push(name);
     };
