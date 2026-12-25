@@ -62,7 +62,7 @@ test("the defaults are the ruled short-term windows and the authored one covers 
   expect(CAPTURE_AUTHORED_FLOOR_DAYS).toBe(37);
 });
 
-test("append-time eviction takes only rows past the authored window; gc --confirm then drains tool rows past the tool window", () => {
+test("append-time eviction applies both windows on indexed shards", () => {
   evictionClock();
   const dir = home();
   seed(dir, [
@@ -71,10 +71,10 @@ test("append-time eviction takes only rows past the authored window; gc --confir
   ]);
   const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
   cleanup.push(() => store.close());
-  expect(store.evict().expired).toBe(2);   // the 50- and 60-day authored rows; the 20-day tool row waits for gc (Design 2)
+  expect(store.evict().expired).toBe(3);
   expect(store.readPage({ project: "proj", limit: 10 }).rows.some(row => row.event === "PostToolUse" && row.at < at(14))).toBe(false);   // readers hide it
   store.close();
-  expect(runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }).shards[0]).toMatchObject({ expired: 1 });
+  expect(runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }).shards[0]).toMatchObject({ expired: 0 });
   const after = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
   cleanup.push(() => after.close());
   expect(after.rows().map(row => `${row.event}@${Math.round((NOW - Date.parse(row.at)) / DAY)}`).sort()).toEqual(["PostToolUse@5", "Recap@40", "Record@20"]);
@@ -149,11 +149,11 @@ test("AC3: a 36-day-old pending Record-derived candidate keeps its quoted row th
   reader.close();
   const queued = report.candidates.find(row => row.action.startsWith("record:"))!;
   expect(queued).toBeDefined();
-  // Thirty-six days later, append-time eviction (authored window) keeps both; the gc drain takes the tool row; the quoted Record stays.
+  // The expired tool row leaves on append eviction, while the quoted Record stays.
   clock = NOW;
   const later = new CaptureStore({ memoryDir: root, project, now: () => NOW });
-  expect(later.evict().expired).toBe(0);
-  expect((later as unknown as Record<symbol, () => { rows: number }>)[DRAIN_CAPTURE_TOOL_ROWS]!().rows).toBe(1);
+  expect(later.evict().expired).toBe(1);
+  expect((later as unknown as Record<symbol, () => { rows: number }>)[DRAIN_CAPTURE_TOOL_ROWS]!().rows).toBe(0);
   expect(later.rows().map(row => row.event)).toEqual(["Record"]);
   later.close();
   expect(candidates.get(queued.id, project)!.status).toBe("pending");
@@ -283,7 +283,7 @@ test("two-window configs read the authored window as at least 37 days; a retenti
   seed(dir, [{ event: "Record", daysAgo: 30 }, { event: "PostToolUse", daysAgo: 10 }]);
   writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 20, tool_retention_days: 7 }) + "\n");
   let store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
-  expect(store.evict().expired).toBe(0);   // the 30-day Record stays inside the 37-day floor; the 10-day tool row waits for gc
+  expect(store.evict().expired).toBe(1);   // the Record stays inside the floor, the tool row expires
   expect(store.readPage({ project: "proj", limit: 10 }).rows.map(row => row.event)).toEqual(["Record"]);   // readers already hide it
   store.close();
   expect(JSON.parse(readFileSync(file, "utf8")).retention_days).toBe(20);   // the resolver clamps; the file is not rewritten
@@ -303,8 +303,8 @@ test("AC1: per-class eviction leaves fts, mcp_fts and meta.bytes exactly matchin
   const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
   cleanup.push(() => store.close());
   store.readPage({ project: "proj", query: "row", limit: 1 });   // builds mcp_fts before eviction
-  expect(store.evict().expired).toBe(2);
-  expect((store as unknown as Record<symbol, () => { rows: number }>)[DRAIN_CAPTURE_TOOL_ROWS]!().rows).toBe(1);   // the gc drain
+  expect(store.evict().expired).toBe(3);
+  expect((store as unknown as Record<symbol, () => { rows: number }>)[DRAIN_CAPTURE_TOOL_ROWS]!().rows).toBe(0);   // the gc drain
   const db = (store as unknown as { db: { query: (sql: string) => { get: () => Record<string, number> } } }).db;
   const rows = db.query("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes FROM rows").get();
   expect(rows.n).toBe(3);
@@ -399,7 +399,7 @@ test("CaptureStore takes the cap, both windows and the floor from one read of ea
   expect(reads).toBe(1);
   // Windows from the first (two-window) read: the 30-day Record stays, the 20-day tool row is hidden; no mix with the later single window.
   expect(store.readPage({ project: "proj", limit: 10 }).rows.map(row => row.event)).toEqual(["Record"]);
-  expect(store.evict().expired).toBe(0);
+  expect(store.evict().expired).toBe(1);
 });
 
 test("a huge retention_days never disables the 14-day tool cutoff", () => {
@@ -507,7 +507,7 @@ test("gc drains an aliased old shard's own expired tool rows and reports them ag
   evictionClock();
   const dir = home(), base = join(dir, "memory");
   seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 1 }]);
-  const next = new CaptureStore({ home: dir, project: "next", now: () => NOW });
+  const next = new CaptureStore({ home: dir, project: "next", now: () => NOW - 20 * DAY });
   next.append({ project: "next", agent: "codex", event: "PostToolUse", excerpt: "destination row", at: at(20) }); next.close();
   appendAlias(base, { alias: "proj", key: "next", actor: "person", machine: "m1" });
   const plan = planGc(base, { now: () => NOW });
@@ -643,7 +643,7 @@ test("outside the gc drain, a lock error on the probe after a committed batch st
   const original = Database.prototype.query;
   let probes = 0;
   Database.prototype.query = function (this: Database, sql: string) {
-    if (sql === "SELECT 1 FROM rows WHERE (at < ?) AND (event != 'Record') LIMIT 1" && ++probes === 2) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    if (sql.startsWith("SELECT 1 FROM rows WHERE event NOT IN") && ++probes === 2) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
     return original.call(this, sql);
   } as typeof original;
   try { expect(() => store.evict()).toThrow(/locked/); } finally { Database.prototype.query = original; store.close(); }
@@ -1264,4 +1264,163 @@ test("#1121 legacy-only coercion agrees with window resolution", () => {
     expect(readCaptureConfigFile(file).retentionDays).toBe(days);
     expect(shardWindowDays(join(base, "x"), base).authored).toBe(days ?? CAPTURE_DEFAULT_RETENTION_DAYS);
   }
+});
+
+test("#1117 append reaches expired tools behind a retained prefix larger than four pages", () => {
+  evictionClock();
+  const dir = home();
+  seed(dir, [...Array.from({ length: 1100 }, () => ({ event: "Record", daysAgo: 35 })),
+    ...Array.from({ length: 1100 }, () => ({ event: "PostToolUse", daysAgo: 20 }))]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  store.readPage({ project: "proj", query: "row", limit: 1 });
+  const append = () => store.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "fresh" });
+  append();
+  expect(store.stats().rows).toBe(2201 - 1024);
+  append();
+  expect(store.stats().rows).toBe(1102);
+  const db = new Database(join(store.dir, "capture.db"), { readonly: true });
+  try {
+    for (const table of ["fts", "mcp_fts"]) expect(db.query(`SELECT count(*) n FROM ${table} WHERE ${table} MATCH 'row'`).get()).toEqual({ n: 1100 });
+    expect(db.query("SELECT sum(bytes) b FROM rows").get()).toEqual({ b: store.stats().bytes });
+    expect(db.query("SELECT count(*) n FROM rows WHERE event='Record'").get()).toEqual({ n: 1100 });
+  } finally { db.close(); }
+});
+
+test.each([false, true])("#1117 cap protects retained records from expired tools, offload hold %s", hold => {
+  evictionClock();
+  const dir = home();
+  seed(dir, [{ event: "Record", daysAgo: 35 }, { event: "PostToolUse", daysAgo: 20 }]);
+  const base = join(dir,"memory"), file = join(base,"capture-config.json");
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), offload_hold: hold }));
+  const probe = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  const capMb = (probe.stats().bytes - 1) / 1048576;
+  probe.close();
+  const store = new CaptureStore({ home: dir, project: "proj", capMb, now: () => NOW });
+  cleanup.push(() => store.close());
+  store.evict();
+  expect(store.rows().map(r => r.event)).toEqual(["Record"]);
+  if (hold) {
+    const db = new Database(join(store.dir, "capture.db"), { readonly: true });
+    try { expect(db.query("SELECT value FROM meta WHERE key='offload-cap-loss'").get()).toEqual({ value: "1" }); }
+    finally { db.close(); }
+  }
+});
+
+test.each([false, true])("#1117 legacy cap defers on append and GC converges across a retained prefix, hold %s", hold => {
+  evictionClock();
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, [...Array.from({ length: 1050 }, () => ({ event: "Record", daysAgo: 35 })), { event: "PostToolUse", daysAgo: 20 }]);
+  const probe = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  const file = join(probe.dir, "capture.db");
+  probe.close();
+  const db = new Database(file);
+  cleanup.push(() => db.close());
+  db.run("DROP INDEX rows_tool_at");
+  writeFileSync(join(base, "capture-config.json"), JSON.stringify({ cap_mb: 0.001, retention_days: 45, tool_retention_days: 14, offload_hold: hold }));
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  try {
+    store.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "fresh" });
+    expect(store.stats().rows).toBe(1052);
+    expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='rows_tool_at'").get()).toBeNull();
+  } finally { store.close(); }
+  db.run(`CREATE TRIGGER protect_prefix BEFORE DELETE ON rows WHEN OLD.event='Record'
+    AND EXISTS(SELECT 1 FROM rows WHERE event='PostToolUse' AND at < '${at(14)}') BEGIN SELECT RAISE(ABORT, 'tool remains'); END`);
+  expect(gcText(runGc(base, { dryRun: true, now: () => NOW }))).toContain("amem capture compact");
+  const first = runGc(base, { now: () => NOW });
+  expect(first.skipped).toEqual([]);
+  expect(gcText(first)).toContain("amem capture compact");
+  expect(db.query("SELECT 1 FROM rows WHERE event='PostToolUse' AND at < ?").get(at(14))).toBeNull();
+  expect(runGc(base, { now: () => NOW, maxBatchesPerShard: 4 }).shards[0]?.remainingOverCap).toBe(false);
+});
+
+test("#1117 two writers, continuous watermark advances and backdated inserts cannot starve forward or head turns", () => {
+  evictionClock();
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 18 }, ...Array.from({ length: 1100 }, () => ({ event: "PostToolUse", daysAgo: 23 })),
+    { event: "Record", daysAgo: 32 }]);
+  writeFileSync(join(base, "capture-config.json"), JSON.stringify({ retention_days: 45, tool_retention_days: 14, offload_hold: true }));
+  const open = () => new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  const a = open(), b = open(), db = new Database(join(a.dir, "capture.db"));
+  cleanup.push(() => a.close(), () => b.close(), () => db.close());
+  const mark = (n: number) => db.run("INSERT OR REPLACE INTO meta(key,value) VALUES('offload-through-id',?)", [String(n)]);
+  expect(a.evict().expired).toBe(0);
+  // Force exactly one page per turn by spending the deadline after selection.
+  let elapsed = 0, pages = 0;
+  restoreClock?.();
+  const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
+  restoreClock = () => clock.mockRestore();
+  const original = Database.prototype.query;
+  Database.prototype.query = function (this: Database, sql: string) {
+    if (sql.includes("SELECT value FROM meta WHERE key=? AND length")) {
+      pages++;
+      elapsed += CAPTURE_EVICT_MAX_MS;
+    }
+    return original.call(this, sql);
+  } as typeof original;
+  try {
+    for (let turn = 1; turn <= 14; turn++) {
+      mark(turn);
+      (turn % 2 ? a : b).append({ project: "proj", agent: "codex", event: "PostToolUse", at: at(24), excerpt: "backdated" });
+      expect(pages).toBe(turn);
+    }
+  } finally { Database.prototype.query = original; }
+  expect(db.query("SELECT 1 FROM rows WHERE id=1").get()).toBeNull();
+  mark(2000);
+  for (let i = 0; i < 6; i++) (i % 2 ? a : b).evict();
+  expect(a.rows().map(row => row.event)).toEqual(["Record"]);
+});
+
+test("#1117 a second writer commits behind the sweep and cannot write during selection", () => {
+  evictionClock();
+  const dir = home();
+  seed(dir, Array.from({ length: 300 }, () => ({ event: "PostToolUse", daysAgo: 20 })));
+  const writer = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  const peer = new CaptureStore({ home: dir, project: "proj", retentionDays: 100000, now: () => NOW - 24 * DAY, busyTimeoutMs: 0 });
+  cleanup.push(() => writer.close(), () => peer.close());
+  const db = (writer as unknown as { db: Database }).db, other = (peer as unknown as { db: Database }).db;
+  const query = db.query.bind(db);
+  let locked = false, inserted = false;
+  db.query = function (sql: string) {
+    if (!locked && sql.includes("FROM rows INDEXED BY rows_tool_at") && db.inTransaction) {
+      expect(() => other.run("BEGIN IMMEDIATE")).toThrow(/locked|busy/i);
+      locked = true;
+    } else if (locked && !inserted && !db.inTransaction && sql.startsWith("SELECT 1 FROM rows WHERE event NOT IN")) {
+      inserted = true;
+      peer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "late", at: at(24) });
+      peer.append({ project: "proj", agent: "codex", event: "Record", excerpt: "retain", at: at(33) });
+    }
+    return query(sql);
+  } as typeof db.query;
+  expect(writer.evict().expired).toBe(301);
+  expect(inserted).toBe(true);
+  expect(writer.rows().map(r => r.excerpt)).toEqual(["retain"]);
+});
+
+test("#1117 GC rechecks the tool head after the drain, before trimming an older Record", () => {
+  evictionClock();
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, [{ event: "Record", daysAgo: 35 }]);
+  const peer = new CaptureStore({ home: dir, project: "proj", retentionDays: 100000, now: () => NOW - 24 * DAY });
+  cleanup.push(() => peer.close());
+  writeFileSync(join(base, "capture-config.json"), JSON.stringify({ cap_mb: peer.stats().bytes / 1048576, retention_days: 45, tool_retention_days: 14 }));
+  const drain = CaptureStore.prototype[DRAIN_CAPTURE_TOOL_ROWS];
+  CaptureStore.prototype[DRAIN_CAPTURE_TOOL_ROWS] = function () {
+    const result = drain.call(this);
+    peer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "race", at: at(20) });
+    return result;
+  };
+  try { expect(runGc(base, { now: () => NOW }).shards[0]?.remainingOverCap).toBe(false); }
+  finally { CaptureStore.prototype[DRAIN_CAPTURE_TOOL_ROWS] = drain; }
+  expect(peer.rows().map(r => r.event)).toEqual(["Record"]);
+});
+
+test("#1117 short tool page and cap trim share one four-page allowance", () => {
+  evictionClock();
+  const dir = home();
+  seed(dir, [...Array.from({ length: 900 }, () => ({ event: "Record", daysAgo: 35 })), { event: "PostToolUse", daysAgo: 18 }]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW, capMb: 0.00001 });
+  cleanup.push(() => store.close());
+  expect(store.evict()).toEqual({ expired: 1, trimmed: 3 * 256 });
+  expect(store.stats().rows).toBe(900 - 3 * 256);
 });
