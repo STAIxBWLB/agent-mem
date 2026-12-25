@@ -36,7 +36,8 @@ test("the initial guard uses one clock decision, and both exact source anchors f
     expect(reads).toBe(1);expect(notes).toEqual(first<=0?[first]:[]);expect(actual).toBe(first<=0?result:"continue");
   }
   expect(transformed).toContain("__hookSessionNativeCallbacks.add(nativeRemaining)");
-  expect(()=>sessionNativeDeadlineSource(source.replace("if (remaining() <= 0)","if (remaining() < 0)"),"hooks")).toThrow("anchor changed");
+  const guard = 'if (remaining() <= 0) { decision.skip("deadline"); return result; }\n  const reusedHeader';
+  expect(()=>sessionNativeDeadlineSource(source.replace(guard,guard.replace("<= 0","< 0")),"hooks")).toThrow("anchor changed");
   expect(()=>sessionNativeDeadlineSource(readFileSync(native,"utf8").replace('remaining <= 1','remaining < 1'),"native")).toThrow("anchor changed");
 });
 

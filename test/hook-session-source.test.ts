@@ -415,3 +415,35 @@ test("#1209 Gemini reports only an explicit deadline to the diagnostic FIFO and 
     } finally { marker.close(); }
   }
 });
+
+test("#1209 Gemini native EOF alone never signals a deadline, even at expiry", async () => {
+  const { beforeAgentMarker } = await import("../scripts/check-hook-runtime.ts");
+  const f = fixture(), transcript = join(f.root, "gemini-session.jsonl");
+  freshGeminiTranscript(transcript);
+  const source = readFileSync(resolve(import.meta.dir, "../src/hooks.ts"), "utf8");
+  // Inject the native outcome and clock together without racing a real watchdog.
+  const anchor = `  const nativeRemaining = () => remaining() - 15;
+  const metadata = await Promise.allSettled([
+    resolveHookProjectAsync({ cwd, base, scope, timeRemaining: nativeRemaining, prefetch: true }, projectUsage),
+    hookProcessSignature(nativeRemaining, signatureUsage),`;
+  expect(source.split(anchor)).toHaveLength(2);
+  for (const [reason, ms] of [["native metadata deadline", 0], ["native metadata incomplete", 0],
+    ["native metadata incomplete", 1000]] as const) {
+    const marker = beforeAgentMarker(f.root, "jit");
+    try {
+      const contents = source.replace(anchor, `  const nativeRemaining = () => ${ms};
+  const metadata = await Promise.allSettled([
+    Promise.resolve("fixture"),
+    Promise.reject(new Error("${reason}")),`);
+      writeFileSync(join(f.root, "eof-probe.ts"), `Bun.plugin({ name: "gemini-eof", setup(b) {
+        b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(contents)} }));
+      } });`);
+      const result = f.runFunctional("BeforeAgent", geminiInput(f, transcript),
+        { BUN_OPTIONS: "--preload=../eof-probe.ts", AMEM_REAP_DIAGNOSTIC: marker.token }, 2000, "gemini");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.length + result.stderr.length).toBe(0);
+      expect(existsSync(join(f.base, "metrics.jsonl"))).toBeFalse();
+      expect(marker.read()).toBe(reason === "native metadata deadline" ? "deadline" : undefined);
+    } finally { marker.close(); }
+  }
+});
