@@ -20,7 +20,9 @@ export function discoverShards(base: string, mode: "walk" | "keys" | "catalog" |
     if (!root.isDirectory()) return result;
     hashes = typeof mode === "object" ? [shardKeyHash(mode.targetKey)] : readdirSync(projects).filter(name => /^[0-9a-f]{16}$/.test(name)).sort();
   } catch (error) {
-    if (strict && !absent(error)) throw error;
+    if (absent(error)) return result;
+    if (strict) throw error;
+    unsafe.push(null);
     return result;
   }
   for (const hash of hashes) {

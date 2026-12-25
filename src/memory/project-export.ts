@@ -163,7 +163,7 @@ function discoverExportShard(base: string, targetKey: string) {
   try { return discoverShards(base, { targetKey }); }
   catch {
     // refusal-by-design: world-action the operator must restore access without exposing private paths.
-    throw new Error("Cannot read the capture shard. Check permissions on the project directories and project.json, then retry amem project export.");
+    throw new Error("Cannot read the capture shard. Restore read permissions on the shard directories and project.json, then retry amem project export.");
   }
 }
 

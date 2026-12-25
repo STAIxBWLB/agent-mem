@@ -1241,11 +1241,12 @@ test("#1121 an unsafe machine root is unavailable, not a missing hook history", 
   expect(section.clis?.codex?.capture).not.toBe("never");
 });
 
-for (const entry of ["machine", "project.json"]) for (const surface of ["catalog", "gc", "doctor", "export"]) {
+for (const entry of ["machine", "project.json", "projects"]) for (const surface of ["catalog", "gc", "doctor", "export"]) {
   test.skipIf(process.getuid?.() === 0)(`#1121 unreadable ${entry} with a healthy sibling: ${surface}`, async () => {
     const r = rig(); r.note("n"); r.capture("codex", new Date().toISOString());
     const hash = readdirSync(join(r.memory, "projects"))[0]!;
-    const target = join(r.memory, "projects", hash, entry), mode = statSync(target).mode & 0o777;
+    const target = entry === "projects" ? join(r.memory, "projects") : join(r.memory, "projects", hash, entry);
+    const mode = statSync(target).mode & 0o777;
     const sibling = new CaptureStore({ memoryDir: r.memory, project: "sibling" });
     try { sibling.append({ project: "sibling", agent: "codex", event: "Record", excerpt: "healthy" }); }
     finally { sibling.close(); }
@@ -1254,6 +1255,11 @@ for (const entry of ["machine", "project.json"]) for (const surface of ["catalog
     try {
       if (surface === "catalog") {
         const rows = scanCatalog(r.memory);
+        if (entry === "projects") {
+          expect(rows).toEqual([]);
+          expect(() => catalogKeys(r.memory)).toThrow();
+          return;
+        }
         if (entry === "machine") {
           expect(rows.map(row => row.key).sort()).toEqual(catalogKeys(r.memory).sort());
           expect(rows.find(row => row.key === r.project)?.captureRows).toBe(0);
@@ -1265,7 +1271,7 @@ for (const entry of ["machine", "project.json"]) for (const surface of ["catalog
       } else if (surface === "export") {
         const to = join(r.root, "export.json");
         const result = exportProject(r.memory, r.project, { to, includeCapture: true });
-        await expect(result).rejects.toThrow(/read.*permissions.*retry.*amem project export/);
+        await expect(result).rejects.toThrow(/Cannot read.*Restore read permissions.*retry amem project export/);
         await expect(result).rejects.not.toThrow(r.root);
         expect(existsSync(to)).toBe(false);
       } else if (surface === "gc") {
@@ -1273,11 +1279,11 @@ for (const entry of ["machine", "project.json"]) for (const surface of ["catalog
         const codes: number[] = [];
         const out = await runCli(["gc", "--confirm"], { cwd: r.cwd, env: {}, stdinTTY: false, onExitCode: code => codes.push(code) });
         expect(codes).toContain(1);
-        expect(out).toContain(hash);
+        expect(out).toContain(entry === "projects" ? "projects" : hash);
         expect(out).toContain("unsafe shard");
-        expect(out).toContain("sibling");
+        if (entry !== "projects") expect(out).toContain("sibling");
         expect(out).toContain("permissions");
-        expect(out).not.toContain(target);
+        expect(out).not.toContain(r.root);
       } else {
         const capture = (await doctor(r)).sections.capture;
         expect(capture.status).toBe("unavailable");
