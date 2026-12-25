@@ -71,6 +71,50 @@ test("crash after the append but before the claim retires: rerunning the same pl
   expect(f.pending()).toEqual([]);
 });
 
+for (const change of ["excerpt", "paths", "PII", "deny"]) test(`#1162 Stop replay keeps the first commit after changing ${change}`, async () => {
+  const f = await checkouts();
+  const text = "long fixture response ".repeat(20);
+  const paths = ["src/a.ts", "src/b.ts"];
+  const staged = (await stageHookCapture("Stop", { last_assistant_message: text, session_id: "fixture", agent_id: "child",
+    tool_input: { paths } }, { cwd: f.roomy, base: f.base }))!;
+  const plan = await planHookSpoolReplay({ base: f.base });
+  const project = plan.records[0]!.project!;
+  const append = CaptureStore.prototype.append;
+  const spy = spyOn(CaptureStore.prototype, "append").mockImplementationOnce(function (this: CaptureStore, ...args: Parameters<typeof append>) {
+    append.apply(this, args);
+    throw new Error("after commit before ack");
+  });
+  try { await expect(applyHookSpoolReplay({ base: f.base, plan })).rejects.toThrow("after commit before ack"); }
+  finally { spy.mockRestore(); }
+  const rows = () => {
+    const store = new CaptureStore({ memoryDir: f.base, project });
+    try { return store.rows({ project }); } finally { store.close(); }
+  };
+  const first = rows();
+  expect(first.map(row => row.excerpt)).toEqual([text]);
+  expect(first[0]!.paths).toEqual(paths);
+  if (change === "PII" || change === "deny") {
+    // Policy revisions invalidate a manual plan. Exercise the store boundary with the
+    // same pending publication, and verify the old plan still cannot retire it.
+    const policy = change === "PII" ? { piiPatterns: ["fixture response"] } : { denyPaths: ["src/a.ts"] };
+    writeFileSync(join(f.base, "amem.config.json"), JSON.stringify(policy));
+    await expect(applyHookSpoolReplay({ base: f.base, plan })).rejects.toThrow("since the preview");
+    const raw = readFileSync(join(f.spool, f.pending()[0]!));
+    const input = { ...JSON.parse(raw.toString()).capture, project };
+    const store = new CaptureStore({ memoryDir: f.base, project, cwd: f.roomy });
+    try {
+      expect(store.append(input, { receipt: staged.receipt })).toEqual({ id: first[0]!.id, already: true });
+      expect(store.rows({ project })).toEqual(first);
+      store.append(input);
+      expect(store.rows({ project })[1]).toMatchObject(change === "PII" ? { excerpt: "[secret-screened]" } : { paths: ["src/b.ts"] });
+    } finally { store.close(); }
+    return;
+  }
+  f.limit(f.roomy, change === "excerpt" ? { "capture.max_excerpt": 8 } : { "capture.max_paths": 1 });
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
+  expect(rows()).toEqual(first);
+});
+
 test("a claim held by another plan is reported and left alone", async () => {
   const f = fixture(); await f.seed();
   const staged = await f.stage("held by another plan");
