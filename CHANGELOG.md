@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- Hook replay now recognizes a committed row after excerpt, path or screening settings change. It keeps the first copy and checks up to 32 rows at the same timestamp. Refs #1162.
+
 ## 0.67.0
 
 ### Added
