@@ -898,7 +898,8 @@ export class CaptureStore {
     let expired = 0;
     // Under pressure a held shard must consider even the tools above the watermark.
     // The cap pass below starts from the true head, never from the rotating hint.
-    if (tools && cut && !(this.offloadHold && excess > 0)) {
+    const deferTools = this.offloadHold && excess > 0;
+    if (tools && cut && !deferTools) {
       const result = this.evictWhere(TOOL_EVENT + " AND at < ?", [cut.tool], start, { ...keep, tools: true });
       expired += result.rows;
       if (result.failed) return { expired, trimmed: 0, failed: true };
@@ -930,6 +931,20 @@ export class CaptureStore {
     } catch (error) {
       if (keepCount && expired + trimmed > 0) return { expired, trimmed, failed: true };
       throw error;
+    }
+    // Hitting the cap can take only one row. Spend the rest of this append's
+    // allowance on the age passes deferred for cap ordering, with the same holds.
+    if (indexed && cut && excess > 0 && keep.budget.batches > 0 && this.bytes() <= capBytes) {
+      if (tools && deferTools) {
+        const result = this.evictWhere(TOOL_EVENT + " AND at < ?", [cut.tool], start, { ...keep, tools: true });
+        expired += result.rows;
+        if (result.failed) return { expired, trimmed, failed: true };
+      }
+      if (aged && keep.budget.batches > 0) {
+        const result = this.evictWhere("at < ?", [cut.authored], start, { ...keep, age: true });
+        expired += result.rows;
+        if (result.failed) return { expired, trimmed, failed: true };
+      }
     }
     return { expired, trimmed, ...(heldTrimmed ? { heldTrimmed } : {}) };
   }
@@ -1071,8 +1086,8 @@ export class CaptureStore {
     const budget = opts.budget ?? { batches: CAPTURE_EVICT_MAX_BATCHES };
     let rows = 0, bytes = 0, turned = false;
     while (budget.batches > 0 && performance.now() - start < captureLimit(this.settings, "evictMaxMs")) {
-      budget.batches--;
       if (opts.capBytes !== undefined && this.bytes() <= opts.capBytes) break;
+      budget.batches--;
       const clause = opts.tools ? null : heldClause(this.heldIds);
       if (opts.heldTrim && !this.heldIds?.size) break;
       const where = clause ? `(${baseWhere}) AND ${opts.heldTrim ? "NOT " : ""}(${clause.where})` : baseWhere;

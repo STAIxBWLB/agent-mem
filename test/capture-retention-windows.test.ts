@@ -1478,3 +1478,43 @@ test.each([false, true])("#1117 legacy over-cap prefix preserves candidate and r
   }
   expect(db.query("SELECT count(*) n FROM rows WHERE at=?").get(at(50))).toEqual({ n: 0 });
 });
+
+for (const event of ["Record", "PostToolUse"]) {
+  test.each([false, true])(`#1117 indexed append at cap drains expired ${event} rows, hold %s`, hold => {
+    evictionClock();
+    const dir = home(), base = join(dir, "memory");
+    mkdirSync(base);
+    heldFixture(base, 55);
+    const days = event === "Record" ? 50 : 20;
+    seed(dir, [...Array.from({ length: 600 }, () => ({ event, daysAgo: days })), { event: "Record", daysAgo: 35 }]);
+    const probe = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+    const file = join(probe.dir, "capture.db"), capMb = probe.stats().bytes / 1048576;
+    probe.close();
+    const db = new Database(file);
+    cleanup.push(() => db.close());
+    if (hold) db.run("INSERT INTO meta(key,value) VALUES('offload-through-id','601')");
+    writeFileSync(join(base, "capture-config.json"), JSON.stringify({ cap_mb: capMb, retention_days: 45, tool_retention_days: 14, offload_hold: hold }));
+    const writer = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+    cleanup.push(() => writer.close());
+    for (let i = 0; i < 5; i++) {
+      writer.append({ project: "proj", agent: "codex", event, excerpt: "row 0" });
+      expect(db.query("SELECT excerpt FROM rows WHERE id=1").get()).toEqual({ excerpt: heldLine });
+      expect(db.query("SELECT event FROM rows WHERE at=?").get(at(35))).toEqual({ event: "Record" });
+    }
+    expect(db.query("SELECT count(*) n FROM rows WHERE at=?").get(at(days))).toEqual({ n: 0 });
+  });
+}
+
+test("#1117 GC compact guidance covers affected projects on their owning machines", () => {
+  const shard = { expired: 0, trimmed: 0, batches: 1, remainingOverCap: true };
+  const result: GcResult = { dryRun: false, skipped: [], shards: [
+    { ...shard, key: "other-project", needsToolIndex: true },
+    { ...shard, key: "current-project" },
+  ] };
+  for (const out of [gcText(result), gcText(result, { columns: 80 })]) {
+    const flat = out.replace(/\s+/g, " ");
+    expect(flat).toContain("amem capture compact --all");
+    expect(flat).toContain("on each affected machine");
+    expect(flat).toContain("Missing tool index: other-project.");
+  }
+});

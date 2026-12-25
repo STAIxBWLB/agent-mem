@@ -10,8 +10,10 @@ const heldCount = (row: GcShardResult) => `${row.heldUnknown ? "at least " : ""}
 /** The non-JSON rendering of `amem gc`. */
 export function gcText(result: GcResult, render?: { columns?: number; style?: Style; next?: string }): string {
   const unsafe = result.skipped.find(row => row.reason === "unsafe shard");
-  const compact = result.shards.some(row => row.needsToolIndex)
-    ? "Over-cap capture lacks the tool index. Close readers and preview amem capture compact before confirming the upgrade." : undefined;
+  const missing = result.shards.filter(row => row.needsToolIndex).map(row => singleLine(row.key));
+  const compact = missing.length
+    ? `Missing tool index: ${missing.join(", ")}. Close readers on each affected machine and preview amem capture compact --all there before confirming the upgrade.`
+    : undefined;
   const retired = result.retiredIndexes;
   const indexes = retired && [
     `Retired index files ${result.dryRun ? "eligible" : "removed"}: ${retired.files} (${retired.bytes} bytes).`,
