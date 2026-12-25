@@ -1230,7 +1230,7 @@ for (const fault of ["projects", "hash", "machine", "child", "descriptor", "over
     expect(searchAllProjects(base, "row", { includeCapture: true }).projects).toEqual([]);
     for (const dryRun of [true, false]) {
       const result = runGc(base, { dryRun, now: () => NOW });
-      expect(result.skipped).toEqual([{ key: expect.any(String), reason: "unsafe shard" }]);
+      expect(result.skipped).toEqual([{ key: expect.any(String), reason: "unsafe shard", remedy: expect.stringContaining("amem gc --confirm") }]);
       expect(JSON.stringify(result)).not.toContain("other-private-key");
       expect(JSON.stringify(result)).not.toContain(dir);
     }

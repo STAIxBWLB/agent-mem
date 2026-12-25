@@ -1188,6 +1188,16 @@ test("#1121 unsafe GC returns a failing exit and console result without printing
   fs.renameSync(machine, external);
   symlinkSync(external, machine);
   process.env.AMEM_HOME = f.base;
+  for (const args of [["gc", "--json"], ["gc", "--json", "--confirm"]]) {
+    const exits: number[] = [];
+    const json = await runCli(args, { cwd: f.root, env: {}, stdinTTY: false, onExitCode: n => exits.push(n) });
+    expect(exits).toEqual([1]);
+    expect(JSON.parse(json).skipped).toEqual([{
+      key: expect.stringMatching(/^[0-9a-f]{16}$/), reason: "unsafe shard",
+      remedy: expect.stringMatching(/permissions.*regular directories.*matching project.json.*amem gc .*amem gc --confirm/),
+    }]);
+    expect(json).not.toContain(f.root);
+  }
   const out = await runCli(["gc", "--confirm"], { cwd: f.root, env: {}, stdinTTY: true, onExitCode: n => codes.push(n) });
   expect(codes).toContain(1);
   expect(out).not.toContain("Cleanup completed.");

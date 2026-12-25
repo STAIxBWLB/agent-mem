@@ -26,7 +26,8 @@ import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindo
 export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number; /** #1115: expired-but-held rows, kept out of expiredRows. */ heldRows: number; /** #1115: held rows the cap trim would still remove as a last resort. */ heldTrimRows?: number; heldUnknown?: true; heldLoss?: number }
 /** `remainingExpired` (#1104): rows still past their window after this run's bounded batches; the next `gc --confirm` continues. */
 export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number; /** #1104: the remainder count itself failed; never reported as zero. */ remainingUnknown?: true; /** #1115: expired rows held for pending candidates. A lower bound when heldUnknown is set. */ held?: number; /** #1115: held rows this run removed as a last resort. */ heldTrimmed?: number; /** #1115: cumulative held rows removed by last-resort trims, from durable shard meta. */ heldLoss?: number; heldUnknown?: true }
-export interface GcSkip { key: string; reason: string }
+export interface GcSkip { key: string; reason: string; remedy?: string }
+const unsafeShardRemedy = "Check permissions. Restore regular directories and a matching project.json. Run amem gc to preview, then amem gc --confirm.";
 export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
 export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
 
@@ -110,7 +111,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   const result: GcResult = { dryRun: opts.dryRun === true, shards: [], skipped: [],
     ...(opts.retiredIndexes ? { retiredIndexes: collectRetiredIndexes(planRetiredIndexes(base), opts.dryRun !== true) } : {}) };
   const { shards, unsafe } = discoverShards(base);
-  for (const hash of unsafe) result.skipped.push({ key: hash ?? "projects", reason: "unsafe shard" });
+  for (const hash of unsafe) result.skipped.push({ key: hash ?? "projects", reason: "unsafe shard", remedy: unsafeShardRemedy });
   if (opts.dryRun === true) {
     for (const plan of planWith(base, instant, values, shards)) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap, ...(plan.heldUnknown ? { heldUnknown: true, remainingUnknown: true } : {}), ...(plan.heldLoss ? { heldLoss: plan.heldLoss } : {}), ...(plan.heldRows ? { held: plan.heldRows } : {}), ...(plan.heldTrimRows ? { heldTrimmed: plan.heldTrimRows } : {}) });
     for (const shard of shards) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });
