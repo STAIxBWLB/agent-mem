@@ -273,7 +273,6 @@
   {"file":"src/memory/capture.ts","message":"capture rows need a project, an agent and an event"},
   {"file":"src/memory/capture.ts","message":"capture row time must be a parseable time string"},
   {"file":"src/memory/capture.ts","message":"capture receipt needs a stable time and a 64-hex digest"},
-  {"file":"src/memory/capture.ts","message":"capture receipt lookup failed"},
   {"file":"src/memory/capture.ts","message":"invalid brief Record limit; use an integer from 1 to 32"},
   {"file":"src/memory/capture.ts","message":"session recheck requires a read-only capture store; open CaptureStore with readOnly: true"},
   {"file":"src/memory/capture.ts","message":"invalid session key; use a 16-character lowercase hex capture session key"},
