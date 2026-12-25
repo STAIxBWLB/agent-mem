@@ -890,7 +890,8 @@ export class CaptureStore {
     // GC already drained both windows and verified the remainder. Only the
     // locked cap barrier can authorize a trim after that read.
     const age = !keepCount && cut && (!this.offloadHold || this.offloadWatermark());
-    const tools = age && toolIndexReady(this.db) && this.db.query(
+    const indexed = age && toolIndexReady(this.db);
+    const tools = indexed && this.db.query(
       `SELECT 1 FROM rows INDEXED BY rows_tool_at WHERE ${TOOL_EVENT} AND at < ? LIMIT 1`).get(cut.tool);
     const aged = age && this.db.query("SELECT 1 FROM rows WHERE at < ? LIMIT 1").get(cut.authored);
     if (!tools && !aged && excess <= 0) return { expired: 0, trimmed: 0 };
@@ -904,7 +905,9 @@ export class CaptureStore {
     }
     if (!keep.budget.batches || (!aged && excess <= 0)) return { expired, trimmed: 0 };
     if (!this.gcTiming && performance.now() - start < captureLimit(this.settings, "evictMaxMs")) this.resolveHook(now, start, cut?.authored, excess, keep.budget);
-    if (aged && cut && excess <= 0) {
+    // A legacy shard can safely age rows past the longer window even when
+    // the bounded tool probe cannot authorize trimming in-window rows.
+    if (aged && cut && (excess <= 0 || !indexed)) {
       const result = this.evictWhere("at < ?", [cut.authored], start, { ...keep, age: true });
       expired += result.rows;
       if (result.failed) return { expired, trimmed: 0, failed: true };

@@ -1424,3 +1424,28 @@ test("#1117 short tool page and cap trim share one four-page allowance", () => {
   expect(store.evict()).toEqual({ expired: 1, trimmed: 3 * 256 });
   expect(store.stats().rows).toBe(900 - 3 * 256);
 });
+
+test.each([false, true])("#1117 legacy over-cap append still ages expired Records before deferring retained trim, hold %s", hold => {
+  evictionClock();
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, [...Array.from({ length: 1050 }, () => ({ event: "Record", daysAgo: 50 })),
+    ...Array.from({ length: 1050 }, () => ({ event: "Record", daysAgo: 35 }))]);
+  const probe = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  const file = join(probe.dir, "capture.db");
+  probe.close();
+  const db = new Database(file);
+  cleanup.push(() => db.close());
+  db.run("DROP INDEX rows_tool_at");
+  if (hold) db.run("INSERT INTO meta(key,value) VALUES('offload-through-id','1050')");
+  writeFileSync(join(base, "capture-config.json"), JSON.stringify({ cap_mb: 0.001, retention_days: 45, tool_retention_days: 14, offload_hold: hold }));
+  const writer = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => writer.close());
+  const append = () => writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "fresh" });
+  const count = (days: number) => db.query("SELECT count(*) n FROM rows WHERE at=?").get(at(days));
+  append();
+  expect(count(50)).toEqual({ n: 26 });
+  append();
+  expect(count(50)).toEqual({ n: 0 });
+  expect(count(35)).toEqual({ n: 1050 });
+  expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='rows_tool_at'").get()).toBeNull();
+});
