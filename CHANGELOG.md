@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- If `amem vault-promote --confirm` or `--result` is refused before it starts, the message no longer suggests starting over when an earlier run may have written notes. It keeps the cause and names `amem vault-promote --result <plan-id>`, or the manual check if `--result` cannot work either. An unreadable saved result is reported as unknown. This removes the known limitation of 0.67.0. Refs #1198.
+
 ## 0.67.0
 
 ### Added
