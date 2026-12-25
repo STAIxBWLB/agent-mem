@@ -295,6 +295,8 @@ export async function checkpointOnBound(homeInput: string, attest: () => unknown
     if (window.window + 1 >= PLACEMENT_CHECKPOINT_LIMIT - 1)
       return refuse("cap", `Sync-run placement checkpoint refused: window ${window.window + 1} would reach the last checkpoints of this epoch; a person decides it with ${CHECKPOINT_PREVIEW}.`);
     const preview = await previewPlacementCheckpoint(home, { writerRoots: roots, ownRoot: own, admitted });
+    // A renewal between the first read and the preview's head would be undone by these older roots; a later one changes the head the confirm checks.
+    try { effective.assertCurrent(); } catch { return refuse("pins", pins); }
     const done = await confirmPlacementCheckpoint(home, preview, { writerRoots: roots, ownRoot: own, admitted, ...(signal ? { signal } : {}) });
     return { ok: true, window: done.window, objectsBefore: preview.currentObjects, objectsAfter: readPlacementJournal(home, effective.epochHash).objects };
   } catch (error) {

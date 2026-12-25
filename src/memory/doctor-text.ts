@@ -52,8 +52,8 @@ export const DOCTOR_HINTS: Readonly<Record<string, (section: Record<string, unkn
     ({ text: "the hook spool is nearly full; capture is dropped when both tiers fill", next: [] }),
   "sync has failed repeatedly. Run amem sync to retry now.": () => ({ text: "sync has failed 3 or more times in a row", next: ["amem sync"] }),
   "no recent successful sync: run amem sync": () => ({ text: "no recent successful sync", next: ["amem sync"] }),
-  "the last sync stopped at a size bound and published nothing: run amem sync to see the bound and its next step": () =>
-    ({ text: "the last sync stopped at a size bound and published nothing; the next run names the bound and its next step", next: ["amem sync"] }),
+  "the last sync stopped at a size bound, possibly after publishing earlier batches: run amem sync --status for its outcomes, then amem sync to see the bound and its next step": () =>
+    ({ text: "the last sync stopped at a size bound, possibly after publishing earlier batches; the next run names the bound and its next step", next: ["amem sync --status", "amem sync"] }),
   "placement source inventory is nearing its entry or realm limit": section => ({
     text: `placement source inventory is nearing its bound (${section.entries} project entries${typeof section.realms === "number" ? `, ${section.realms} realms` : ", realm count unavailable"})`,
     next: ["amem migrate --sync-placement --dry-run", "amem gc --empty-shards"],

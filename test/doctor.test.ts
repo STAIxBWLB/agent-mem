@@ -1224,6 +1224,15 @@ test("#1215 AC5: a sync stopped at a size bound is an attention with its cause a
   expect(cadence).toMatchObject({ status: "attention", hint: expect.stringContaining("run amem sync") });
   expect(cadence.sync.boundRefusal).toEqual({ cause: "bound", category: "size-bound" });
   expect(await doctor(r, ["doctor"])).toContain("last failure: bound (size-bound)");
+  // A committed batch before the bound: neither rendering may say that nothing was published, and both name the recorded outcomes.
+  clock.wall += 1000;
+  const partial = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "d".repeat(16) }); partial.phase("publication-plan");
+  partial.inventory({ publications: 2, completed: 1, realms: 1, outcomes: [{ realm: "user", outcome: "committed" }] }); partial.finish("failed", "bound", "size-bound");
+  const partialCadence = (await doctor(r)).sections.cadence, partialText = await doctor(r, ["doctor"]);
+  expect(partialCadence.sync.boundRefusal).toEqual({ cause: "bound", category: "size-bound" });
+  for (const rendering of [partialCadence.hint, partialText]) {
+    expect(rendering).toContain("possibly after publishing earlier batches"); expect(rendering).toContain("amem sync --status"); expect(rendering).not.toContain("published nothing");
+  }
   expect(readSyncState(r.memory)).toEqual(state); // a local refusal still spends no sync backoff
   recordSyncAttempt(r.memory, true, clock.wall + 1000);
   expect((await doctor(r)).sections.cadence.sync.boundRefusal).toBeUndefined();

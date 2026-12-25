@@ -707,7 +707,7 @@ function cadenceSection(setting: SettingReader, options: DoctorOptions): Section
     ...(remote ? { schedule: `run \`${command}\` from your own shell (for example a zshexit or bash EXIT trap): it needs a terminal like every mutating command; amem registers no sync hook and runs nothing between sessions` } : {}) };
   const manual = CLIS.filter(cli => ingest[cli] === "manual");
   return { status: stale || writerRefusal || boundRefusal ? "attention" : "ok", ingest, ...(manual.length ? { manual } : {}), sync,
-    ...(boundRefusal ? { hint: "the last sync stopped at a size bound and published nothing: run amem sync to see the bound and its next step" } :
+    ...(boundRefusal ? { hint: "the last sync stopped at a size bound, possibly after publishing earlier batches: run amem sync --status for its outcomes, then amem sync to see the bound and its next step" } :
       stale ? { hint: failing ? "sync has failed repeatedly. Run amem sync to retry now." : "no recent successful sync: run amem sync" } : {}) };
 }
 

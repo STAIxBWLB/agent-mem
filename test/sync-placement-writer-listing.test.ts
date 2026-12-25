@@ -17,6 +17,7 @@ import { completionScript } from "../src/completion.ts";
 import { commandHelp } from "../src/commands-table.ts";
 
 import { activePlacementWriterContext, initialPlacementWriterContext, placementWriterRefusalText, previewActivePlacementWriters, PlacementWriterContextError } from "../src/sync-placement-writer-context.ts";
+import * as effectiveWriters from "../src/memory/sync-placement-effective-writers.ts";
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import * as writerMeasurement from "../src/memory/sync-placement-writers.ts";
 import { resolveSetupPaths } from "../src/setup-paths.ts";
@@ -719,4 +720,16 @@ test("#1215 AC3/AC4: a root without proof refuses as pins, also when the proof g
   await expect(previewPlacementCheckpoint(f.base, { writerRoots: before!, ownRoot: hub })).rejects.toMatchObject({ causeClass: "candidate" });
   expect(() => initialPlacementWriterContext(f.base, before!, own)).toThrow("setup receipt category");
   expect(window()).toBe(0); expect(sealed()).toEqual(before);
+}, 300_000);
+
+test("#1215 review: a renewal that lands after the sync-run checkpoint read the inventory is kept, not undone by admission", async () => {
+  const { f, own, hub, suite, sealed, before, window, attest } = await admittedOutsideInventory();
+  const early = readEffectiveSyncPlacementWriters(f.base), renewed = [...before!, hub, suite].sort();
+  await renewSyncPlacementWriters({ memoryDir: f.base, mode: "apply", writerRoots: renewed, ownRoot: own, authorize: () => true });
+  expect(sealed()).toEqual(renewed);
+  // The first read is the one from before the renewal; every later read is live.
+  const read = spyOn(effectiveWriters, "readEffectiveSyncPlacementWriters").mockImplementationOnce(() => early);
+  try { expect(await checkpointOnBound(f.base, attest, hub)).toMatchObject({ ok: false, cause: "pins" }); }
+  finally { read.mockRestore(); }
+  expect(window()).toBe(0); expect(sealed()).toEqual(renewed);
 }, 300_000);
