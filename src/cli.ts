@@ -585,7 +585,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     if (marked && error instanceof VaultPromoteRefusal) {
       let readable = false;
       try { readable = configuredPolicy(memoryHome(), context.cwd ?? process.cwd()).screenStandalone(error.message); } catch { /* Withhold if policy is unavailable. */ }
-      throw readable ? error : new ReadPolicyWithheld();
+      // #1198: notes may exist, so a withheld cause must not hide how to check them.
+      const withheld = (error as { withheld?: unknown }).withheld;
+      throw readable ? error : typeof withheld === "string" ? new AgentReadFailure(withheld) : new ReadPolicyWithheld();
     }
     // #1129: configured defaults are read before the marked read itself; the client text names file, key and range, never a value.
     if (marked && error instanceof MemorySettingsError) throw new AgentReadFailure(error.clientText);
@@ -1965,7 +1967,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (confirmed !== undefined) {
       const reading = options["--result"] !== undefined;
       if (Object.keys(options).some(key => !["--confirm", "--result", "--json", "--color", "--ascii"].includes(key)) || reading && options["--confirm"] !== undefined) throw new CommandUsageError("--confirm and --result take one plan ID and no other vault-promote option. The plan already holds every value. To change one, make a new plan with amem vault-promote --select.");
-      const planId = String(confirmed), { checkVaultPlanStart, PLAN_ID, confirmVaultPlan, readVaultPlanResult, VaultConfirmInterrupted } = await import("./memory/vault-confirm.ts"), { vaultResultText } = await import("./memory/vault-promote-text.ts");
+      const planId = String(confirmed), { startVaultPlan, PLAN_ID, confirmVaultPlan, readVaultPlanResult, VaultConfirmInterrupted } = await import("./memory/vault-confirm.ts"), { vaultResultText } = await import("./memory/vault-promote-text.ts");
       const { bindHostPolicyFloor } = await import("./memory/host-policy-floor.ts");
       if (!PLAN_ID.test(planId)) throw new CommandUsageError(`${reading ? "--result" : "--confirm"} takes a plan ID such as vp-0123456789ab. amem vault-promote --select prints it.`);
       const open = (project: string) => { assertProjectActive(base, project); return openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: newReadDeadline(base) }); };
@@ -1985,9 +1987,8 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         },
         recordable: (view, path) => bindHostPolicyFloor(base, policyOf(), true).screen({ entry: view, path }),
       };
-      checkVaultPlanStart(base, planId, access, (context.now ?? Date.now)()); // before vmem is started
       const began = performance.now(), run = { now: context.now ?? Date.now, remaining: () => VAULT_PLAN_BUDGET_MS - (performance.now() - began) };
-      const client = openVmem(base, { env: { ...process.env, ...context.env } });
+      const client = startVaultPlan(base, planId, access, run.now(), () => openVmem(base, { env: { ...process.env, ...context.env } }), reading);
       // Its message holds no data, so a marked session sees it even when the policy that would screen it cannot be read. A person also gets the cause.
       const interrupted = (error: unknown): Error => {
         const failure = error instanceof VaultConfirmInterrupted ? error : new VaultConfirmInterrupted(planId, error);
