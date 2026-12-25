@@ -463,7 +463,16 @@ export const plugin = {
           const result = runGc(base), unknown = result.shards.filter(row => row.remainingUnknown);
           if (unknown.some(row => row.heldUnknown) || result.skipped.some(row => row.reason === "unsafe shard")) return { ok: false, error: gcText(result) };
           if (unknown.length) return { ok: false, error: [...gcText(result).split("\n"), `next: amem gc --confirm (could not count the expired rows left in ${unknown.map(row => row.key).join(", ")})`].join("; ") };
-          return { ok: true, message: gcText(result).split("\n").slice(0, 3).join("; ") };
+          // #1121: three project lines can hide that another run is needed, so what is left leads the message.
+          const total = (count: (row: typeof result.shards[number]) => number) => result.shards.reduce((sum, row) => sum + count(row), 0);
+          const backlog = total(row => row.remainingExpired ?? 0), overCap = total(row => row.remainingOverCap ? 1 : 0), lost = total(row => row.heldTrimmed ?? 0);
+          const notices = [
+            ...(lost ? [`${lost} held Record(s) removed as a last resort`] : []),
+            ...(backlog || overCap ? [`${[...(backlog ? [`${backlog} expired capture row(s) left`] : []), ...(overCap ? [`${overCap} project(s) still over cap`] : [])].join(" and ")}; run amem gc --confirm again`] : []),
+          ];
+          // Lines after the project rows apply to the whole run, such as the missing tool index.
+          const lines = gcText(result).split("\n"), rows = Math.max(1, result.shards.length + result.skipped.length);
+          return { ok: true, message: [...notices, ...lines.slice(rows), ...lines.slice(0, Math.min(rows, 3))].join("; ") };
         }
         case "capacity_apply": {
           const report = capacityReport({ memoryDir: base });

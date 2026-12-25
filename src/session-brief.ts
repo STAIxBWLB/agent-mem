@@ -3,8 +3,8 @@ import type { RecapCandidate, RecapRows } from "./session-recap.ts";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
-import { readBriefCache } from "./brief-cache.ts";
-import { isAuthoredEvent, shardWindowDays } from "./memory/capture-windows.ts";
+import { type BriefCacheRow, readBriefCache } from "./brief-cache.ts";
+import { captureCutoffs, isAuthoredEvent, shardWindowDays } from "./memory/capture-windows.ts";
 import { SESSION_BRIEF_PAGES, SESSION_BRIEF_TOKENS } from "./brief-result.ts";
 import { DOCTOR_SETTINGS, type DoctorInput } from "./memory/settings-file.ts";
 import { hookSettings } from "./memory/hook-settings.ts";
@@ -26,6 +26,7 @@ import { pendingLine, pendingSummary } from "./memory/candidate-pending.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { projectTransition, transitionNotice } from "./memory/roots.ts";
 import { registerReaderLease } from "./memory/reader-lease.ts";
+import { CAPTURE_WINDOWS } from "./memory/capture-internal.ts";
 import { type ReadRef, type ReadWindow } from "./memory/search-fts.ts";
 import { briefFailureReason } from "./memory/metrics.ts";
 import { aliasedKeys, captureShardDir, isLocalKey, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
@@ -269,6 +270,15 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       guard();
     }
     let capture: CaptureStore | undefined, captureFailed = false, captureWindowDir: string | undefined;
+    // #1121: one read of the config files decides both windows for the whole brief; an open store already made that read.
+    let resolvedCutoffs: { tool: string; authored: string } | null | undefined;
+    const captureCutoff = (): { tool: string; authored: string } | undefined => {
+      if (resolvedCutoffs === undefined) try {
+        const windows = capture?.[CAPTURE_WINDOWS]() ?? shardWindowDays(captureWindowDir ?? join(base, "projects", "-"), base);
+        resolvedCutoffs = captureCutoffs((options.now ?? Date.now)(), windows.tool, windows.authored) ?? null;
+      } catch { resolvedCutoffs = null; /* windows that cannot be resolved withhold every cached and transcript recap */ }
+      return resolvedCutoffs ?? undefined;
+    };
     if (nativeCache) {
       let floorReason: string | undefined;
       try { assertFormatFloor(base, "capture"); }
@@ -289,18 +299,23 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         const seen = new Set<string>();
         // #1104: cached rows observe the same class cutoffs as CaptureStore (the shared resolver, authored window floored), so a row
         // past its window never shows before eviction runs.
-        let cutoff: { tool: string; authored: string } | undefined;
-        try {
-          const windows = shardWindowDays(binding!.directory, base), now = (options.now ?? Date.now)();
-          const tool = new Date(now - windows.tool * 86_400_000), authored = new Date(now - windows.authored * 86_400_000);
-          if (Number.isFinite(tool.getTime()) && Number.isFinite(authored.getTime())) cutoff = { tool: tool.toISOString(), authored: authored.toISOString() };
-        } catch { /* below: windows that cannot be resolved hold every cached row */ }
+        const cutoff = captureCutoff();
         // #1104: without resolved windows the cache cannot tell expired rows apart, so its rows are withheld, never shown unfiltered.
         if (!cutoff) { coverage.capture = "unavailable"; reasons.capture = "capture windows unavailable; use amem_search"; }
-        for (const row of cutoff ? candidates : []) {
-          if (!validCachedCapture(row, project) || !await screen(row.source) || !await screen(row.data)) { coverage.capture = "partial"; continue; }
-          const source = row.source as CaptureRow;
-          if (cutoff !== undefined && typeof source.at === "string" && source.at < (typeof source.event === "string" && isAuthoredEvent(source.event) ? cutoff.authored : cutoff.tool)) continue;
+        const expired = (row: CaptureRow) => cutoff !== undefined && row.at < (isAuthoredEvent(row.event) ? cutoff.authored : cutoff.tool);
+        const usable = async (row: BriefCacheRow) => validCachedCapture(row, project) && await screen(row.source) && await screen(row.data);
+        for (const cached of cutoff ? candidates : []) {
+          if (!await usable(cached)) { coverage.capture = "partial"; continue; }
+          let row = cached, source = cached.source as CaptureRow;
+          if (expired(source)) {
+            // #1121: like the live path, a session whose Recap aged out shows its retained Compact.
+            if (source.event !== "Recap" || cached.fallback === null) continue;
+            const fallback = cached.fallback, compact = fallback?.source as CaptureRow | null | undefined;
+            if (!fallback || !compact || compact.event !== "Compact" || !source.session || compact.session !== source.session
+              || !await usable(fallback) || expired(compact)) { coverage.capture = "partial"; continue; }
+            row = fallback; source = compact;
+            if (row.partial) coverage.capture = "partial";   // the cache flag covers only the rows shown while the Recap was current
+          }
           const rowKey = source.event === "Record" ? `record:${source.id}` : `${source.session ?? `row:${source.id}`}:${source.at}:${source.event}`;
           if (seen.has(rowKey)) continue;
           seen.add(rowKey);
@@ -347,6 +362,10 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       const cached = summaryCandidates.filter(row => row.event === "Recap");
       // A cached recap alone cannot prove that the forward scan has caught up.
       if (cached.length) { coverage.capture = "partial"; reasons.capture = "capture history deferred"; }
+      // #1104: transcript recaps, the current session's own and its siblings', observe the same authored window as stored and
+      // cached recaps; when the window cannot be resolved, none is shown rather than an unfiltered one.
+      // #1121: resolved before the scan clock starts, so a slow config read cannot spend the scan's budget.
+      const recapCutoff = captureCutoff()?.authored ?? "\uffff";
       // Leave 5 ms of the handler for final checks and output. Inside the 30 ms cap,
       // keep 2 ms to screen and merge verified rows and 3 ms before that for cheap siblings.
       const scanEnd = performance.now() + 30;
@@ -378,13 +397,6 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
             return matches;
           } catch { return undefined; }
         };
-        // #1104: transcript recaps, the current session's own and its siblings', observe the same authored window as stored and
-        // cached recaps; when the window cannot be resolved, none is shown rather than an unfiltered one.
-        let recapCutoff: string;
-        try {
-          const days = shardWindowDays(captureWindowDir ?? join(base, "projects", "-"), base).authored, at = new Date((options.now ?? Date.now)() - days * 86_400_000);
-          recapCutoff = Number.isFinite(at.getTime()) ? at.toISOString() : "";
-        } catch { recapCutoff = "\uffff"; }
         const inWindow = (recap: { at?: unknown } | undefined) => typeof recap?.at === "string" && recap.at >= recapCutoff;
         const tail = compact && remainingRead() > 0
           ? await (await import("./hook-transcript-ahead.ts")).readCurrentTranscriptTail({

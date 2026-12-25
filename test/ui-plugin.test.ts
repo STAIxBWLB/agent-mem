@@ -1213,3 +1213,20 @@ test("#1121 unsafe GC returns a failing exit and console result without printing
     expect(text).not.toContain(external);
   }
 });
+
+test("#1121 a console gc message leads with what is left, before the shortened project lines", async () => {
+  const f = fixture(), provider = await open(f.family);
+  const row = (key: string, extra: object = {}) => ({ key, expired: 1, trimmed: 0, batches: 1, remainingOverCap: false, ...extra });
+  const run = async (shards: object[]) => {
+    const preview = await provider.action({ action: "gc" }) as { fingerprint: string };
+    const spy = spyOn(gcModule, "runGc").mockReturnValue({ dryRun: false, skipped: [], shards } as ReturnType<typeof gcModule.runGc>);
+    try { return await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint }) as { ok: boolean; message: string }; } finally { spy.mockRestore(); }
+  };
+  const left = await run([row("a", { remainingExpired: 5 }), row("b"), row("c"), row("d", { remainingExpired: 5000, remainingOverCap: true, needsToolIndex: true, heldTrimmed: 2 })]);
+  expect(left.ok).toBe(true);
+  expect(left.message).toStartWith("2 held Record(s) removed as a last resort; 5005 expired capture row(s) left and 1 project(s) still over cap; run amem gc --confirm again; ");
+  expect(left.message.indexOf("Missing tool index: d")).toBeGreaterThan(0);
+  expect(left.message.indexOf("Missing tool index: d")).toBeLessThan(left.message.indexOf("a: 1 expired"));
+  expect((await run([row("a"), row("b")])).message).toBe("a: 1 expired, 0 trimmed; b: 1 expired, 0 trimmed");
+  expect((await run([])).message).toBe("no project shards");
+});

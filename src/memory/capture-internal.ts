@@ -68,6 +68,8 @@ export const authoredEventSql = (column = "event", negate = false): string =>
 
 export const TOOL_EVENT = authoredEventSql("event", true);
 export const TOOL_INDEX_SQL = `CREATE INDEX rows_tool_at ON rows(at) WHERE ${TOOL_EVENT}`;
+/** #1121: both age windows, in days, as the store read them when it opened. */
+export const CAPTURE_WINDOWS: unique symbol = Symbol("amem capture windows");
 export const HAS_TOOL_INDEX: unique symbol = Symbol("amem capture tool index");
 export const TOOL_SWEEP = "tool-sweep-v1";
 

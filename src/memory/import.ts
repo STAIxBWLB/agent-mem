@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { KINDS, looksSecret, type Kind, type MemoryStore } from "./store.ts";
 import { aliasedKeys, resolveAlias, shardDir, shardMachineDir } from "./shard.ts";
+import { CAPTURE_WINDOWS } from "./capture-internal.ts";
 import { toolRetentionDays } from "./capture-windows.ts";
 import { openCaptureStoreIfPresent } from "./capture-open.ts";
 import { prepareWorkListWrite, WorkListStore, writePreparedWorkListRow, type WorkListFields, type WorkListPolicy } from "./work-lists.ts";
@@ -45,7 +46,7 @@ function claudeMemCaptureText(row: ClaudeMemCaptureRow, kind: ClaudeMemCaptureKi
   return stripPrivateSpans(fields.filter(([, value]) => typeof value === "string" && value.trim()).map(([label, value]) => `${label}: ${value}`).join("\n")).trim();
 }
 
-async function appendClaudeMemCapture(row: ClaudeMemCaptureRow, kind: ClaudeMemCaptureKind, context: ClaudeMemCaptureContext): Promise<"added" | "spooled" | "skipped"> {
+async function appendClaudeMemCapture(row: ClaudeMemCaptureRow, kind: ClaudeMemCaptureKind, context: ClaudeMemCaptureContext): Promise<"added" | "spooled" | "skipped" | "restart"> {
   const text = claudeMemCaptureText(row, kind);
   if (!text || !Number.isFinite(row.created_at_epoch)) return "skipped";
   let at: string;
@@ -54,10 +55,12 @@ async function appendClaudeMemCapture(row: ClaudeMemCaptureRow, kind: ClaudeMemC
   if (!await context.policy.screen(input)) return "skipped";
   const synced = typeof row.origin_device_id === "string" && !!row.origin_device_id && typeof row.origin_local_id === "string" && !!row.origin_local_id;
   const receipt = createHash("sha256").update(JSON.stringify(["claude-mem", kind.table, synced ? row.origin_device_id : context.sourceMachine, synced ? row.origin_local_id : String(row.id)])).digest("hex");
-  return context.ensureStore()[APPEND_CLAUDE_MEM_IMPORT](input, receipt);
+  const cutoff = context.cutoff, store = context.ensureStore();
+  if (context.cutoff !== cutoff) return "restart";
+  return store[APPEND_CLAUDE_MEM_IMPORT](input, receipt);
 }
 
-async function importClaudeMemCaptureTable(kind: ClaudeMemCaptureKind, context: ClaudeMemCaptureContext, initial: number, onCursor: (cursor: number) => void): Promise<CaptureImportResult> {
+async function importClaudeMemCaptureTable(kind: ClaudeMemCaptureKind, context: ClaudeMemCaptureContext, initial: number, onCursor: (cursor: number) => void): Promise<CaptureImportResult | "restart"> {
   const result: CaptureImportResult = { read: 0, added: 0, spooled: 0, skipped: 0, more: false };
   const columns = new Set((context.db.query(`PRAGMA table_info(${kind.table})`).all() as { name: string }[]).map(row => row.name));
   const origin = columns.has("origin_device_id") && columns.has("origin_local_id"), where = `project IN (${context.aliases.map(() => "?").join(",")})`;
@@ -68,7 +71,9 @@ async function importClaudeMemCaptureTable(kind: ClaudeMemCaptureKind, context: 
       .all(...context.aliases, context.cutoff, cursor, context.limit) as ClaudeMemCaptureRow[];
     result.read += rows.length;
     for (const row of rows) {
-      result[await appendClaudeMemCapture(row, kind, context)]++;
+      const outcome = await appendClaudeMemCapture(row, kind, context);
+      if (outcome === "restart") return outcome;
+      result[outcome]++;
       cursor = row.id; onCursor(cursor);
     }
     if (context.hasStore()) result.more = rows.length === context.limit;
@@ -108,17 +113,27 @@ export async function importClaudeMemCapture(opts: { base: string; project: stri
     store = openCaptureStoreIfPresent({ memoryDir: opts.base, project, cwd: opts.cwd, now: () => now });
     state = store ? join(store.dir, "import-state.json") : undefined;
     const ensureStore = () => {
-      if (!store) { store = new CaptureStore({ memoryDir: opts.base, project, cwd: opts.cwd, now: () => now }); state = join(store.dir, "import-state.json"); }
+      if (!store) {
+        store = new CaptureStore({ memoryDir: opts.base, project, cwd: opts.cwd, now: () => now }); state = join(store.dir, "import-state.json");
+        context.cutoff = cutoffFor(store[CAPTURE_WINDOWS]().tool);
+      }
       return store;
     };
+    // #1121: an open store decides the cutoff with the windows it read. Without one the files give a provisional cutoff, so an
+    // import that admits nothing still creates nothing; the first admitted row opens the store and settles it.
+    const cutoffFor = (toolDays: number) => Math.max(0, now - opts.days * 86_400_000, now - toolDays * 86_400_000);
     const context: ClaudeMemCaptureContext = { db, ensureStore, hasStore: () => store !== undefined, aliases, project, limit,
-      sourceMachine: createHash("sha256").update(realPath(file)).digest("hex"), cutoff: Math.max(0, now - opts.days * 86_400_000, now - toolWindowDays(opts.base, project) * 86_400_000),
+      sourceMachine: createHash("sha256").update(realPath(file)).digest("hex"), cutoff: cutoffFor(store ? store[CAPTURE_WINDOWS]().tool : toolWindowDays(opts.base, project)),
       policy: createStandalonePolicy(configuredPolicyOptions(opts.base, opts.cwd, opts.policy)) };
     const cursors = state ? readCursors(state) : {};
-    for (const kind of available) {
-      const key = createHash("sha256").update(JSON.stringify([context.sourceMachine, aliases, project, kind.table])).digest("hex");
+    for (let index = 0; index < available.length; index++) {
+      const kind = available[index]!, key = createHash("sha256").update(JSON.stringify([context.sourceMachine, aliases, project, kind.table])).digest("hex");
       progress.set(key, opts.restart ? 0 : cursors[key] ?? 0);
       const imported = await importClaudeMemCaptureTable(kind, context, progress.get(key)!, cursor => progress.set(key, cursor));
+      if (imported === "restart") {   // the new store's window differs and nothing is appended yet: scan every table again under it
+        Object.assign(result, { read: 0, added: 0, spooled: 0, skipped: 0, more: false }); progress.clear(); index = -1;
+        continue;
+      }
       for (const field of ["read", "added", "spooled", "skipped"] as const) result[field] += imported[field];
       result.more ||= imported.more;
     }

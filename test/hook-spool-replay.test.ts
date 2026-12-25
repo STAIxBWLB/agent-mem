@@ -439,7 +439,7 @@ test("#1013 ordinary replay repairs publication interrupted between the two cach
   const plan = await planHookSpoolReplay({ base: f.base });
   expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
   expect(readFileSync(blocked, "utf8")).toBe("keep");
-  expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
+  expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows.map(({ fallback: _fallback, ...row }) => row));   // #1121: the fallback is selection-2 only
   expect(f.rows().filter(row => row.event === "Recap")).toHaveLength(1);
 });
 
@@ -529,7 +529,7 @@ test("#1013 two blocked temps let ordinary replay retire but keep a new summary 
   rmSync(selected, { recursive: true });
   expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
   expect(f.rows()).toEqual(committed);
-  expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
+  expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows.map(({ fallback: _fallback, ...row }) => row));   // #1121: the fallback is selection-2 only
   expect(readFileSync(shared, "utf8")).toBe("keep");
 });
 

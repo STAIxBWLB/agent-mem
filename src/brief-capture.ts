@@ -92,6 +92,12 @@ export function selectBriefSummaries(rows: readonly CaptureRow[], maximumSession
   return [...sessions.values()].sort((a, b) => newer(a.latest, b.latest) ? -1 : newer(b.latest, a.latest) ? 1 : 0)
     .slice(0, maximumSessions).map(group => group.recap ?? group.compact).filter((row): row is CaptureRow => !!row);
 }
+/** The newest Compact a Recap's session keeps after the Recap ages out; an older one leaves the window first. */
+function newerCompact(rows: readonly CaptureRow[], recap: CaptureRow): CaptureRow | undefined {
+  if (!recap.session) return undefined;
+  return rows.filter(row => row.event === "Compact" && row.session === recap.session && row.at > recap.at)
+    .sort((a, b) => a.at === b.at ? b.id - a.id : a.at > b.at ? -1 : 1)[0];
+}
 /** Preserve #313 whole canonical Records before summaries. */
 export function recordDisplay(row: CaptureRow): { data: unknown; partial: boolean } | undefined {
   const parsed = parseRecordLines(row.excerpt), record = parsed.records[0];
@@ -144,8 +150,21 @@ export function buildCaptureBriefCache(store: CaptureStore, options: CaptureBrie
       schema: "agent-mem.brief-cache/v1", project: options.project, section: "capture", builtThrough: watermark, partial,
       rows: [...recordRows, ...summaryRows],
     };
+    // #1121: fallbacks come last and only into free space, so they never displace a row, and only into the selection-2 file.
+    const own = summaries.rows.filter(row => row.project === options.project && row.subagent !== true);
+    const withFallback = summaryRows.map((row): BriefCacheRow => {
+      const source = row.source as CaptureRow;
+      if (source.event !== "Recap") return row;
+      const compact = newerCompact(screenedSummaries, source);
+      if (!compact && newerCompact(own, source)) return row;   // refused by policy: unknown to the reader, never "none"
+      const fallback = compact ? { source: compact, ...captureDisplay(compact) } : null;
+      const bytes = Buffer.byteLength(JSON.stringify({ fallback })) - 1;   // the braces become one comma
+      if (storedBytes + bytes > BRIEF_CACHE_BYTES) return row;
+      storedBytes += bytes;
+      return { ...row, fallback };
+    });
     // The selection-2 path is isolated from older writers; the shared path remains usable by N-1 readers.
-    writeBriefCache(binding, { ...cache, captureSelection: 2 }, 2);
+    writeBriefCache(binding, { ...cache, rows: [...recordRows, ...withFallback], captureSelection: 2 }, 2);
     writeBriefCache(binding, cache);
     cleanLegacyCaptureTemps(store.dir);
   });

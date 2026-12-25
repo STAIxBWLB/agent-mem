@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { HAS_TOOL_INDEX, AUTHORED_SWEEP, sweepHint, type SweepHint, TOOL_EVENT, TOOL_INDEX_SQL, TOOL_SWEEP, toolIndexReady, ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_HOLDS, CAPTURE_HOLD_COUNTS, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { CAPTURE_WINDOWS, HAS_TOOL_INDEX, AUTHORED_SWEEP, sweepHint, type SweepHint, TOOL_EVENT, TOOL_INDEX_SQL, TOOL_SWEEP, toolIndexReady, ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_HOLDS, CAPTURE_HOLD_COUNTS, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { heldClause, holdScope, matchHeldRows, pendingRecordHolds, type HoldSnapshot, type HoldTiming, type HoldRow } from "./candidate-pending.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
@@ -949,6 +949,7 @@ export class CaptureStore {
     return { expired, trimmed, ...(heldTrimmed ? { heldTrimmed } : {}) };
   }
 
+  [CAPTURE_WINDOWS](): { tool: number; authored: number } { return { tool: this.toolRetentionDays, authored: this.authoredDays }; }
   [HAS_TOOL_INDEX](): boolean { return toolIndexReady(this.db); }
 
   /** GC drains both windows under the offload watermark before trimming to the cap. */

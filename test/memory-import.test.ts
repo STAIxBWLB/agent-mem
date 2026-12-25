@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import { existsSync, mkdtempSync, realpathSync, rmSync, readFileSync, statSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,8 @@ import { CaptureStore } from "../src/memory/capture.ts";
 import { appendAlias, shardDir } from "../src/memory/shard.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { machineId } from "../src/memory/machine.ts";
+
+const originalReadFileSync = fs.readFileSync;
 
 // #258 phase 3: claude-mem import, model-suggested edges kept out of evidence, and the measurement inputs.
 
@@ -285,4 +288,32 @@ test("claude-mem capture import follows capture cap and retention on every appen
     expect(rows.some(row => row.excerpt.includes("recent-7"))).toBe(true);
     expect(rows.some(row => row.excerpt.includes("retention-expired"))).toBe(false);
   } finally { store.close(); }
+});
+
+test("#1121 capture import filters by the windows of the open store, not by a later read of the config", async () => {
+  const f = captureFixture(); f.alias();
+  f.addObservation("old/app", "twenty days old", CAPTURE_NOW - 20 * CAPTURE_DAY); f.db.close();
+  const config = join(f.base, "capture-config.json");
+  const windows = (tool: number) => writeFileSync(config, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: tool }));
+  windows(40); f.openCapture().close();
+  let swapped = false;
+  const spy = spyOn(fs, "readFileSync").mockImplementation(((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    const value = (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(path, options);
+    if (!swapped && String(path).endsWith("capture-config.json")) { swapped = true; windows(7); }
+    return value;
+  }) as typeof fs.readFileSync);
+  try { expect(await importClaudeMemCapture({ ...f.opts, days: 90 })).toMatchObject({ read: 1, added: 1 }); } finally { spy.mockRestore(); }
+  expect(swapped).toBe(true);
+});
+
+test("#1121 a store the import creates settles the cutoff before anything is appended, for every source table", async () => {
+  const f = captureFixture(); f.alias();
+  f.addObservation("old/app", "twenty days old", CAPTURE_NOW - 20 * CAPTURE_DAY); f.addSummary("old/app", "one day old"); f.db.close();
+  const config = join(f.base, "capture-config.json");
+  const windows = (tool: number) => writeFileSync(config, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: tool }));
+  windows(7);   // the provisional cutoff skips the old observation; the first admitted row is the summary
+  const policy = { host: { screen: async () => { windows(40); return true; } } };
+  expect(await importClaudeMemCapture({ ...f.opts, days: 90, policy })).toMatchObject({ read: 2, added: 2, skipped: 0 });
+  const store = f.openCapture();
+  try { expect(store.stats().rows).toBe(2); } finally { store.close(); }
 });
