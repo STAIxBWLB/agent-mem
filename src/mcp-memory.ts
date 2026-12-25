@@ -129,7 +129,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   // #15 T5: an archived or forgotten project has no MCP server: the person took it out of recall.
   if (projectState(base, project) !== "active") unavailable();
   // F4: the person's configured policy (machine file, plus this repository's narrowing file) screens every MCP answer; a host passes a stricter one through `options.policy`.
-  const calls = new AsyncLocalStorage<{ policy: StandalonePolicy; revision: string; configured: StandalonePolicyOptions; lifecycle?: ReturnType<typeof createSearchLifecycle> }>();
+  const calls = new AsyncLocalStorage<{ policy: StandalonePolicy; revision: string; configured: StandalonePolicyOptions; lifecycle?: ReturnType<typeof createSearchLifecycle>; capture?: { store: CaptureStore | undefined } }>();
   const policyOptions = () => configuredPolicyOptions(base, cwd, options.policy);
   const policyKey = (value: StandalonePolicyOptions) => hashJSON({ denyPaths: value.denyPaths ?? [], piiPatterns: value.piiPatterns ?? [], hostRevision: options.policyVersion?.() ?? null });
   const currentPolicy = () => calls.getStore()?.policy ?? createStandalonePolicy(policyOptions());
@@ -244,10 +244,13 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     let captureConfigSignature = "", lastCaptureDir: string | undefined, captureCloserRegistered = false;
     const captureConfigNow = (dir: string) => [join(dir, "config.json"), join(base, "capture-config.json"), join(base, "amem.config.json"), join(base, "settings.json")]
       .map(file => { try { const st = statSync(file, { throwIfNoEntry: false }); return st ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "-"; } catch { return "?"; } }).join("|");
+    // #1121: requests still reading a store, and stores a config change replaced while one was.
+    const captureUsers = new Map<CaptureStore, number>(), replacedCaptures = new Set<CaptureStore>();
     const currentCapture = (): CaptureStore | undefined => {
       if (capture) {
         if (captureConfigNow(capture.dir) === captureConfigSignature) return capture;
-        const stale = capture; capture = undefined; stale.close();
+        const stale = capture; capture = undefined;
+        if (captureUsers.has(stale)) replacedCaptures.add(stale); else stale.close();
       }
       // The signature is taken before the store reads its settings and again after; a file replaced in between could pair the
       // new signature with the old windows, so the store is reused only when both reads agree (otherwise the next request reopens).
@@ -258,11 +261,33 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         const opened = capture, after = captureConfigNow(opened.dir), sameDir = lastCaptureDir === opened.dir;
         lastCaptureDir = opened.dir;
         captureConfigSignature = sameDir && before === after ? after : "";
-        if (!captureCloserRegistered) { captureCloserRegistered = true; closers.push(() => capture?.close()); }   // one closer, for the current store
+        if (!captureCloserRegistered) { captureCloserRegistered = true; closers.push(() => {
+          for (const store of replacedCaptures) store.close();
+          replacedCaptures.clear(); capture?.close();
+        }); }   // one closer, for the current store and any replaced one a request still reads
       }
       return capture;
     };
-    const capturePage = (window: ReadWindow) => currentCapture()?.readPage(window) ?? { rows: [] };
+    // #1121: one request reads every page, and a timeline its anchor, from the store it first opened (or from none), so a config
+    // change between two pages cannot mix retention windows in one response.
+    const requestCapture = (): CaptureStore | undefined => {
+      const call = calls.getStore();
+      if (!call) return currentCapture();
+      if (!call.capture) {
+        const store = currentCapture();
+        call.capture = { store };
+        if (store) captureUsers.set(store, (captureUsers.get(store) ?? 0) + 1);
+      }
+      return call.capture.store;
+    };
+    const releaseCapture = (store: CaptureStore | undefined): void => {
+      if (!store) return;
+      const users = (captureUsers.get(store) ?? 1) - 1;
+      if (users > 0) { captureUsers.set(store, users); return; }
+      captureUsers.delete(store);
+      if (replacedCaptures.delete(store)) store.close();
+    };
+    const capturePage = (window: ReadWindow) => requestCapture()?.readPage(window) ?? { rows: [] };
     // #15 T4: the bound repository's `.amem/log.jsonl`, only when that repository's own key IS this project (AC3). The root is fixed at start like the project; the file is read per call.
     const repoRoot = boundRepoRoot(cwd, base, project);
     const repoRows = async (): Promise<RepoView[]> => {
@@ -483,7 +508,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           };
           if (args.includeCapture !== false) {
             for await (const row of permittedRows(window => {
-              const page = currentCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }, captureState) ?? { rows: [] };
+              const page = requestCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }, captureState) ?? { rows: [] };
               captureState.engine ??= page.engine; return page;
             }, { since, order: "id" }, (row, engine) => index.available && engine === "fts5" || words.every(word => `${row.excerpt}\n${row.paths.join(" ")}\n${row.event}`.toLowerCase().includes(word)))) {
               append({ source: "capture", evidence: false, capture: row });
@@ -655,6 +680,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         } catch { /* a lost telemetry sample is never a failed call */ }
       };
       const lifecycle = name === "amem_search" ? createSearchLifecycle() : undefined;
+      let call: NonNullable<ReturnType<typeof calls.getStore>> | undefined;
       try {
         fullGuard();
         const configured = policyOptions(), revision = policyKey(configured), snapshot = createStandalonePolicy(configured);
@@ -663,7 +689,8 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         const prepare = () => currentStore()?.beginRecallRead({ fenced: false });
         try { sourceCurrent = lifecycle ? lifecycle.run(prepare) : prepare(); } finally { finishPrepare(); }
         if (policyKey(policyOptions()) !== revision) return unavailable();
-        const result = await calls.run({ policy: snapshot, revision, configured, lifecycle }, async () => {
+        call = { policy: snapshot, revision, configured, lifecycle };
+        const result = await calls.run(call, async () => {
           const value = await tools[name](args);
           fullGuard(); sourceCurrent?.();
           if (policyKey(policyOptions()) !== revision) return unavailable();
@@ -679,7 +706,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         } catch { /* observational only */ }
         // #887: a read tool's lock becomes read_busy here; failureText gives other tools' locks their own text.
         throw readFailure(error);
-      } finally { lifecycle?.close(); }
+      } finally { try { lifecycle?.close(); } finally { releaseCapture(call?.capture?.store); } }
     }, newReadDeadline(base));
     // #354: the work read runs the same per-call context as the read tools, so its per-row guard() takes the cheap
     // path instead of verifying the whole placement once per row. It is not one of the #485 sampled read tools, so it

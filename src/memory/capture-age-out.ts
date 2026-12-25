@@ -2,8 +2,7 @@ import { readCandidates } from "./candidate-pending.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { readCaptureConfig } from "./capture.ts";
-import { authoredEventSql, captureWindowDays } from "./capture-windows.ts";
+import { authoredEventSql, readCaptureWindows } from "./capture-windows.ts";
 import { captureSetting, readCaptureSettings } from "./settings-file.ts";
 import { walkShards } from "./catalog.ts";
 
@@ -33,10 +32,9 @@ export function captureAgeOut(base: string, keys: readonly string[], now: number
       const file = join(dir, "capture.db");
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (!stat?.isFile()) continue;
-      let config;
-      try { config = readCaptureConfig(dir, base); } catch { continue; }
+      let w;
+      try { w = readCaptureWindows(dir, base); } catch { continue; }   // #1121: both windows from one read of the config files
       seen = true;
-      const w = captureWindowDays(dir, base, config.retentionDays);
       authored.add(w.authored); tool.add(w.tool);
       const cutoff = new Date(now - w.authored * DAY_MS), soon = new Date(now - Math.max(0, w.authored - withinDays) * DAY_MS);
       if (!Number.isFinite(cutoff.getTime()) || !Number.isFinite(soon.getTime())) continue;

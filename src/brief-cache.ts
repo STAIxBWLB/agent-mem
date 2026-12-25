@@ -7,7 +7,12 @@ import type { CaptureStore } from "./memory/capture.ts";
 export const BRIEF_CACHE_BYTES = 32 * 1024;
 /** `preferences` (#370) is a separate file, so a reader that only knows `curated` never opens it. */
 export interface BriefCacheBinding { directory: string; project: string; section: "capture" | "curated" | "preferences" }
-export interface BriefCacheRow { source: unknown; data: unknown; partial: boolean }
+export interface BriefCacheRow {
+  source: unknown; data: unknown; partial: boolean;
+  /** #1121, on a Recap in the selection-2 capture cache only: the session's newer Compact, shown once the Recap leaves its window.
+   * `null` means the session had none; an absent key means unknown (an older writer, no room or a refused row). */
+  fallback?: { source: unknown; data: unknown; partial: boolean } | null;
+}
 export interface CuratedBriefMetadata { builtAt: number; binding: string; expiresAt: number | null }
 export interface BriefCache {
   schema: "agent-mem.brief-cache/v1"; project: string; section: BriefCacheBinding["section"];

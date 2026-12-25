@@ -1,15 +1,17 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BRIEF_CACHE_BYTES, briefCacheFile, captureBriefNeedsRefresh, readBriefCache, writeBriefCache } from "../src/brief-cache.ts";
-import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { BRIEF_CACHE_BYTES, type BriefCacheRow, briefCacheFile, captureBriefNeedsRefresh, readBriefCache, writeBriefCache } from "../src/brief-cache.ts";
+import { buildCaptureBriefCache, validCachedCapture } from "../src/brief-capture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { processSignature } from "../src/memory/platform.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 
+const originalReadFileSync = fs.readFileSync;
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 async function fixture(seed = true) {
@@ -383,7 +385,7 @@ test("#932 over-768 shared cache summary stays canonical and is skipped whole as
     buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.root, builtThrough: store.briefCommitId });
   } finally { store.close(); }
   const shared = readBriefCache(f.binding)!, selected = readBriefCache(f.binding, 2)!;
-  expect(shared.rows).toEqual(selected.rows);
+  expect(shared.rows).toEqual(selected.rows.map(({ fallback: _fallback, ...row }) => row));   // #1121: the fallback is selection-2 only
   expect(shared.rows).toHaveLength(2);
   expect(Buffer.byteLength(JSON.stringify(shared.rows[1]!.data))).toBeGreaterThan(768);
   expect(shared.partial).toBe(false);
@@ -479,4 +481,101 @@ test("#1121 SessionStart exits normally with an oversized capture configuration"
     const result = f.runFunctional("SessionStart", { source: "startup" });
     expect(result.exitCode, result.stderr.toString()).toBe(0);
   } finally { f.close(); }
+});
+
+const FALLBACK_DAY = 86_400_000, FALLBACK_NOW = Date.now();
+/** One session: a Recap 44 days old and, unless left out, a Compact 10 days old. Two days later only the Recap is past the 45-day window. */
+async function fallbackFixture(rows: { event: string; daysAgo: number; excerpt: string }[] = [
+  { event: "Recap", daysAgo: 44, excerpt: "aged recap" }, { event: "Compact", daysAgo: 10, excerpt: "retained compact" }], policy?: { piiPatterns: string[] }) {
+  const f = await fixture(false), store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  for (const row of rows) store.append({ project: f.project, agent: "claude", event: row.event, session: "a".repeat(16), excerpt: row.excerpt, at: new Date(FALLBACK_NOW - row.daysAgo * FALLBACK_DAY).toISOString() });
+  buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.root, builtThrough: store.briefCommitId, ...(policy ? { policy } : {}) });
+  store.close();
+  const brief = (days: number, options: object = {}) => sessionStartBrief({ ...f.options, now: () => FALLBACK_NOW + days * FALLBACK_DAY, timeRemaining: () => 1000, ...options });
+  const cached = () => readBriefCache(f.binding, 2)!;
+  const rewrite = (change: (row: BriefCacheRow) => BriefCacheRow) => { const cache = cached(); writeBriefCache(f.binding, { ...cache, rows: cache.rows.map(change) }, 2); };
+  return { ...f, brief, cached, rewrite };
+}
+
+test("#1121 a cached brief shows the retained Compact once the session's Recap is past its window", async () => {
+  const f = await fallbackFixture();
+  const today = await f.brief(0);
+  expect(today.context).toContain("aged recap"); expect(today.context).not.toContain("retained compact");
+  const later = await f.brief(2);
+  expect(later.context).not.toContain("aged recap"); expect(later.context).toContain("retained compact");
+  expect(later.coverage.capture).toBe("complete");
+  const expired = await f.brief(40);   // the Compact is past the window as well
+  expect(expired.context).not.toContain("retained compact"); expect(expired.coverage.capture).toBe("partial");
+});
+
+test("#1121 the fallback stays out of the compatibility cache, and a reader without it accepts the selected cache", async () => {
+  const f = await fallbackFixture(), shared = readBriefCache(f.binding)!;
+  expect(JSON.stringify(shared)).not.toContain("fallback"); expect(JSON.stringify(shared)).not.toContain("retained compact");
+  const row = f.cached().rows[0]!;
+  expect(row.fallback).toMatchObject({ source: { event: "Compact", excerpt: "retained compact" } });
+  const { fallback: _fallback, ...released } = row;
+  expect(released).toEqual(shared.rows[0]!);   // the released fields are unchanged beside the new key
+  expect(validCachedCapture(row, f.project)).toBe(true);
+});
+
+test("#1121 an expired Recap without a usable fallback makes the section partial, and without any newer Compact it stays complete", async () => {
+  const none = await fallbackFixture([{ event: "Compact", daysAgo: 45, excerpt: "older compact" }, { event: "Recap", daysAgo: 44, excerpt: "aged recap" }]);
+  expect(none.cached().rows[0]!.fallback).toBeNull();
+  expect((await none.brief(2)).coverage.capture).toBe("complete");
+
+  const change: [string, (row: BriefCacheRow) => BriefCacheRow][] = [
+    ["an older writer", ({ fallback: _fallback, ...row }) => row],
+    ["another session", row => ({ ...row, fallback: { ...row.fallback!, source: { ...row.fallback!.source as object, session: "b".repeat(16) } } })],
+    ["another event", row => ({ ...row, fallback: { source: row.source, data: row.data, partial: row.partial } })],
+    ["a changed display", row => ({ ...row, fallback: { ...row.fallback!, data: { excerpt: "retained compact" } } })],
+    ["a malformed value", row => ({ ...row, fallback: "retained compact" as never })],
+  ];
+  for (const [name, edit] of change) {
+    const f = await fallbackFixture(); f.rewrite(edit);
+    const result = await f.brief(2);
+    expect(result.coverage.capture, name).toBe("partial");
+    expect(result.context, name).not.toContain("retained compact"); expect(result.context, name).not.toContain("aged recap");
+  }
+  const refusedAtRead = await fallbackFixture();
+  const read = await refusedAtRead.brief(2, { policy: { piiPatterns: ["retained compact"] } });
+  expect(read.context).not.toContain("retained compact"); expect(read.coverage.capture).toBe("partial");
+  const refusedAtBuild = await fallbackFixture(undefined, { piiPatterns: ["retained compact"] });
+  expect(refusedAtBuild.cached().rows[0]).not.toHaveProperty("fallback");
+  expect((await refusedAtBuild.brief(2)).coverage.capture).toBe("partial");
+});
+
+test("#1121 a fallback uses only free space: at 32 KiB every row stays and the fallback is left out", async () => {
+  // Each quote takes two bytes in JSON and every row carries long paths, so the last fallbacks no longer fit.
+  const paths = Array.from({ length: 5 }, (_, i) => `${i}${"p".repeat(250)}`);
+  const long = (tag: string) => `${tag} ` + '"'.repeat(1900);
+  const f = await fixture(false), store = new CaptureStore({ memoryDir: f.base, project: f.project, excerptBytes: 1_000_000 });
+  for (const [index, session] of ["a", "b", "c"].entries()) {
+    store.append({ project: f.project, agent: "claude", event: "Recap", session: session.repeat(16), paths, excerpt: long(`recap ${session}`), at: new Date(FALLBACK_NOW - (44 - index / 10) * FALLBACK_DAY).toISOString() });
+    store.append({ project: f.project, agent: "claude", event: "Compact", session: session.repeat(16), paths, excerpt: long(`compact ${session}`), at: new Date(FALLBACK_NOW - 10 * FALLBACK_DAY + index).toISOString() });
+  }
+  buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.root, builtThrough: store.briefCommitId }); store.close();
+  const selected = readBriefCache(f.binding, 2)!, shared = readBriefCache(f.binding)!;
+  expect(statSync(briefCacheFile(f.binding, 2)).size).toBeLessThanOrEqual(BRIEF_CACHE_BYTES);
+  expect(selected.rows.map(({ fallback: _fallback, ...row }) => row)).toEqual(shared.rows as never);
+  expect(selected.rows).toHaveLength(3);
+  expect(selected.rows.map(row => row.fallback === undefined ? "left out" : "kept")).toEqual(["kept", "kept", "left out"]);
+});
+
+test("#1121 a slow config read does not spend the transcript scan's budget, and the windows are read once", async () => {
+  const f = await fallbackFixture(), id = "current-session", path = join(f.root, id + ".jsonl");
+  writeFileSync(join(f.base, "capture-config.json"), JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14 }));
+  writeFileSync(path, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), content: "current tail recap", sessionId: id, cwd: f.root }) + "\n");
+  let reads = 0;
+  const spy = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
+    if (String(file).endsWith("capture-config.json")) { reads++; Bun.sleepSync(40); }
+    return (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(file, options);
+  }) as typeof fs.readFileSync);
+  try {
+    for (const cachePresent of [true, false]) {
+      if (!cachePresent) rmSync(briefCacheFile(f.binding, 2));
+      reads = 0;
+      const result = await sessionStartBrief({ ...f.options, timeRemaining: () => 1000, transcript: { path, sessionId: id, source: "compact" } });
+      expect(result.context).toContain("current tail recap"); expect(reads).toBe(1);
+    }
+  } finally { spy.mockRestore(); }
 });

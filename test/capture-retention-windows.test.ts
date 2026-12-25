@@ -322,7 +322,7 @@ test("the SessionStart cache and CaptureStore resolve the same floored windows t
   writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 20 }) + "\n");
   expect(shardWindowDays(shard, base)).toEqual({ tool: 20, authored: 20 });
   const brief = readFileSync(join(import.meta.dir, "../src/session-brief.ts"), "utf8");
-  expect(brief).toContain("shardWindowDays(binding!.directory, base)");
+  expect(brief).toContain('capture?.[CAPTURE_WINDOWS]() ?? shardWindowDays(captureWindowDir ?? join(base, "projects", "-"), base)');
   expect(brief).not.toContain("CAPTURE_AUTHORED_FLOOR_DAYS");   // no copied clamp
 });
 
@@ -548,7 +548,7 @@ test("MCP never pairs a config replaced during the store's open with the windows
 
 test("the cached SessionStart brief withholds capture rows when the windows cannot be resolved; the age-out notice names offload's --to", () => {
   const brief = readFileSync(join(import.meta.dir, "../src/session-brief.ts"), "utf8");
-  expect(brief).toContain('for (const row of cutoff ? candidates : [])');
+  expect(brief).toContain('for (const cached of cutoff ? candidates : [])');
   expect(brief).toContain("capture windows unavailable; use amem_search");
   const text = readFileSync(join(import.meta.dir, "../src/memory/status-text.ts"), "utf8");
   expect(text).toContain('"amem capture offload --to <dir>"');
@@ -1517,4 +1517,121 @@ test("#1117 GC compact guidance covers affected projects on their owning machine
     expect(flat).toContain("on each affected machine");
     expect(flat).toContain("Missing tool index: other-project.");
   }
+});
+
+/** #1121: runs `act`; right after the nth read of the home capture file, `swap` replaces it. */
+async function swapDuringRead<T>(nth: number, swap: () => void, act: () => T | Promise<T>): Promise<T> {
+  let reads = 0;
+  const spy = spyOn(fs, "readFileSync").mockImplementation(((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    const value = (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(path, options);
+    if (String(path).endsWith(`${sep}memory${sep}capture-config.json`) && ++reads === nth) swap();
+    return value;
+  }) as typeof fs.readFileSync);
+  try { return await act(); } finally { spy.mockRestore(); expect(reads).toBeGreaterThanOrEqual(nth); }
+}
+
+test("#1121 the status age-out takes both windows from one read of the config", async () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
+  seed(dir, [{ event: "Record", daysAgo: 1 }]);
+  const before = JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14 });
+  writeFileSync(file, before);
+  const swapped = await swapDuringRead(1, () => originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 100 })),
+    () => captureAgeOut(base, ["proj"], NOW));
+  expect(swapped).toMatchObject({ authoredDays: 45, toolDays: 14 });   // a mixed pair read 45 and 45
+  expect(captureAgeOut(base, ["proj"], NOW)).toMatchObject({ authoredDays: 100, toolDays: 100 });
+});
+
+/** 300 matching rows 20 days old behind a 40-day tool window. `screen` sees each capture row; the first 250 are refused, so a read needs two pages. */
+function pagedMcp(screen: (nth: number) => void | Promise<void>) {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
+  mkdirSync(base, { recursive: true });
+  const windows = (tool: number) => originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: tool }) + "\n");
+  windows(40);
+  const writer = new CaptureStore({ home: dir, project: "proj" }), then = Date.now() - 20 * DAY;
+  for (let i = 0; i < 300; i++) writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: `needle row ${i}`, at: new Date(then + i).toISOString() });
+  writer.close();
+  let nth = 0;
+  const mcp = createMemoryMcp({ cwd: dir, base, project: "proj", allowUnadmittedProject: true, policy: { host: { screen: async (value: unknown) => {
+    const row = value as { event?: unknown; excerpt?: unknown } | null;
+    if (row?.event !== "PostToolUse" || typeof row.excerpt !== "string") return true;
+    const mine = ++nth; await screen(mine); return mine > 250;
+  } } } });
+  cleanup.push(() => mcp.close());
+  return { mcp, windows, restart: () => { nth = 0; } };
+}
+const captureCount = (value: unknown): number => (JSON.stringify(value).match(/needle row/g) ?? []).length;
+
+for (const tool of ["amem_timeline", "amem_search"] as const) test(`#1121 ${tool} reads every page with the windows its request started with`, async () => {
+  let swap = false;
+  const f = pagedMcp(nth => { if (swap && nth === 5) f.windows(7); });
+  const read = () => tool === "amem_search" ? f.mcp.tools[tool]({ query: "needle", limit: 50 }) : f.mcp.tools[tool]({ limit: 100, expand: true });
+  const unchanged = captureCount(await read());
+  expect(unchanged).toBeGreaterThan(0);
+  f.restart(); swap = true;
+  expect(captureCount(await read())).toBe(unchanged);
+  f.restart(); swap = false;
+  expect(captureCount(await read())).toBe(0);   // the next request uses the new 7-day window
+});
+
+test("#1121 a timeline reads its anchor and its rows with one window", async () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
+  mkdirSync(base, { recursive: true });
+  const windows = (tool: number) => originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: tool }) + "\n");
+  windows(40);
+  const writer = new CaptureStore({ home: dir, project: "proj" });
+  const added = writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "needle row", at: new Date(Date.now() - 20 * DAY).toISOString() }) as { id: number };
+  writer.close();
+  let swapped = false;
+  const mcp = createMemoryMcp({ cwd: dir, base, project: "proj", allowUnadmittedProject: true, policy: { host: { screen: async (value: unknown) => {
+    if (!swapped && (value as { event?: unknown } | null)?.event === "PostToolUse") { swapped = true; windows(7); }
+    return true;
+  } } } });
+  try {
+    expect(captureCount(await mcp.tools.amem_timeline({ id: `capture:${added.id}`, limit: 10, expand: true }))).toBe(1);
+    expect(swapped).toBe(true);
+  } finally { mcp.close(); }
+});
+
+test("#1121 a request keeps its store open while another one reopens it; the replaced store closes with its last request", async () => {
+  let release!: () => void, reached!: () => void;
+  const held = new Promise<void>(done => { release = done; }), waiting = new Promise<void>(done => { reached = done; });
+  let hold = false;
+  const f = pagedMcp(async nth => { if (hold && nth === 5) { hold = false; reached(); await held; } });
+  await f.mcp.tools.amem_timeline({ limit: 1, expand: true });
+  const close = spyOn(CaptureStore.prototype, "close");
+  try {
+    f.restart(); hold = true;
+    const first = f.mcp.tools.amem_timeline({ limit: 100, expand: true });
+    await waiting;
+    f.windows(7);
+    expect(captureCount(await f.mcp.tools.amem_timeline({ limit: 100, expand: true }))).toBe(0);   // reopened under the 7-day window
+    const during = close.mock.calls.length;
+    release();
+    expect(captureCount(await first)).toBe(50);
+    expect(close.mock.calls.length).toBe(during + 1);
+  } finally { release(); close.mockRestore(); }
+});
+
+for (const how of ["fails", "is cut off by a server close"] as const) test(`#1121 a request that ${how} releases the store it holds`, async () => {
+  let release!: () => void, reached!: () => void;
+  const held = new Promise<void>(done => { release = done; }), waiting = new Promise<void>(done => { reached = done; });
+  let armed = false, failing = false;
+  const f = pagedMcp(async nth => { if (!armed || nth !== 5) return; armed = false; reached(); await held; failing = how === "fails"; });
+  await f.mcp.tools.amem_timeline({ limit: 1, expand: true });
+  await f.mcp.tools.amem_timeline({ limit: 1, expand: true });   // now the cached store is reusable
+  const open = new Set<CaptureStore>(), originalPage = CaptureStore.prototype.readPage, originalClose = CaptureStore.prototype.close;
+  const page = spyOn(CaptureStore.prototype, "readPage").mockImplementation(function (this: CaptureStore, ...args) { open.add(this); if (failing) throw new Error("capture page failed"); return originalPage.apply(this, args); });
+  const close = spyOn(CaptureStore.prototype, "close").mockImplementation(function (this: CaptureStore) { open.delete(this); originalClose.call(this); });
+  try {
+    f.restart(); armed = true;
+    const first = Promise.resolve(f.mcp.tools.amem_timeline({ limit: 100, expand: true })).then(() => "answered", () => "refused");
+    await waiting;
+    f.windows(7);
+    await f.mcp.tools.amem_timeline({ limit: 1, expand: true });
+    expect(open.size).toBe(2);   // the held store and the reopened one
+    if (how !== "fails") { f.mcp.close(); expect(open.size).toBe(0); }
+    release();
+    expect(await first).toBe("refused");
+    expect(open.size).toBe(how === "fails" ? 1 : 0);
+  } finally { release(); page.mockRestore(); close.mockRestore(); }
 });
