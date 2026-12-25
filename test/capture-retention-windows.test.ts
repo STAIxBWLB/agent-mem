@@ -1227,7 +1227,7 @@ for (const fault of ["projects", "hash", "machine", "child", "descriptor", "over
     const projectsFound = catalog.scanCatalog(base);
     expect(projectsFound.map(row => row.key)).toEqual(keys);
     expect(projectsFound.some(row => row.captureRows > 0)).toBe(false);
-    expect(searchAllProjects(base, "row", { includeCapture: true }).projects).toEqual([]);
+    expect(searchAllProjects(base, "row", { includeCapture: true })).toMatchObject({ projects: keys, hits: [] });
     for (const dryRun of [true, false]) {
       const result = runGc(base, { dryRun, now: () => NOW });
       expect(result.skipped).toEqual([{ key: expect.any(String), reason: "unsafe shard", remedy: expect.stringContaining("amem gc --confirm") }]);

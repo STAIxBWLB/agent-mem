@@ -112,9 +112,9 @@ export function directoryBytes(dir: string, depth = 0): number {
   return total;
 }
 
-/** Every readable shard with its machine-scope directories; the walk behind the catalog and the capacity advisor. */
+/** Keep verified projects for curated reads and capacity splits, even when their machine directories cannot be trusted. */
 export function walkShards(base: string): { hash: string; key: string; local: boolean; machineDirs: string[] }[] {
-  return discoverShards(base).shards;
+  return discoverShards(base, "catalog").shards;
 }
 
 /** Picker keys share the catalog's path checks without opening stores or sizing databases. */
@@ -131,7 +131,7 @@ export function scanCatalog(base: string, opts: CatalogScanOptions = {}): Catalo
   const latest = effectiveAliases(base);
   const stateOf = lifecycleResolver(base);
   const out: CatalogProject[] = [];
-  for (const shard of discoverShards(base, "catalog").shards) {
+  for (const shard of walkShards(base)) {
     let rows = 0, bytes = 0, lastAt: string | null = null;
     for (const dir of shard.machineDirs) {
       const stats = captureShardStats(dir, waitMs);
