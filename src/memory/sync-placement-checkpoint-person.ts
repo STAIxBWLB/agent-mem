@@ -299,7 +299,8 @@ export async function checkpointOnBound(homeInput: string, attest: () => unknown
     return { ok: true, window: done.window, objectsBefore: preview.currentObjects, objectsAfter: readPlacementJournal(home, effective.epochHash).objects };
   } catch (error) {
     // A running or receipt root that lost its proof after the first check is an incomplete inventory, like one that never had it.
-    if (error instanceof PlacementCheckpointError && error.causeClass === "candidate" || placementWriterRefusalDetail(error)?.causeClass === "missing") return refuse("pins", pins);
+    const writer = placementWriterRefusalDetail(error);
+    if (error instanceof PlacementCheckpointError && error.causeClass === "candidate" || writer?.rootCategory === "setup receipt" && writer.causeClass === "missing") return refuse("pins", pins);
     if (error instanceof PlacementCheckpointError) return refuse(error.causeClass, `Sync-run placement checkpoint refused: ${error.message}`);
     if (error instanceof Error && error.name === "PlacementInventoryFenceError") return refuse("fence", error.message);
     if (error instanceof SetupWriterRootsError) return refuse("pins", pins);

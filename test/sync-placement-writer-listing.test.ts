@@ -699,6 +699,10 @@ test("#1215 AC3/AC4: a root without proof refuses as pins, also when the proof g
   };
   rmSync(hubProof); await pins("running copy without its release proof"); writeFileSync(hubProof, hubBytes, { mode: 0o600 });
   rmSync(suiteProof); await pins("receipt root without its suite proof", own); writeFileSync(suiteProof, suiteBytes, { mode: 0o600 });
+  // Undeclared roots never reach the checkpoint's own floor check, so admission has to refuse one below the floor.
+  const formats = join(f.base, "formats.json"), floors = readFileSync(formats);
+  writeFileSync(formats, JSON.stringify([{ surface: "home", minReader: "0.48.1", since: "2026-11-19" }]) + "\n", { mode: 0o600 });
+  await pins("receipt root below the home floor", own); writeFileSync(formats, floors, { mode: 0o600 });
   await pins("an unproven running copy", writer(join(f.root, "unproven"), "0.59.0"));
   // The attestation runs after the first check, so these proofs vanish before the preview measures.
   await pins("hub proof lost later", hub, () => rmSync(hubProof)); writeFileSync(hubProof, hubBytes, { mode: 0o600 });
