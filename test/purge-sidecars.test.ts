@@ -18,9 +18,12 @@ import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.
 import { CaptureStore } from "../src/memory/capture.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { machineId } from "../src/memory/machine.ts";
-import { shardDir } from "../src/memory/shard.ts";
+import { appendAlias, shardDir } from "../src/memory/shard.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { buildPurgeSidecar } from "../src/memory/purge-sidecars.ts";
+import { confirmCaptureOffload, previewCaptureOffload } from "../src/memory/capture-offload.ts";
+import { confirmCaptureMaintenance, previewCaptureMaintenance } from "../src/memory/capture-prune.ts";
+import { importClaudeMemCapture } from "../src/memory/import.ts";
 import { previewPurgeMatches, revalidatePurgeSidecars } from "../src/memory/purge-matcher.ts";
 
 test("matcher cuts remove host-only proposal bytes while preserving idempotency keys", () => {
@@ -284,3 +287,138 @@ test.skipIf(process.platform !== "linux")("Linux requires fresh acknowledgement 
     f.close();
   }
 }, 30_000);
+
+const META_REFUSAL = "Purge sidecar refused (capture metadata is not recognized); run amem purge --resume to discard the incomplete stage and reopen the home, then update amem and run amem purge <full-entry-id> for a fresh preview.";
+const metaDay = 86_400_000, metaNow = Date.parse("2026-12-20T00:00:00.000Z");
+
+/** A placement home whose capture metadata came from the real writer of one key, plus one row to purge and one to keep. */
+async function metadataHome(key: "offload-through-id" | "offload-cap-loss" | "claude-mem-pruned-through") {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base, project = f.project, machine = machineId(home).id, value = "private synthetic metadata fixture";
+    const source = join(f.root, "claude-mem.db"), archive = join(f.root, "archive");
+    const file = join(shardDir(home, project), "machine", machine, "capture.db");
+    const capture = (excerpts: string[], opts: { capMb?: number } = {}) => {
+      const store = new CaptureStore({ memoryDir: home, project, machine, now: () => metaNow, ...opts });
+      try {
+        for (const excerpt of excerpts) store.append({ project, agent: "test", event: "PostToolUse", excerpt, paths: [] });
+        return opts.capMb === undefined ? undefined : store.evict();
+      } finally { store.close(); }
+    };
+    const offload = { to: archive, project };
+    const imports = { base: home, project, cwd: f.root, now: metaNow, db: source, days: 10 };
+    if (key === "claude-mem-pruned-through") {
+      appendAlias(home, { alias: "source-project", key: project, actor: "person", machine: "fixture" });
+      const db = new Database(source);
+      try {
+        db.run("CREATE TABLE observations (id INTEGER PRIMARY KEY, project TEXT, title TEXT, text TEXT, narrative TEXT, created_at_epoch INTEGER)");
+        db.run("INSERT INTO observations (id, project, text, created_at_epoch) VALUES (1, 'source-project', 'pruned import', ?)", [metaNow - metaDay]);
+      } finally { db.close(); }
+      expect(await importClaudeMemCapture(imports)).toMatchObject({ added: 1 });
+      const request = { action: "prune", classes: ["claude-mem-import"], project } as const;
+      expect(confirmCaptureMaintenance(home, request, previewCaptureMaintenance(home, request).fingerprint).shards[0]).toMatchObject({ removedRows: 1 });
+      capture([value, "surviving capture"]);
+    } else if (key === "offload-through-id") {
+      mkdirSync(archive);
+      capture([value, "surviving capture"]);
+      await confirmCaptureOffload(home, offload, (await previewCaptureOffload(home, offload)).fingerprint);
+    } else {
+      writeFileSync(join(home, "capture-config.json"), '{"offload_hold":true}\n');
+      capture(["evicted before archive"]);
+      expect(capture([], { capMb: 0.00001 })).toMatchObject({ trimmed: 1 });
+      capture([value, "surviving capture"]);
+    }
+    const matcher = join(f.root, "matcher");
+    writeFileSync(matcher, value, { mode: 0o600 });
+    writeFileSync(join(home, "formats.json"), JSON.stringify(["curated", "sync", "capture", "candidates"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-25",
+    }))), { mode: 0o600 });
+    return { f, home, file, value, capture, offload, imports, plan: () => planPurge(home, { entryId: f.allowed, matchFile: matcher }) };
+  } catch (error) { f.close(); throw error; }
+}
+function metaValue(file: string, key: string): unknown {
+  const db = new Database(file, { readonly: true });
+  try { return (db.query("SELECT value FROM meta WHERE key=?").get(key) as { value: unknown } | null)?.value; }
+  finally { db.close(); }
+}
+/** Every file's bytes and mode and every directory's names. Taking the profile locks changes timestamps only. */
+function contentSnapshot(home: string) {
+  return Object.fromEntries(Object.entries(inspectionFilesystemSnapshot(home)).map(([path, entry]) => {
+    const { kind, mode, bytes, names } = entry as Record<string, unknown>;
+    return [path, { kind, mode, bytes, names }];
+  }));
+}
+const metadataPlatform = process.platform === "darwin" || process.platform === "linux";
+
+for (const [key, expected] of [["offload-through-id", "2"], ["offload-cap-loss", "1"],
+  ["claude-mem-pruned-through", new Date(metaNow - metaDay).toISOString()]] as const) {
+  test.skipIf(!metadataPlatform)(`#1190 a matcher purge completes and keeps ${key}`, async () => {
+    const helper = spyOn(handleHelper, "runLinuxHandleHelper").mockReturnValue("no-match");
+    const h = await metadataHome(key);
+    try {
+      expect(metaValue(h.file, key)).toBe(expected);
+      expect(await applyPurge(h.home, h.plan())).toMatchObject({ sidecarsRemoved: 1 });
+      expect(readPurgeState(h.home)).toBeUndefined();
+      expect(metaValue(h.file, key)).toBe(expected);
+      expect(readFileSync(h.file).includes(h.value)).toBe(false);
+      expect(readFileSync(h.file).includes("surviving capture")).toBe(true);
+      if (key === "offload-through-id") {
+        expect((await previewCaptureOffload(h.home, h.offload)).shards[0]).toMatchObject({ rows: 0 });
+        h.capture(["captured after purge"]);
+        expect((await previewCaptureOffload(h.home, h.offload)).shards[0]).toMatchObject({ rows: 1, first: 3, through: 3 });
+      } else if (key === "claude-mem-pruned-through") {
+        expect(await importClaudeMemCapture({ ...h.imports, restart: true })).toMatchObject({ read: 1, added: 0, skipped: 1 });
+      }
+    } finally { helper.mockRestore(); h.f.close(); }
+  }, 30_000);
+}
+
+test.skipIf(!metadataPlatform)("#1190 unrecognized capture metadata is refused, and --resume reopens an unchanged home", async () => {
+  const helper = spyOn(handleHelper, "runLinuxHandleHelper").mockReturnValue("no-match");
+  const h = await metadataHome("offload-through-id"), previous = process.env.AMEM_HOME;
+  try {
+    process.env.AMEM_HOME = h.home;
+    const db = new Database(h.file);
+    try { db.run("INSERT INTO meta(key,value) VALUES ('synthetic-key','synthetic-value')"); } finally { db.close(); }
+    const saved = join(h.f.root, "plan.json"), context = { cwd: h.f.root, env: {} };
+    writeFileSync(saved, JSON.stringify(h.plan()), { mode: 0o600 });
+    const before = contentSnapshot(h.home), bytes = readFileSync(h.file);
+    const refused = await runCli(["purge", "--confirm", "--plan", saved], context).then(() => undefined, (error: Error) => error);
+    expect(refused?.message).toBe(META_REFUSAL);
+    expect(readFileSync(h.file)).toEqual(bytes);
+    expect(readPurgeState(h.home)).toBeDefined();
+    expect(JSON.parse(await runCli(["purge", "--resume"], context))).toMatchObject({ discarded: true });
+    expect(readPurgeState(h.home)).toBeUndefined();
+    expect(contentSnapshot(h.home)).toEqual(before);
+  } finally {
+    helper.mockRestore();
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+    h.f.close();
+  }
+}, 30_000);
+
+test("#1190 malformed values of each carried key are refused without printing them or changing the source", () => {
+  const home = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-meta-")));
+  try {
+    const stage = join(home, "stage"), project = "fixture/project", machine = "0".repeat(16), needle = "purge target text";
+    mkdirSync(stage, { mode: 0o700 });
+    const store = new CaptureStore({ memoryDir: home, project, machine, lifecycle: "ignore" });
+    try { store.append({ project, agent: "test", event: "Record", excerpt: needle, paths: [] }); } finally { store.close(); }
+    const file = join(store.dir, "capture.db");
+    const counts = ["held-trim-loss", "offload-through-id", "offload-cap-loss"].flatMap(key =>
+      ["-1", "017", "1.5", "9007199254740992", "leaked-text"].map(value => [key, value]));
+    const marks = ["", "2026-12-19", "2026-12-19T00:00:00Z", "2026-12-19T00:00:00.000+00:00", "2026-02-30T00:00:00.000Z", "leaked-text"]
+      .map(value => ["claude-mem-pruned-through", value]);
+    for (const [key, value] of [...counts, ...marks, ["unknown-key", "leaked-text"]] as [string, string][]) {
+      const db = new Database(file);
+      try { db.run("DELETE FROM meta WHERE key <> 'bytes'"); db.run("INSERT INTO meta(key,value) VALUES (?,?)", [key, value]); }
+      finally { db.close(); }
+      const [source] = revalidatePurgeSidecars(home, machine, previewPurgeMatches(home, machine, needle)), before = readFileSync(file);
+      let message = "";
+      try { buildPurgeSidecar(stage, source!); } catch (error) { message = (error as Error).message; }
+      expect(message, `${key}=${value}`).toBe(META_REFUSAL);
+      expect(readFileSync(file)).toEqual(before);
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

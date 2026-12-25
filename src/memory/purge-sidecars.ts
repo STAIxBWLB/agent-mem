@@ -2,7 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { CAPTURE_HELD_TRIM_LOSS, captureMetaCount } from "./capture-internal.ts";
+import { CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, captureMetaCount } from "./capture-internal.ts";
 import { CaptureStore } from "./capture.ts";
 import { CandidateStore } from "./candidates.ts";
 import { canonicalJSON, fsyncDirectory, hashJSON } from "./generation.ts";
@@ -16,6 +16,10 @@ const unavailable = (): never => {
 };
 class PurgeSidecarSchema extends Error {
   constructor() { super("Purge sidecar refused (unsupported database schema); open the project once with the current amem, then run amem purge to preview again."); }
+}
+/** Fixed text: an unrecognized key or value could carry content of the removed entry (#1190). */
+class PurgeSidecarMetadata extends Error {
+  constructor() { super("Purge sidecar refused (capture metadata is not recognized); run amem purge --resume to discard the incomplete stage and reopen the home, then update amem and run amem purge <full-entry-id> for a fresh preview."); }
 }
 type SqlRow = Record<string, SQLQueryBindings>;
 type SchemaRow = { type: string; name: string; tbl_name: string; sql: string | null };
@@ -89,6 +93,31 @@ function createSeed(root: string, store: VerifiedPurgeSidecar["store"]): string 
   return join(shardDir(root, project), "machine", machine, "capture.db");
 }
 
+const CARRIED_COUNTS = [CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_WATERMARK, CAPTURE_OFFLOAD_CAP_LOSS];
+/** Written by pruneCaptureBatch in capture.ts as the greatest canonical `at` of the pruned claude-mem rows. */
+const PRUNED_THROUGH = "claude-mem-pruned-through";
+function canonicalTime(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const time = new Date(value);
+  return Number.isFinite(time.getTime()) && time.toISOString() === value;
+}
+
+/** Copy only recognized, validated values. `bytes` is recomputed; the derived hold bindings may cite a removed candidate. */
+function carryCaptureMeta(old: Database, next: Database): void {
+  const known = ["bytes", "record-holds-v1", PRUNED_THROUGH, ...CARRIED_COUNTS];
+  if (old.query(`SELECT 1 FROM meta WHERE key NOT IN (${known.map(() => "?").join(",")}) LIMIT 1`).get(...known)) throw new PurgeSidecarMetadata();
+  const write = next.query("INSERT INTO meta(key,value) VALUES (?,?)");
+  for (const key of CARRIED_COUNTS) {
+    let count: number | undefined;
+    try { count = captureMetaCount(old, key); } catch { throw new PurgeSidecarMetadata(); }
+    if (count !== undefined) write.run(key, String(count));
+  }
+  const mark = old.query("SELECT value FROM meta WHERE key = ?").get(PRUNED_THROUGH) as { value: unknown } | null;
+  if (!mark) return;
+  if (!canonicalTime(mark.value)) throw new PurgeSidecarMetadata();
+  write.run(PRUNED_THROUGH, mark.value);
+}
+
 /** Build solely from live survivor rows. The old file has no clone or backup in the stage. */
 export function buildPurgeSidecar(stage: string, source: VerifiedPurgeSidecar): string {
   const key = hashJSON([source.store, source.location]), scratch = join(stage, `seed-${key}`), result = join(stage, `${key}.db`);
@@ -110,11 +139,8 @@ export function buildPurgeSidecar(stage: string, source: VerifiedPurgeSidecar): 
         next.transaction(() => {
           for (const [matchTable, removed] of purgeMatchRows(old, source.store, source.matches)) copyRows(old, next, matchTable, removed);
           if (source.store === "capture") {
-            if (!names.has("sqlite_sequence") || !names.has("meta")
-              || old.query("SELECT 1 FROM meta WHERE key NOT IN ('bytes','record-holds-v1',?) LIMIT 1").get(CAPTURE_HELD_TRIM_LOSS)) return unavailable();
-            // The derived bindings may cite a removed candidate. Carry only the validated loss count.
-            const loss = captureMetaCount(old, CAPTURE_HELD_TRIM_LOSS);
-            if (loss !== undefined) next.run("INSERT INTO meta(key,value) VALUES (?,?)", [CAPTURE_HELD_TRIM_LOSS, String(loss)]);
+            if (!names.has("sqlite_sequence") || !names.has("meta")) return unavailable();
+            carryCaptureMeta(old, next);
             const sequence = old.query("SELECT name,seq FROM sqlite_sequence ORDER BY name").all() as SqlRow[];
             if (sequence.some(row => row.name !== "rows" || typeof row.seq !== "number" || !Number.isSafeInteger(row.seq))) return unavailable();
             for (const { name, seq } of sequence) {
@@ -147,7 +173,7 @@ export function buildPurgeSidecar(stage: string, source: VerifiedPurgeSidecar): 
     fsyncDirectory(stage);
     return result;
   } catch (error) {
-    if (error instanceof PurgeSidecarSchema) throw error;
+    if (error instanceof PurgeSidecarSchema || error instanceof PurgeSidecarMetadata) throw error;
     return unavailable();
   }
   finally { rmSync(scratch, { recursive: true, force: true }); }

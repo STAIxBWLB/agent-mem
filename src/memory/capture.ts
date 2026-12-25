@@ -4,6 +4,7 @@ import { heldClause, holdScope, matchHeldRows, pendingRecordHolds, type HoldSnap
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
+import { HOOK_EVENTS } from "../hook-contract.ts";
 import { boundWal } from "./sqlite-wal.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -429,7 +430,7 @@ export class CaptureStore {
         for (const r of rows) {
           const row: NormalizedCapture = { at: r.at, project: this.key, agent: r.agent, event: r.event, tool: r.tool, status: r.status,
             paths: JSON.parse(r.paths) as string[], excerpt: r.excerpt, bytes: r.bytes };
-          if (this.insertRow(row, `legacy:${r.id}`) !== undefined) moved++;
+          if (!this.insertRow(row, `legacy:${r.id}`).already) moved++;
         }
       }).immediate();
       legacy.transaction(() => { for (const r of rows) legacy!.query("DELETE FROM rows WHERE id = ?").run(r.id); }).immediate();
@@ -565,11 +566,7 @@ export class CaptureStore {
       this.drain(); // replay earlier spooled rows first, so row ids stay in hook order
       // The row and its running byte count commit or roll back together: a lock after the INSERT cannot spool a duplicate.
       const result = this.db.transaction((): CaptureAppend => {
-        const id = this.insertRow(row, spoolId, legacySpoolId);
-        if (id !== undefined) return { id };
-        const prior = spoolId === null ? undefined : this.findSpoolRow(row, spoolId, legacySpoolId);
-        if (prior === undefined) throw new Error("capture receipt lookup failed");
-        return { id: prior, already: true };
+        return this.insertRow(row, spoolId, legacySpoolId, receipt, legacy);
       }).immediate();
       if ("id" in result && (row.event === "Record" || row.event === "Recap" || row.event === "Compact")) this.briefCommitId = Math.max(this.briefCommitId, result.id);
       try { this.evict(); } catch (error) {
@@ -592,7 +589,7 @@ export class CaptureStore {
     const row = this.normalize(input);
     const spoolId = createHash("sha256").update(this.spoolLine(row, receipt)).digest("hex");
     const added = this.db.transaction(() => {
-      return row.at > prunedThrough(this.db) && this.insertRow(row, spoolId) !== undefined;
+      return row.at > prunedThrough(this.db) && !this.insertRow(row, spoolId).already;
     }).immediate();
     if (added) {
       try { this.evict(); } catch (error) { if (!lockError(error)) throw error; }
@@ -707,8 +704,8 @@ export class CaptureStore {
             if (candidate.agent === "claude-mem" && candidate.at <= (through ??= prunedThrough(this.db))) { skipped++; continue; }
             const fallback = legacyKey && isDigest(candidate.nonce) && TRANSCRIPT_CAPTURE_EVENTS.includes(candidate.event)
               ? legacyKey : undefined;
-            const id = this.insertRow(candidate, createHash("sha256").update(line).digest("hex"), fallback);
-            if (id !== undefined) {
+            const { id, already } = this.insertRow(candidate, createHash("sha256").update(line).digest("hex"), fallback, candidate.nonce);
+            if (!already) {
               drained++;
               if (candidate.event === "Record" || candidate.event === "Recap" || candidate.event === "Compact") summaryThrough = Math.max(summaryThrough, id);
             }
@@ -730,31 +727,56 @@ export class CaptureStore {
     return { drained, skipped };
   }
 
-  private findSpoolRow(row: NormalizedCapture, primary: string, legacy?: string): number | undefined {
+  private findSpoolRow(row: NormalizedCapture, primary: string, legacy?: string, nonce?: string, legacyNonce?: string): number | undefined {
     const lookup = this.db.query<{ id: number }, [string]>("SELECT id FROM rows WHERE spool_id = ?");
     const id = lookup.get(primary)?.id;
-    if (id !== undefined || legacy === undefined) return id;
-    // A filename is only a hint. Check the entire stored payload before retiring the queued line.
-    const match = this.db.query(`SELECT id FROM rows WHERE spool_id = ? AND at = ? AND project = ? AND agent = ?
-      AND event = ? AND tool IS ? AND paths = ? AND status IS ? AND excerpt = ? AND bytes = ? AND session IS ? AND subagent IS ?`)
-      .get(legacy, row.at, row.project, row.agent, row.event, row.tool, JSON.stringify(row.paths), row.status,
-        row.excerpt, row.bytes, row.session ?? null, row.subagent ? 1 : null) as { id: number } | null;
-    return match?.id;
+    if (id !== undefined) return id;
+    if (legacy !== undefined) {
+      // A filename is only a hint. Check the entire stored payload before retiring the queued line.
+      const match = this.db.query(`SELECT id FROM rows WHERE spool_id = ? AND at = ? AND project = ? AND agent = ?
+        AND event = ? AND tool IS ? AND paths = ? AND status IS ? AND excerpt = ? AND bytes = ? AND session IS ? AND subagent IS ?`)
+        .get(legacy, row.at, row.project, row.agent, row.event, row.tool, JSON.stringify(row.paths), row.status,
+          row.excerpt, row.bytes, row.session ?? null, row.subagent ? 1 : null) as { id: number } | null;
+      if (match) return match.id;
+    }
+
+    // Native hook receipts bind the staged bytes. Summary receipts bind the publication nonce.
+    // Ingest receipts can instead name a mutable source, so exclude them and unreceipted events.
+    if (!isDigest(nonce) || row.event === "Record" ||
+        (legacy === undefined && !(HOOK_EVENTS as readonly string[]).includes(row.event))) return;
+    // ponytail: bound the indexed miss to 32 same-time rows before filtering. A miss beyond
+    // that window inserts rather than losing an event. Wider coverage needs a receipt index.
+    const candidates = this.db.query<RawRow & { spool_id: string | null }, [string]>(
+      "SELECT * FROM rows INDEXED BY rows_at WHERE at = ? ORDER BY id DESC LIMIT 32");
+    for (const stored of candidates.iterate(row.at)) {
+      if (!stored.spool_id || stored.project !== row.project || stored.agent !== row.agent || stored.event !== row.event ||
+          stored.tool !== row.tool || stored.status !== row.status || stored.session !== (row.session ?? null) ||
+          stored.subagent !== (row.subagent ? 1 : null)) continue;
+      // Rebuild the original wire order with the first commit's settings-dependent fields.
+      const { at, project, agent, event, tool, status, excerpt, bytes } = stored;
+      const original = { at, project, agent, event, tool, paths: JSON.parse(stored.paths) as string[], status, excerpt, bytes, ...captureAttribution(stored) };
+      const matches = (key: string) => createHash("sha256").update(this.spoolLine(original, key)).digest("hex") === stored.spool_id;
+      if (matches(nonce) || (legacyNonce !== undefined && matches(legacyNonce))) return stored.id;
+    }
   }
 
   /** The row insert shared by append, drain and the legacy migration; with a spool id the insert is idempotent. */
-  private insertRow(row: NormalizedCapture, spoolId: string | null, legacySpoolId?: string): number | undefined {
+  private insertRow(row: NormalizedCapture, spoolId: string | null, legacySpoolId?: string, nonce?: string, legacyNonce?: string): { id: number; already?: true } {
     // bun:sqlite's run().changes is not reliable for an ignored insert inside a transaction (FTS triggers confuse
     // it), so the replay check is a plain indexed lookup, never the statement's change count.
-    if (spoolId !== null && this.findSpoolRow(row, spoolId, legacySpoolId) !== undefined) return undefined;
+    const prior = spoolId === null ? undefined : this.findSpoolRow(row, spoolId, legacySpoolId, nonce, legacyNonce);
+    if (prior !== undefined) return { id: prior, already: true };
     try {
       const id = Number(this.db.query("INSERT INTO rows (at, project, agent, event, tool, paths, status, excerpt, bytes, spool_id, session, subagent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(row.at, row.project, row.agent, row.event, row.tool, JSON.stringify(row.paths), row.status, row.excerpt, row.bytes, spoolId, row.session ?? null, row.subagent ? 1 : null).lastInsertRowid);
       this.addBytes(row.bytes);
       if (row.event === "Record" || row.event === "Recap" || row.event === "Compact") invalidateCaptureBriefCaches(this.dir, this.key);
-      return id;
+      return { id };
     } catch (error) {
-      if (String((error as Error)?.message ?? "").includes("UNIQUE")) return undefined; // a racing drain won this line
+      if (spoolId !== null && String((error as Error)?.message ?? "").includes("UNIQUE")) {
+        const winner = this.findSpoolRow(row, spoolId);
+        if (winner !== undefined) return { id: winner, already: true };
+      }
       throw error;
     }
   }
