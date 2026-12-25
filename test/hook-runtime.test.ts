@@ -585,6 +585,29 @@ for (const name of ["codex", "gemini"]) {
     } finally { logs.mockRestore(); }
   });
 
+  test(`#1209 ${event} preserves masked path counts across both JIT deadlines`, async () => {
+    const repeated = (row: Parameters<typeof compareManagedHost>[1], path: string, n: number) =>
+      ({ ...row, view: { ...row.view, paths: Array<string>(n).fill(path) } });
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const path of ["projects/<hex16>", "hook-project/<hex64>.json", "private-fixture-name"]) {
+        const compiled = (n: number) => repeated(call("compiled"), path, n);
+        const first = (n: number) => repeated(call("jit", "empty"), path, n);
+        const second = (n: number) => repeated(call("jit", "partial"), path, n);
+        expect(await compareManagedHost(name, compiled(2), first(1), async () => second(1))).toBe("failed");
+        expect(await compareManagedHost(name, compiled(2), first(0), async () => second(0))).toBe("failed");
+        expect(await compareManagedHost(name, compiled(1), first(2), async () => second(1))).toBe("failed");
+        expect(await compareManagedHost(name, compiled(1), first(1), async () => second(2))).toBe("failed");
+        expect(await compareManagedHost(name, compiled(2), first(2), async () => second(2), [])).toBe("not-compared");
+      }
+      const failures = logs.mock.calls.map(([line]) => JSON.parse(line)).filter(row => row.reason === "host-mismatch");
+      expect(failures[0].pathDeltas[0].countMismatch).toEqual({ path: "projects/<hex16>", compiled: 2, jit: 1 });
+      expect(failures[3].pathDeltas[1].countMismatch).toEqual({ path: "projects/<hex16>", compiled: 1, jit: 2 });
+      expect(failures[8].pathDeltas[0].countMismatch).toEqual({ compiled: 2, jit: 1 });
+      expect(JSON.stringify(logs.mock.calls)).not.toContain("private-fixture-name");
+    } finally { logs.mockRestore(); }
+  });
+
   test(`#1209 ${event} never excuses a dirty arm, an unrelated omission or a cache path mismatch`, async () => {
     const candidate = call("compiled"), reference = call("jit"), miss = call("jit", "empty");
     const bad = [{ stdout: "" }, { stdout: output("wrong p3-work-marker") }, { signal: "SIGTERM" }, { exit: 1 },

@@ -684,10 +684,26 @@ const compiledOnlyAfterJitDeadlines = new Set(["hook-project", "hook-project/<he
 function deadlinePaths(candidate: ManagedCall, reference: ManagedCall) {
   const compiled = hostComparisonView(candidate, reference).paths;
   const jit = hostComparisonView(reference, candidate).paths;
-  // Decide on the full inventories before diagnostics redact or truncate names.
-  const valid = jit.every(path => compiled.includes(path)) &&
-    compiled.every(path => jit.includes(path) || compiledOnlyAfterJitDeadlines.has(path));
-  return { valid, delta: fixturePathDelta(jit, compiled) };
+  // Multiple files can share a masked name. The diagnostic delta alone loses multiplicity.
+  const counts = new Map<string, { compiled: number; jit: number }>();
+  for (const arm of ["compiled", "jit"] as const) {
+    for (const path of arm === "compiled" ? compiled : jit) {
+      const count = counts.get(path) ?? { compiled: 0, jit: 0 };
+      count[arm]++;
+      counts.set(path, count);
+    }
+  }
+  const delta = fixturePathDelta(jit, compiled);
+  for (const [path, count] of counts) {
+    if (count.compiled === count.jit) continue;
+    if (count.compiled === 1 && count.jit === 0 && compiledOnlyAfterJitDeadlines.has(path)) continue;
+    // Report the first mismatch. Shared names need the same redaction as one-sided names.
+    const visible = count.compiled && count.jit ? fixturePathDelta([], [path]).compiledOnly.paths
+      : count.compiled ? delta.compiledOnly.paths : delta.jitOnly.paths;
+    const countMismatch = { ...count, ...(visible.includes(path) ? { path } : {}) };
+    return { valid: false, delta: { ...delta, countMismatch } };
+  }
+  return { valid: true, delta };
 }
 
 // Only a clean, complete candidate can stand on its own when both reference
