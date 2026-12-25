@@ -1,6 +1,7 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, openSync, readSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { recordContextData } from "../src/hook-record.ts";
 import { briefObservation } from "../src/memory/metrics.ts";
@@ -688,7 +689,10 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
   const valid = completeHost(candidate, "compiled", gemini);
   if (valid) {
     warnSlowCall("compiled host " + name, candidate.wallMs, notices);
-    if (deadlineOnly(jit, "jit", gemini) && deadlineOnly(reference, "jit", gemini)) {
+    // Only the context comparison can be skipped. Managed calls never replay,
+    // so their final path inventories must agree without cache exceptions.
+    if (deadlineOnly(jit, "jit", gemini) && deadlineOnly(reference, "jit", gemini) &&
+        isDeepStrictEqual(candidate.view.paths, reference.view.paths)) {
       notices.push(name + " " + event + " not compared: both JIT calls recorded deadline omissions");
       difference({ name, event, compared: false }, "not-compared", "jit-deadline-twice", true);
       return "not-compared";

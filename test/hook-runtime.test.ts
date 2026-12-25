@@ -556,6 +556,21 @@ for (const name of ["codex", "gemini"]) {
     } finally { logs.mockRestore(); }
   });
 
+  test(`#1209 ${event} two JIT deadlines still require matching filesystem paths`, async () => {
+    const candidate = call("compiled"), first = call("jit", "empty"), second = call("jit", "partial");
+    const notices: string[] = [];
+    for (const path of ["hook-project/<hex64>.json", "unexpected"]) {
+      const withPath = (row: typeof candidate) => ({ ...row, view: { ...row.view, paths: [path] } });
+      const compiled = withPath(candidate), jit = withPath(second);
+      expect(await compareManagedHost(name, compiled, first, async () => second, notices)).toBe("failed");
+      expect(await compareManagedHost(name, candidate, first, async () => jit, notices)).toBe("failed");
+      expect(await compareManagedHost(name, call("compiled", "empty"), first,
+        async arm => arm === "compiled" ? compiled : second, notices)).toBe("failed");
+      expect(notices).toEqual([]);
+      expect(await compareManagedHost(name, compiled, withPath(first), async () => jit, [])).toBe("not-compared");
+    }
+  });
+
   test(`#1209 ${event} never excuses a dirty arm, an unrelated omission or a cache path mismatch`, async () => {
     const candidate = call("compiled"), reference = call("jit"), miss = call("jit", "empty");
     const bad = [{ stdout: "" }, { stdout: output("wrong p3-work-marker") }, { signal: "SIGTERM" }, { exit: 1 },
