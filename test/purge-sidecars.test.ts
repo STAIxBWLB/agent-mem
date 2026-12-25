@@ -1,3 +1,6 @@
+import { hashJSON, writeProfileJSON } from "../src/memory/generation.ts";
+import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { sessionStartBrief } from "../src/session-brief.ts";
 import { seedPrivateModelReviewRow } from "./fakes/model-review-row.ts";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
@@ -19,7 +22,7 @@ import { CaptureStore } from "../src/memory/capture.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { machineId } from "../src/memory/machine.ts";
 import { appendAlias, shardDir } from "../src/memory/shard.ts";
-import { realPath } from "../src/memory/platform.ts";
+import { processSignature, realPath } from "../src/memory/platform.ts";
 import { buildPurgeSidecar } from "../src/memory/purge-sidecars.ts";
 import { confirmCaptureOffload, previewCaptureOffload } from "../src/memory/capture-offload.ts";
 import { confirmCaptureMaintenance, previewCaptureMaintenance } from "../src/memory/capture-prune.ts";
@@ -435,3 +438,212 @@ test("#1190 malformed values of each carried key are refused without printing th
     }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+const briefNames = ["brief-capture.json", "brief-capture-v2.json"];
+const tempNames = briefNames.flatMap(name => [name + ".tmp", name + ".42.0123456789abcdef.tmp"]);
+async function briefHome() {
+  const f = await placementActivationFixture();
+  const helper = spyOn(handleHelper, "runLinuxHandleHelper").mockReturnValue("no-match");
+  const close = () => { helper.mockRestore(); f.close(); };
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base, project = f.project, machine = machineId(home).id;
+    const value = "synthetic discarded recap", survivor = "synthetic retained summary";
+    const options = { base: home, project, cwd: f.root };
+    const build = (seed = false) => {
+      const writer = new CaptureStore({ memoryDir: home, project, machine });
+      try {
+        if (seed) for (const excerpt of [survivor, value]) writer.append({ project, agent: "test", event: "Recap", excerpt, paths: [] });
+        buildCaptureBriefCache(writer, { ...options, builtThrough: writer.briefCommitId });
+        return writer.dir;
+      } finally { writer.close(); }
+    };
+    const dir = build(true), file = (name: string) => join(dir, name);
+    for (const name of briefNames) expect(readFileSync(file(name), "utf8")).toContain(value);
+    for (const name of tempNames) writeFileSync(file(name), value, { mode: 0o600 });
+    const matcher = join(f.root, "matcher");
+    writeFileSync(matcher, value, { mode: 0o600 });
+    writeFileSync(join(home, "formats.json"), JSON.stringify(["curated", "sync", "capture", "candidates"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-25",
+    }))), { mode: 0o600 });
+    const plan = planPurge(home, { entryId: f.allowed, matchFile: matcher });
+    return { home, file, plan, value, survivor, build, options, close };
+  } catch (error) { close(); throw error; }
+}
+
+test.skipIf(!metadataPlatform)("#1204 purge removes capture briefs and publication temps before SessionStart", async () => {
+  const h = await briefHome();
+  try {
+    const other = ["brief-other.json", "brief-capture.json.other.tmp"];
+    for (const name of other) writeFileSync(h.file(name), "unrelated");
+    expect(await applyPurge(h.home, h.plan)).toMatchObject({ sidecarsRemoved: 1 });
+    expect(readFileSync(h.file("capture.db")).includes(h.value)).toBeFalse();
+    for (const name of [...briefNames, ...tempNames]) expect(fs.existsSync(h.file(name))).toBeFalse();
+    for (const name of other) expect(readFileSync(h.file(name), "utf8")).toBe("unrelated");
+    const start = () => sessionStartBrief({ ...h.options, nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000 });
+    expect((await start()).context).not.toContain(h.value);
+    h.build();
+    for (const name of briefNames) expect(readFileSync(h.file(name), "utf8")).not.toContain(h.value);
+    const { context } = await start();
+    expect(context).toContain(h.survivor);
+    expect(context).not.toContain(h.value);
+    expect(await resumePurge(h.home)).toMatchObject({ sidecarsRemoved: 1 });
+  } finally { h.close(); }
+}, 30000);
+
+test.skipIf(!metadataPlatform)("#1204 unsafe or excessive capture temps refuse before intent", async () => {
+  const h = await briefHome();
+  try {
+    const temp = h.file(tempNames[0]!);
+    const refuse = async () => {
+      const before = contentSnapshot(h.home);
+      await expect(applyPurge(h.home, h.plan)).rejects.toThrow("Unsafe or unreadable capture brief");
+      expect(readPurgeState(h.home)).toBeUndefined();
+      expect(contentSnapshot(h.home)).toEqual(before);
+    };
+    fs.chmodSync(temp, 0o644);
+    await refuse();
+    rmSync(temp);
+    fs.linkSync(h.file(briefNames[1]!), temp);
+    await refuse();
+    rmSync(temp);
+    fs.symlinkSync(briefNames[1]!, temp);
+    await refuse();
+    rmSync(temp);
+    for (let i = 100; i < 165; i++) writeFileSync(h.file(`brief-capture.json.${i}.0123456789abcdef.tmp`), "", { mode: 0o600 });
+    await refuse();
+  } finally { h.close(); }
+}, 30000);
+
+test.skipIf(!metadataPlatform)("#1204 changed and added files block the swap until removed", async () => {
+  const h = await briefHome();
+  try {
+    await expect(applyPurge(h.home, h.plan, { checkpoint(point) {
+      if (point === "after-seal") throw new Error("sealed fixture");
+    } })).rejects.toThrow("sealed fixture");
+    // 0.67 validates exactly seven intent keys before checking the replacement or final receipt.
+    expect(readPurgeState(h.home)?.captureBriefCut).toBe(2);
+    expect(() => h.build()).toThrow("local purge is pending");
+    const extra = "brief-capture.json.77.0123456789abcdef.tmp";
+    const changed = [...briefNames, tempNames[1]!, extra];
+    for (const name of changed) writeFileSync(h.file(name), "replacement", { mode: 0o600 });
+    const refusal = await resumePurge(h.home).then(() => "", error => String(error));
+    expect(refusal).toMatch(/projects\/[a-f0-9]{16}\/machine\/[a-f0-9]{16}/);
+    expect(refusal).toContain("Stop writers, remove only these files and retry amem purge --resume");
+    for (const name of changed) expect(refusal).toContain(name);
+    expect(refusal).not.toContain(tempNames[0]!);
+    expect(readFileSync(h.file("capture.db")).includes(h.value)).toBeTrue();
+    for (const name of changed) rmSync(h.file(name));
+    const temp = h.file(tempNames[0]!);
+    await expect(resumePurge(h.home, { checkpoint(point) {
+      if (point === "sidecar-swap") throw new Error("swapped fixture");
+    } })).rejects.toThrow("swapped fixture");
+    writeFileSync(temp, "replacement");
+    await expect(resumePurge(h.home)).rejects.toThrow("Capture briefs changed");
+    expect(readFileSync(temp, "utf8")).toBe("replacement");
+    rmSync(temp);
+    expect(await resumePurge(h.home)).toMatchObject({ sidecarsRemoved: 1 });
+    for (const name of [...briefNames, ...tempNames]) expect(fs.existsSync(h.file(name))).toBeFalse();
+  } finally { h.close(); }
+}, 60000);
+
+// Restore the exact legacy field sets, including the linked seals in the Linux proof ledger.
+function legacyJournal(home: string) {
+  const intent = join(home, "purge-intent.json");
+  const stage = join(home, "purge-stage-" + readPurgeState(home)!.successor.generation);
+  function reseal(file: string, edit: (body: Record<string, unknown>) => void) {
+    const body = JSON.parse(readFileSync(file, "utf8"));
+    delete body.seal;
+    edit(body);
+    const seal = hashJSON(body);
+    writeProfileJSON(file, { ...body, seal });
+    return seal;
+  }
+  const intentSeal = reseal(intent, body => { delete body.captureBriefCut; });
+  const file = join(stage, "replacement.json");
+  const replacement = fs.existsSync(file) ? reseal(file, body => {
+    body.intentSeal = intentSeal;
+    for (const cut of body.sidecarCut as Record<string, unknown>[]) delete cut.briefFiles;
+  }) : undefined;
+  const ledger = join(stage, "linux-handle-proofs.json");
+  if (fs.existsSync(ledger)) reseal(ledger, body => { body.replacement = replacement; });
+  const last = join(home, "purge-last-receipt.json");
+  if (fs.existsSync(last)) reseal(last, body => {
+    body.intentSeal = intentSeal;
+    if (replacement) body.replacementSeal = replacement;
+  });
+}
+
+for (const interruption of ["after-seal", "sidecar-swap", "cleanup", "stage-cleaned"]) {
+  test.skipIf(!metadataPlatform)(`#1204 0.67 resume at ${interruption} requires clearing unrecorded leftovers`, async () => {
+    const h = await briefHome();
+    try {
+      await expect(applyPurge(h.home, h.plan, { checkpoint(point) {
+        if (point === interruption) throw new Error("legacy fixture");
+      } })).rejects.toThrow("legacy fixture");
+      legacyJournal(h.home);
+      if (interruption === "after-seal") rmSync(h.file(briefNames[0]!));
+      for (const name of [briefNames[1]!, ...tempNames]) writeFileSync(h.file(name), h.value, { mode: 0o600 });
+      await expect(resumePurge(h.home)).rejects.toThrow(/projects\/[a-f0-9]{16}\/machine\/.*brief-capture-v2.json.*amem purge --resume/);
+      for (const name of [briefNames[1]!, ...tempNames]) {
+        expect(readFileSync(h.file(name), "utf8")).toBe(h.value);
+        rmSync(h.file(name));
+      }
+      expect(await resumePurge(h.home)).toMatchObject({ sidecarsRemoved: 1 });
+      expect(readPurgeState(h.home)).toBeUndefined();
+      expect(fs.existsSync(h.file(briefNames[0]!))).toBeFalse();
+      expect(readFileSync(h.file("capture.db")).includes(h.value)).toBeFalse();
+    } finally { h.close(); }
+  }, 30000);
+}
+
+test.skipIf(!metadataPlatform)("#1204 missing brief and temp before swap need no restoration", async () => {
+  const h = await briefHome();
+  try {
+    const done = await applyPurge(h.home, h.plan, { checkpoint(point) {
+      if (point === "after-seal") for (const name of [briefNames[1]!, tempNames[0]!]) rmSync(h.file(name));
+    } });
+    expect(done).toMatchObject({ sidecarsRemoved: 1 });
+    expect(readPurgeState(h.home)).toBeUndefined();
+    for (const name of [...briefNames, ...tempNames]) expect(fs.existsSync(h.file(name))).toBeFalse();
+  } finally { h.close(); }
+}, 30000);
+
+test.skipIf(!metadataPlatform)("#1204 a refresh without a new row before sealing leaves a discardable stage", async () => {
+  const h = await briefHome();
+  try {
+    const db = readFileSync(h.file("capture.db"));
+    for (const at of ["intent", "before-seal"]) {
+      await expect(applyPurge(h.home, h.plan, { checkpoint(point) {
+        if (point === at) writeFileSync(h.file(briefNames[1]!), "synthetic refresh " + at);
+      } })).rejects.toThrow(/before sealing.*amem purge --resume/);
+      const state = readPurgeState(h.home)!;
+      expect(fs.existsSync(join(h.home, "purge-stage-" + state.successor.generation, "replacement.json"))).toBeFalse();
+      expect(await resumePurge(h.home)).toMatchObject({ discarded: true });
+      expect(readPurgeState(h.home)).toBeUndefined();
+      expect(readFileSync(h.file("capture.db"))).toEqual(db);
+    }
+  } finally { h.close(); }
+}, 30000);
+
+test.skipIf(!metadataPlatform)("#1204 resume names the added temp even with 64 already sealed", async () => {
+  const h = await briefHome();
+  try {
+    const recorded = Array.from({ length: 64 - tempNames.length }, (_, i) => `brief-capture.json.${100 + i}.0123456789abcdef.tmp`);
+    for (const name of recorded) writeFileSync(h.file(name), h.value, { mode: 0o600 });
+    const added = "brief-capture.json.1.0123456789abcdef.tmp";
+    await expect(applyPurge(h.home, h.plan, { checkpoint(point) {
+      if (point === "after-seal") {
+        writeFileSync(h.file(added), h.value, { mode: 0o600 });
+        throw new Error("sealed fixture");
+      }
+    } })).rejects.toThrow("sealed fixture");
+    const refusal = await resumePurge(h.home).then(() => "", error => String(error));
+    expect(refusal).toContain(added);
+    expect(refusal).toContain("amem purge --resume");
+    for (const name of [...recorded, ...tempNames]) expect(refusal).not.toContain(name);
+    rmSync(h.file(added));
+    expect(await resumePurge(h.home)).toMatchObject({ sidecarsRemoved: 1 });
+    for (const name of [...recorded, ...tempNames]) expect(fs.existsSync(h.file(name))).toBeFalse();
+  } finally { h.close(); }
+}, 30000);

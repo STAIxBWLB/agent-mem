@@ -78,7 +78,7 @@ export function purgeSidecarState(file: string): { stamp: string; companions: Re
 const nativeStamp = (db: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }) =>
   [db.dev, db.ino, db.size, db.mtimeNs, db.ctimeNs].join(":");
 
-function sidecarLocations(home: string, machine: string) {
+export function sidecarLocations(home: string, machine: string) {
   if (!/^[a-f0-9]{16}$/.test(machine)) return unavailable();
   const projects = join(home, "projects"), root = lstatSync(projects, { throwIfNoEntry: false });
   if (root && (!root.isDirectory() || realPath(projects) !== projects)) return unavailable();

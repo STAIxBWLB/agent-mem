@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { BRIEF_CACHE_BYTES, CAPTURE_BRIEF, CAPTURE_BRIEF_V2, isLegacyCaptureTemp } from "./memory/capture-brief-files.ts";
 import type { CaptureStore } from "./memory/capture.ts";
 
 /** Shared bounded transport for prebuilt brief sections; never a database or a refresh on read. */
-export const BRIEF_CACHE_BYTES = 32 * 1024;
+export { BRIEF_CACHE_BYTES };
 /** `preferences` (#370) is a separate file, so a reader that only knows `curated` never opens it. */
 export interface BriefCacheBinding { directory: string; project: string; section: "capture" | "curated" | "preferences" }
 export interface BriefCacheRow {
@@ -24,7 +25,7 @@ export interface BriefCache {
   preferences?: CuratedBriefMetadata;
 }
 export function briefCacheFile(binding: BriefCacheBinding, selection?: 2): string {
-  return selection === 2 && binding.section === "capture" ? join(binding.directory, "brief-capture-v2.json") : join(binding.directory, `brief-${binding.section}.json`);
+  return join(binding.directory, binding.section === "capture" ? (selection === 2 ? CAPTURE_BRIEF_V2 : CAPTURE_BRIEF) : `brief-${binding.section}.json`);
 }
 
 export function readBriefCache(binding: BriefCacheBinding, selection?: 2): BriefCache | undefined {
@@ -120,7 +121,7 @@ export function cleanLegacyCaptureTemps(directory: string): void {
       for (let i = 0; i < 32; i++) {
         const entry = reader.readSync();
         if (!entry) break;
-        if (/^brief-capture(?:-v2)?\.json\.[1-9]\d*\.[0-9a-f]{16}\.tmp$/.test(entry.name))
+        if (isLegacyCaptureTemp(entry.name))
           removeCaptureTemp(join(directory, entry.name));
       }
     } finally { reader.closeSync(); }

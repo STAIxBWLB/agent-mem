@@ -6,6 +6,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- Matcher purges now remove both capture brief caches and their publication temps when replacing a capture database. For earlier purges, follow [row 20 cleanup](docs/purge-design.md#row-20-cleanup) before starting another session. Refs #1204.
+
 - The installed hook check retries a Gemini BeforeAgent deadline once per runtime. When both JIT reference calls miss their deadline and the compiled host passes its own checks including the path checks against both JIT calls, the check now warns and counts that host as not compared. BeforeAgent still writes no metrics. Refs #1209.
 
 - Capture appends now remove expired tool rows behind retained notes on new or compacted shards. Cap trimming checks for expired tools before removing retained notes. For existing shards, preview `amem capture compact` to add the index. Use the updated purge command on indexed shards. Refs #1117.
