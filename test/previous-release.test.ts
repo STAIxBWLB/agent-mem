@@ -15,6 +15,8 @@ import { formatVersionBelow, PREFERENCE_MIN_READER } from "../src/memory/formats
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { installRuntimeFixtures } from "./fakes/runtime-dependencies.ts";
 import { drainHookCaptures, stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
+import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { readBriefCache } from "../src/brief-cache.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
@@ -347,6 +349,25 @@ console.log(typeof fts.searchFileName === "function" ? fts.searchFileName() : "s
     // The same index files, each at the schema it had: no rebuild, rename or drop in either direction.
     expect(readdirSync(f.base).filter(name => /^index.*\.db$/.test(name)).sort()).toEqual(files);
     for (const name of files) expect(schema(join(f.base, name)), name).toBe(before[name]!);
+  });
+
+  test("#1121 the previous release shows a cached Recap that carries a Compact fallback", () => {
+    const f = fixture(), project = f.project, at = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    const store = new CaptureStore({ memoryDir: f.base, project });
+    try {
+      store.append({ project, agent: "claude", event: "Recap", session: "a".repeat(16), excerpt: "cached recap", at: at(5) });
+      store.append({ project, agent: "claude", event: "Compact", session: "a".repeat(16), excerpt: "cached compact", at: at(4) });
+      buildCaptureBriefCache(store, { base: f.base, project, cwd: f.cwd, builtThrough: store.briefCommitId });
+      expect(readBriefCache({ directory: store.dir, project, section: "capture" }, 2)?.rows[0]?.fallback).toMatchObject({ source: { event: "Compact" } });
+    } finally { store.close(); }
+    const result = JSON.parse(run(f, `
+      const { sessionStartBrief } = await import(${JSON.stringify(prev("src/session-brief.ts"))});
+      const { processSignature } = await import(${JSON.stringify(prev("src/memory/platform.ts"))});
+      const brief = await sessionStartBrief({ cwd: ${JSON.stringify(f.cwd)}, base: ${JSON.stringify(f.base)}, project: ${JSON.stringify(project)}, nativeSession: { signature: processSignature(process.pid) }, timeRemaining: () => 5000 });
+      console.log(JSON.stringify({ context: brief.context, capture: brief.coverage.capture }));`)) as { context: string; capture: string };
+    expect(result.capture).toBe("complete");
+    expect(result.context).toContain("cached recap");
+    expect(result.context).not.toContain("cached compact");
   });
 
   test("candidates: a kind the reader does not know is skipped, both ways", () => {
