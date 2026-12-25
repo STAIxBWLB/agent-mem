@@ -16,7 +16,7 @@
       ]
     },
     "docs/contracts.md": {
-      "verifiedAgainst": "ac0f9a187557c9c67c5be63d747d0d20f8a76174",
+      "verifiedAgainst": "e40b3ceb262f10a2121e3408ac28736efe3237d2",
       "paths": [
         "package.json",
         "bin/",

@@ -392,3 +392,58 @@ console.log(JSON.stringify({ dropped: receipt.dropped, dropReason: receipt.dropR
   const hookSamples = readFileSync(metrics, "utf8").slice(before).split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(sample => sample.kind === "hook");
   expect(hookSamples.at(-1)).toMatchObject({ captureDrops: 1, captureDropReason: "spool_full" });
 });
+
+test("#1209 Gemini reports only an explicit deadline to the diagnostic FIFO and never writes metrics", async () => {
+  const { beforeAgentMarker } = await import("../scripts/check-hook-runtime.ts");
+  const f = fixture(), transcript = join(f.root, "gemini-session.jsonl");
+  freshGeminiTranscript(transcript);
+  const input = geminiInput(f, transcript);
+  for (const mode of ["deadline", "unset", "reap", "wrong identity", "invalid", "used", "duplicate", "malformed"]) {
+    const marker = beforeAgentMarker(f.root, "jit");
+    try {
+      if (mode === "used") freshGeminiTranscript(transcript, [{ id: "prior", type: "user", content: "previous turn" }]);
+      if (mode === "duplicate" || mode === "malformed") {
+        writeFileSync(join(f.root, "before-agent.fifo"), mode === "duplicate" ? "DD" : "X");
+      }
+      const token = mode === "unset" ? undefined : mode === "reap" ? "1" : mode === "wrong identity" ? marker.token + "0" : marker.token;
+      const result = f.runFunctional("BeforeAgent", ["invalid", "duplicate", "malformed"].includes(mode) ? "{" : input,
+        { AMEM_REAP_DIAGNOSTIC: token }, mode === "used" ? 2000 : 1, "gemini");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.length + result.stderr.length).toBe(0);
+      expect(existsSync(join(f.base, "metrics.jsonl"))).toBeFalse();
+      expect(marker.read()).toBe(mode === "deadline" ? "deadline" : undefined);
+    } finally { marker.close(); }
+  }
+});
+
+test("#1209 Gemini native EOF alone never signals a deadline, even at expiry", async () => {
+  const { beforeAgentMarker } = await import("../scripts/check-hook-runtime.ts");
+  const f = fixture(), transcript = join(f.root, "gemini-session.jsonl");
+  freshGeminiTranscript(transcript);
+  const source = readFileSync(resolve(import.meta.dir, "../src/hooks.ts"), "utf8");
+  // Inject the native outcome and clock together without racing a real watchdog.
+  const anchor = `  const nativeRemaining = () => remaining() - 15;
+  const metadata = await Promise.allSettled([
+    resolveHookProjectAsync({ cwd, base, scope, timeRemaining: nativeRemaining, prefetch: true }, projectUsage),
+    hookProcessSignature(nativeRemaining, signatureUsage),`;
+  expect(source.split(anchor)).toHaveLength(2);
+  for (const [reason, ms] of [["native metadata deadline", 0], ["native metadata incomplete", 0],
+    ["native metadata incomplete", 1000]] as const) {
+    const marker = beforeAgentMarker(f.root, "jit");
+    try {
+      const contents = source.replace(anchor, `  const nativeRemaining = () => ${ms};
+  const metadata = await Promise.allSettled([
+    Promise.resolve("fixture"),
+    Promise.reject(new Error("${reason}")),`);
+      writeFileSync(join(f.root, "eof-probe.ts"), `Bun.plugin({ name: "gemini-eof", setup(b) {
+        b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(contents)} }));
+      } });`);
+      const result = f.runFunctional("BeforeAgent", geminiInput(f, transcript),
+        { BUN_OPTIONS: "--preload=../eof-probe.ts", AMEM_REAP_DIAGNOSTIC: marker.token }, 2000, "gemini");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.length + result.stderr.length).toBe(0);
+      expect(existsSync(join(f.base, "metrics.jsonl"))).toBeFalse();
+      expect(marker.read()).toBe(reason === "native metadata deadline" ? "deadline" : undefined);
+    } finally { marker.close(); }
+  }
+});

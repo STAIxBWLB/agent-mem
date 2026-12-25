@@ -6,6 +6,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- The installed hook check retries a Gemini BeforeAgent deadline once per runtime. When both JIT reference calls miss their deadline and the compiled host passes its own checks including the path checks against both JIT calls, the check now warns and counts that host as not compared. BeforeAgent still writes no metrics. Refs #1209.
+
 - Capture appends now remove expired tool rows behind retained notes on new or compacted shards. Cap trimming checks for expired tools before removing retained notes. For existing shards, preview `amem capture compact` to add the index. Use the updated purge command on indexed shards. Refs #1117.
 
 - If `amem vault-promote --confirm` or `--result` is refused before it starts, the message no longer suggests starting over when an earlier run may have written notes. It keeps the cause and names `amem vault-promote --result <plan-id>`, or the manual check if `--result` cannot work either. An unreadable saved result is reported as unknown. This removes the known limitation of 0.67.0. Refs #1198.
