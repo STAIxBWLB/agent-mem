@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { effectiveAliases } from "./aliases.ts";
 import { assertFormatFloor } from "./formats.ts";
-import { walkShards } from "./catalog.ts";
+import { discoverShards } from "./shard-discovery.ts";
 import { CAPTURE_BUSY_TIMEOUT_MS } from "./capture.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { processLiveness } from "./platform.ts";
@@ -314,7 +314,12 @@ export function retireEmptyShards(base: string, opts: RetireOptions = {}): Empty
   if (!report.dryRun) sweep(base, now, opts.graceMs ?? setting("empty_shards.retired_grace_ms", RETIRED_GRACE_MS), waitMs, report);
   const aliases = effectiveAliases(base), named = new Set([...aliases.keys(), ...aliases.values()]);
   const state = lifecycleResolver(base);
-  for (const shard of walkShards(base)) {
+  const { shards, unsafe } = discoverShards(base);
+  for (const hash of unsafe) report.skipped.push({
+    hash: hash ?? "projects", reason: "unsafe shard",
+    nextStep: "Check permissions, restore regular directories and a matching project.json, then retry amem gc --empty-shards.",
+  });
+  for (const shard of shards) {
     if (!shard.local || !isLocalKey(shard.key) || named.has(shard.key) || state(shard.key) !== "active") continue;
     if (!placementAllows(base, shard.key)) continue;
     const dir = join(base, "projects", shard.hash);

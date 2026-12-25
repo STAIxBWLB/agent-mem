@@ -55,11 +55,14 @@ function replaceAtomically(requested: string, value: Record<string, unknown>): v
 
 function rawConfig(path: string): Record<string, unknown> {
   try {
-    const stat = statSync(path, { throwIfNoEntry: false }); // follows a symlink, as readCaptureConfigFile does
-    if (!stat || !stat.isFile()) return {};
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-  } catch { return {}; }
+    if (!lstatSync(path, { throwIfNoEntry: false })) return {};
+    if (statSync(path).isFile()) {
+      const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    }
+  } catch { /* A failed read must never authorize replacing an existing file. */ }
+  // refusal-by-design: world-action restore the file or its symlink target before writing.
+  throw new Error("Cannot update capture config. Restore a readable JSON object at the configured file or its link target, then retry amem capacity apply.");
 }
 
 /**
@@ -116,7 +119,7 @@ function assertAuthoredFloor(path: string, next: Record<string, unknown>, inheri
  */
 export function shardWindowDays(dir: string, base: string): { tool: number; authored: number } {
   // The SessionStart hook path: each file read once and bounded like the live store's 64 KiB check, so an oversized file
-  // or symlink target cannot spend the hook budget; it counts as unset here (the store refuses it on open).
+  // or symlink target cannot spend the hook budget; a present oversized file makes the cache unavailable.
   const shard = boundedConfig(join(dir, "config.json")), home = boundedConfig(join(base, "capture-config.json"));
   // The machine file matters only when neither capture file sets retention_days; the hook path skips loading it otherwise.
   const set = positive(shard.retention_days) ?? positive(home.retention_days);
@@ -129,10 +132,14 @@ export function shardWindowDays(dir: string, base: string): { tool: number; auth
 
 /** A config object read only when the regular file (a symlink target included) is at most 64 KiB. */
 function boundedConfig(path: string): Record<string, unknown> {
-  try {
-    const stat = statSync(path, { throwIfNoEntry: false });
-    return stat?.isFile() && stat.size <= 64 * 1024 ? rawConfig(path) : {};
-  } catch { return {}; }
+  let stat;
+  try { stat = statSync(path, { throwIfNoEntry: false }); } catch { return {}; }
+  if (!stat?.isFile()) return {};
+  if (stat.size > 64 * 1024) {
+    // refusal-by-design: world-action only the operator can shrink an oversized capture file.
+    throw new Error("Capture config exceeds 64 KiB. Reduce the file to 64 KiB or less and retry.");
+  }
+  return readCaptureConfigObject(path);
 }
 
 /** Whether one config file sets `retention_days` (a valid value), the key every release reads. */
@@ -217,10 +224,10 @@ export function captureCutoffs(now: number, toolDays: number, authoredDays: numb
 
 /** The cap and window one capture config file sets, coerced as every release does. */
 export const configValues = (parsed: Record<string, unknown>): Partial<CaptureConfig> => {
-  const capMb = Number(parsed.cap_mb), retentionDays = Number(parsed.retention_days);
+  const capMb = positive(parsed.cap_mb), retentionDays = positive(parsed.retention_days);
   return {
-    ...(Number.isFinite(capMb) && capMb > 0 ? { capMb } : {}),
-    ...(Number.isFinite(retentionDays) && retentionDays > 0 ? { retentionDays } : {}),
+    ...(capMb !== undefined ? { capMb } : {}),
+    ...(retentionDays !== undefined ? { retentionDays } : {}),
   };
 };
 
@@ -231,10 +238,10 @@ export function readCaptureWindows(dir: string, base: string, settings?: Capture
 }
 
 /** The layered capture configuration of a shard, with the raw files it came from. */
-export function effectiveCaptureConfig(dir: string, base?: string, includeHold = false, repoRoot?: string, snapshot?: CaptureSettings) {
+export function effectiveCaptureConfig(dir: string | undefined, base?: string, includeHold = false, repoRoot?: string, snapshot?: CaptureSettings) {
   const home = base === undefined ? {} : readCaptureConfigObject(join(base, "capture-config.json"));
   const homeDefault = configValues(home);
-  const shardRaw = readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
+  const shardRaw = dir === undefined ? {} : readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
   const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
   // #1129 T5: the settings file sits below amem.config.json capture.* and above the built-ins.
   const settings = snapshot ?? (base === undefined ? {} : readCaptureSettings(base, repoRoot));
@@ -245,6 +252,6 @@ export function effectiveCaptureConfig(dir: string, base?: string, includeHold =
       capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? captureSetting(settings, "capMb"),
       retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? captureSetting(settings, "retentionDays"),
     },
-    offloadHold: includeHold && base !== undefined && captureOffloadHold(dir, base, home),
+    offloadHold: includeHold && dir !== undefined && base !== undefined && captureOffloadHold(dir, base, home),
   };
 }

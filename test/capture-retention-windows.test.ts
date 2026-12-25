@@ -1,3 +1,5 @@
+import { searchAllProjects } from "../src/memory/cross-project.ts";
+import { exportProject } from "../src/memory/project-export.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 const originalReadFileSync = fs.readFileSync, originalWriteFileSync = fs.writeFileSync;
@@ -339,11 +341,11 @@ test("#1114: writing a sub-37 retention_days into a two-window file is refused; 
 test("a symlinked capture config is written through to its target, keeping the link", () => {
   const dir = home(), file = join(dir, "memory", "capture-config.json"), target = join(dir, "shared-capture.json");
   mkdirSync(join(dir, "memory"), { recursive: true });
-  writeFileSync(target, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14 }) + "\n");
+  writeFileSync(target, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14, offload_hold: true, unknown: { x: 1 } }) + "\n");
   symlinkSync(target, file);
   writeCaptureConfigFile(file, { capMb: 64 });
   expect(lstatSync(file).isSymbolicLink()).toBe(true);
-  expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({ cap_mb: 64, retention_days: 45, tool_retention_days: 14 });
+  expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({ cap_mb: 64, retention_days: 45, tool_retention_days: 14, offload_hold: true, unknown: { x: 1 } });
 });
 
 test("AC5: a failed remainder count is reported as a failure, never as zero", () => {
@@ -463,12 +465,12 @@ test("a confirmed gc whose remainder count fails exits non-zero without the OK b
   expect(out).toContain("could not be verified");
 });
 
-test("the SessionStart window resolver skips a capture config over 64 KiB without reading it", () => {
+test("#1121 SessionStart window resolver refuses a capture config over 64 KiB without reading it", () => {
   const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
   mkdirSync(base, { recursive: true });
   writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 20, tool_retention_days: 7, pad: "x".repeat(70 * 1024) }) + "\n");
   const spy = spyOn(fs, "readFileSync");
-  try { expect(shardWindowDays(join(base, "x"), base)).toEqual({ tool: CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, authored: 45 }); expect(spy.mock.calls.some(call => call[0] === file)).toBe(false); }
+  try { expect(() => shardWindowDays(join(base, "x"), base)).toThrow(); expect(spy.mock.calls.some(call => call[0] === file)).toBe(false); }
   finally { spy.mockRestore(); }
 });
 
@@ -1202,4 +1204,64 @@ test("#1115: a partial gc receipt keeps the known holds and marks the total unkn
     expect(await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint }))
       .toMatchObject({ ok: false, error: gcText(result) });
   } finally { run.mockRestore(); await provider.close(); }
+});
+
+for (const fault of ["projects", "hash", "machine", "child", "descriptor", "oversized", "directory", "wrong key"]) {
+  test(`#1121 unsafe shard: ${fault} does not contribute rows or pass maintenance`, async () => {
+    const dir = home(), base = join(dir, "memory");
+    seed(dir, [{ event: "Record", daysAgo: 40 }]);
+    const [shard] = catalog.walkShards(base);
+    const projects = join(base, "projects"), root = join(projects, shard!.hash), file = join(root, "project.json");
+    const raw = readFileSync(file, "utf8");
+    if (fault === "wrong key") writeFileSync(file, JSON.stringify({ ...JSON.parse(raw), key: "other-private-key" }));
+    else if (fault === "oversized") writeFileSync(file, raw.padEnd(4097));
+    else if (fault === "directory") { rmSync(file); mkdirSync(file); }
+    else {
+      const target = ({ projects, hash: root, machine: join(root, "machine"), child: shard!.machineDirs[0]!, descriptor: file })[fault]!;
+      fs.renameSync(target, join(dir, "outside"));
+      symlinkSync(join(dir, "outside"), target);
+    }
+    expect(captureAgeOut(base, ["proj", "other-private-key"], NOW)).toBeUndefined();
+    const keys = fault === "machine" || fault === "child" ? ["proj"] : [];
+    expect(catalog.catalogKeys(base)).toEqual(keys);
+    const projectsFound = catalog.scanCatalog(base);
+    expect(projectsFound.map(row => row.key)).toEqual(keys);
+    expect(projectsFound.some(row => row.captureRows > 0)).toBe(false);
+    expect(searchAllProjects(base, "row", { includeCapture: true })).toMatchObject({ projects: keys, hits: [] });
+    for (const dryRun of [true, false]) {
+      const result = runGc(base, { dryRun, now: () => NOW });
+      expect(result.skipped).toEqual([{ key: expect.any(String), reason: "unsafe shard", remedy: expect.stringContaining("amem gc --confirm") }]);
+      expect(JSON.stringify(result)).not.toContain("other-private-key");
+      expect(JSON.stringify(result)).not.toContain(dir);
+    }
+    const to = join(dir, "out.json");
+    await expect(exportProject(base, "proj", { to, includeCapture: true })).rejects.toThrow();
+    expect(existsSync(to)).toBe(false);
+  });
+}
+
+test("#1121 a linked home works, missing or vanishing descriptors do not fail GC", () => {
+  const dir = home(), base = join(dir, "memory"), link = join(dir, "linked");
+  seed(dir, [{ event: "Record", daysAgo: 40 }]);
+  symlinkSync(base, link);
+  expect(captureAgeOut(link, ["proj"], NOW)?.authoredDueWithin7Days).toBe(1);
+  const [shard] = catalog.walkShards(link);
+  const file = join(base, "projects", shard!.hash, "project.json");
+  const spy = spyOn(fs, "readFileSync").mockImplementation(((p: string, ...args: unknown[]) => {
+    if (String(p).endsWith("/project.json")) rmSync(file, { force: true });
+    return Reflect.apply(originalReadFileSync, fs, [p, ...args]);
+  }) as typeof fs.readFileSync);
+  try { expect(runGc(link, { now: () => NOW }).skipped).toEqual([]); } finally { spy.mockRestore(); }
+  expect(existsSync(file)).toBe(false);
+  expect(runGc(link, { now: () => NOW })).toMatchObject({ shards: [], skipped: [] });
+});
+
+test("#1121 legacy-only coercion agrees with window resolution", () => {
+  const base = home(), file = join(base, "capture-config.json");
+  for (const value of ["24", true, [24], { toString: null }]) {
+    writeFileSync(file, JSON.stringify({ retention_days: value }));
+    const days = typeof value === "object" ? undefined : Number(value);
+    expect(readCaptureConfigFile(file).retentionDays).toBe(days);
+    expect(shardWindowDays(join(base, "x"), base).authored).toBe(days ?? CAPTURE_DEFAULT_RETENTION_DAYS);
+  }
 });

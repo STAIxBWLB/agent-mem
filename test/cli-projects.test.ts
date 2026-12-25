@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, renameSync, symlinkSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { CaptureStore, captureShardStats, writeCaptureConfig } from "../src/memory/capture.ts";
-import { appendAlias, shardMachineDir } from "../src/memory/shard.ts";
+import { appendAlias, shardDir, shardKeyHash, shardMachineDir } from "../src/memory/shard.ts";
 import { lifecyclePath, listLifecycle, projectState } from "../src/memory/lifecycle.ts";
 import { MemoryStore, machineId } from "../src/memory/store.ts";
 import { readCaptureConfigFile } from "../src/memory/capture.ts";
@@ -258,3 +258,44 @@ test("Codex import runs through the person CLI as an idempotent candidate import
   await expect(runCli(["import", "codex", "--from", dir, "--limit", "1"], person)).rejects.toThrow(/--limit only applies to import claude-mem/);
   await expect(runCli(["import", "codex", "--from", dir, "--capture-days", "7"], person)).rejects.toThrow(/--capture-days only applies to import claude-mem/);
 });
+
+for (const fault of ["linked", "unreadable"]) {
+  test.skipIf(fault === "unreadable" && process.getuid?.() === 0)(`#1121 ${fault} machine keeps curated reads and reports skipped retirement`, async () => {
+    const { dir, base, person } = rig();
+    const text = "Decision: keep needle alpha. Rationale: older readers.";
+    note(dir, A, text);
+    note(dir, B, "Contract: needle beta stays visible.");
+    capture(dir, B, ["healthy sibling"]);
+    const store = new CaptureStore({ home: dir, project: A });
+    try { store.append({ project: A, agent: "codex", event: "Record", excerpt: "needle capture canary" }); }
+    finally { store.close(); }
+    const search = () => json(["search", "--all-projects", "needle", "--json"], person);
+    expect(JSON.stringify(await search())).toContain("needle capture canary");
+    const machine = join(shardDir(base, A), "machine"), outside = join(dir, "outside");
+    if (fault === "linked") {
+      renameSync(machine, outside);
+      symlinkSync(outside, machine);
+    } else {
+      chmodSync(machine, 0);
+      cleanup.push(() => chmodSync(machine, 0o700));
+    }
+    const found = await search();
+    expect(found.projects).toEqual([A, B]);
+    expect(found.hits.map((hit: { view: { text: string } }) => hit.view.text).sort()).toEqual(["Contract: needle beta stays visible.", text]);
+    for (const args of [["--all-projects"], ["--project", A]]) {
+      const result = await json(["vault-candidates", ...args, "--json"], person);
+      expect(result.projects[0]).toMatchObject({ project: A, candidates: [{ text }] });
+      expect(result.projects.length).toBe(args.length === 1 ? 2 : 1);
+    }
+    const split = await json(["capacity", "apply", "--split", "--json"], person);
+    expect(split.skipped).toEqual([A]);
+    expect(split.split.map((row: { key: string }) => row.key)).toEqual([B]);
+    const args = ["gc", "--empty-shards"];
+    const preview = await json([...args, "--json"], person);
+    expect(preview.skipped).toEqual([{ hash: shardKeyHash(A), reason: "unsafe shard", nextStep: expect.stringContaining("amem gc --empty-shards") }]);
+    const out = await runCli([...args, "--confirm"], person);
+    expect(out).toContain(shardKeyHash(A));
+    expect(out).toContain(preview.skipped[0].nextStep);
+    expect(out).not.toContain(dir);
+  });
+}

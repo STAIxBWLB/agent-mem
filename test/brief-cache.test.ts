@@ -452,3 +452,31 @@ test("the person-raised home format floor gates both native and library capture 
   }
   expect(readFileSync(file)).toEqual(before);
 });
+
+test("#1121 oversized capture config cannot expose cached recaps", async () => {
+  const f = await fixture();
+  const file = join(f.base, "capture-config.json");
+  writeFileSync(file, "{");
+  expect((await sessionStartBrief(f.options)).context).toContain("previous recap");
+  writeFileSync(file, JSON.stringify({ retention_days: 1, pad: "x".repeat(65536) }));
+  const oversized = await sessionStartBrief(f.options);
+  expect(oversized.coverage.capture).toBe("unavailable");
+  expect(oversized.context).not.toContain("previous recap");
+});
+
+test("#1121 invalid machine config cannot expose an expired cached recap", async () => {
+  const f = await fixture();
+  writeFileSync(join(f.base, "amem.config.json"), "{");
+  const invalid = await sessionStartBrief({ ...f.options, now: () => Date.now() + 50 * 86400_000 });
+  expect(invalid.context).not.toContain("previous recap");
+});
+
+test("#1121 SessionStart exits normally with an oversized capture configuration", async () => {
+  const f = hookFixture();
+  try {
+    await f.seed();
+    writeFileSync(join(f.base, "capture-config.json"), JSON.stringify({ pad: "x".repeat(65536) }));
+    const result = f.runFunctional("SessionStart", { source: "startup" });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+  } finally { f.close(); }
+});

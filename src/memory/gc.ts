@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, type CaptureOptions } from "./capture.ts";
 import { CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_HOLDS, CAPTURE_HOLD_COUNTS, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { heldClause, matchHeldRows, pendingRecordHolds, type HoldSnapshot } from "./candidate-pending.ts";
-import { walkShards } from "./catalog.ts";
+import { discoverShards } from "./shard-discovery.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindows } from "./capture-windows.ts";
 
@@ -26,7 +26,8 @@ import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindo
 export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number; /** #1115: expired-but-held rows, kept out of expiredRows. */ heldRows: number; /** #1115: held rows the cap trim would still remove as a last resort. */ heldTrimRows?: number; heldUnknown?: true; heldLoss?: number }
 /** `remainingExpired` (#1104): rows still past their window after this run's bounded batches; the next `gc --confirm` continues. */
 export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number; /** #1104: the remainder count itself failed; never reported as zero. */ remainingUnknown?: true; /** #1115: expired rows held for pending candidates. A lower bound when heldUnknown is set. */ held?: number; /** #1115: held rows this run removed as a last resort. */ heldTrimmed?: number; /** #1115: cumulative held rows removed by last-resort trims, from durable shard meta. */ heldLoss?: number; heldUnknown?: true }
-export interface GcSkip { key: string; reason: string }
+export interface GcSkip { key: string; reason: string; remedy?: string }
+const unsafeShardRemedy = "Check permissions. Restore regular directories and a matching project.json. Run amem gc to preview, then amem gc --confirm.";
 export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
 export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
 
@@ -34,9 +35,9 @@ export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include t
 export function planGc(base: string, opts: { now?: () => number } = {}): GcShardPlan[] { return planWith(base, (opts.now ?? Date.now)(), readSettingValues(base)); }
 
 /** `values` is one strict settings read, so the preview and the eviction of one run use the same windows. */
-function planWith(base: string, now: number, values: ReadonlyMap<string, number>): GcShardPlan[] {
+function planWith(base: string, now: number, values: ReadonlyMap<string, number>, shards = discoverShards(base).shards): GcShardPlan[] {
   const waitMs = sqliteWaitMs(settingsReader(values)), settings = captureSettingsFrom(values), stateOf = lifecycleResolver(base), out: GcShardPlan[] = [];
-  for (const shard of walkShards(base)) {
+  for (const shard of shards) {
     const state = stateOf(shard.key);
     if (state === "forgotten") continue;
     const held = pendingRecordHolds(base, shard.key, candidateLifecycle(values));
@@ -109,12 +110,14 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   const instant = (opts.now ?? Date.now)(), now = () => instant, stateOf = lifecycleResolver(base);
   const result: GcResult = { dryRun: opts.dryRun === true, shards: [], skipped: [],
     ...(opts.retiredIndexes ? { retiredIndexes: collectRetiredIndexes(planRetiredIndexes(base), opts.dryRun !== true) } : {}) };
+  const { shards, unsafe } = discoverShards(base);
+  for (const hash of unsafe) result.skipped.push({ key: hash ?? "projects", reason: "unsafe shard", remedy: unsafeShardRemedy });
   if (opts.dryRun === true) {
-    for (const plan of planWith(base, instant, values)) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap, ...(plan.heldUnknown ? { heldUnknown: true, remainingUnknown: true } : {}), ...(plan.heldLoss ? { heldLoss: plan.heldLoss } : {}), ...(plan.heldRows ? { held: plan.heldRows } : {}), ...(plan.heldTrimRows ? { heldTrimmed: plan.heldTrimRows } : {}) });
-    for (const shard of walkShards(base)) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });
+    for (const plan of planWith(base, instant, values, shards)) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap, ...(plan.heldUnknown ? { heldUnknown: true, remainingUnknown: true } : {}), ...(plan.heldLoss ? { heldLoss: plan.heldLoss } : {}), ...(plan.heldRows ? { held: plan.heldRows } : {}), ...(plan.heldTrimRows ? { heldTrimmed: plan.heldTrimRows } : {}) });
+    for (const shard of shards) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });
     return result;
   }
-  for (const shard of walkShards(base)) {
+  for (const shard of shards) {
     if (stateOf(shard.key) === "forgotten") { result.skipped.push({ key: shard.key, reason: "forgotten" }); continue; }
     let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0, unknown = false, heldTrimmed = 0, heldLoss = 0, held = 0;
     let heldUnknown = false, countedMachines = 0;
