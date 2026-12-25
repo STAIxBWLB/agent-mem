@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertFormatFloor } from "./formats.ts";
 import { CAPTURE_EVICT_BATCH_ROWS, CAPTURE_EVICT_MAX_BATCHES, CAPTURE_EVICT_MAX_MS, CaptureStore } from "./capture.ts";
-import { CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, type CaptureDeletionRow } from "./capture-internal.ts";
+import { TOOL_EVENT, TOOL_INDEX_SQL, toolIndexReady, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, type CaptureDeletionRow } from "./capture-internal.ts";
 import { readShardDescriptor, resolveAlias, shardKeyHash } from "./shard.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { realPath } from "./platform.ts";
@@ -19,7 +19,7 @@ export type CaptureMaintenanceRequest = { project?: string } & (
 export class CaptureMaintenanceRefusal extends Error {
   constructor(readonly reason: "busy" | "changed" | "space" | "unavailable") { super(reason); }
 }
-type Compaction = { fileBytes: number; freelistPages: number; reclaimableBytes: number; freeBytes: number; tempBytes: number; marginBytes: number };
+type Compaction = { buildToolIndex: boolean; fileBytes: number; freelistPages: number; reclaimableBytes: number; freeBytes: number; tempBytes: number; marginBytes: number };
 type ShardPreview = { project: string; rows: number; excerptBytes: number; oldest: string | null; newest: string | null; aboveOffloadWatermark?: number } |
   ({ project: string } & Compaction);
 export interface CaptureMaintenancePreview { preview: true; fingerprint: string; shards: ShardPreview[] }
@@ -97,9 +97,12 @@ function compactFacts(db: Database, file: string): Compaction {
   const freeOn = (dir: string): number => { const fs = statfsSync(dir); return fs.bavail * fs.bsize; };
   const freeBytes = Math.min(freeOn(dirname(file)), freeOn(tmpdir()));
   // SQLite may need a temporary copy and a journal. Keep additional space for concurrent filesystem activity.
-  const tempBytes = fileBytes * 2;
+  const buildToolIndex = !toolIndexReady(db);
+  if (buildToolIndex && db.query("SELECT 1 FROM sqlite_schema WHERE name='rows_tool_at' COLLATE NOCASE").get()) throw unavailable();
+  // Allow a file-sized index, its sort and WAL, then VACUUM of the larger file.
+  const tempBytes = fileBytes * (buildToolIndex ? 7 : 2);
   const marginBytes = Math.max(16 * 1024 * 1024, Math.ceil(fileBytes / 10));
-  return { fileBytes, freelistPages, reclaimableBytes: freelistPages * pageSize, freeBytes, tempBytes, marginBytes };
+  return { buildToolIndex, fileBytes, freelistPages, reclaimableBytes: freelistPages * pageSize, freeBytes, tempBytes, marginBytes };
 }
 
 function pruneRows(db: Database, request: Extract<CaptureMaintenanceRequest, { action: "prune" }>) {
@@ -143,7 +146,10 @@ function plan(base: string, request: CaptureMaintenanceRequest): { base: string;
     let facts: ShardPreview;
     try {
       digest.update(JSON.stringify([project, file, before]));
-      if (request.action === "compact") facts = { project, ...compactFacts(db, file) };
+      if (request.action === "compact") {
+        facts = { project, ...compactFacts(db, file) };
+        digest.update(JSON.stringify([TOOL_INDEX_SQL, facts.buildToolIndex]));
+      }
       else {
         const watermark = captureMetaCount(db, CAPTURE_OFFLOAD_WATERMARK);
         let rows = 0, excerptBytes = 0, aboveOffloadWatermark = 0, oldest: string | null = null, newest: string | null = null;
@@ -219,6 +225,15 @@ function applyShard(base: string, shard: PlanShard, evictMaxMs: number): ShardRe
     const writer = db;
     withNoLiveReaderAdmission(base, () => {
       assertFormatFloor(base, "capture");
+      if (current.buildToolIndex) writer.transaction(() => {
+        assertFormatFloor(base, "capture");
+        writer.run(TOOL_INDEX_SQL);
+        const plan = writer.prepare<{ detail: string }, [string]>(
+          `EXPLAIN QUERY PLAN SELECT id FROM rows INDEXED BY rows_tool_at WHERE ${TOOL_EVENT} AND at < ? ORDER BY at,id LIMIT 256`);
+        try {
+          if (!toolIndexReady(writer) || !plan.all("").some(row => /SEARCH rows USING (COVERING )?INDEX rows_tool_at/.test(row.detail))) throw unavailable();
+        } finally { plan.finalize(); }
+      }).immediate();
       writer.run("VACUUM");
     }, { includeShards: true, preserveFilesOnBusy: true });
     db.close();

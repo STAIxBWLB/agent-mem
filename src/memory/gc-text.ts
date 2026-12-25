@@ -10,6 +10,10 @@ const heldCount = (row: GcShardResult) => `${row.heldUnknown ? "at least " : ""}
 /** The non-JSON rendering of `amem gc`. */
 export function gcText(result: GcResult, render?: { columns?: number; style?: Style; next?: string }): string {
   const unsafe = result.skipped.find(row => row.reason === "unsafe shard");
+  const missing = result.shards.filter(row => row.needsToolIndex).map(row => singleLine(row.key));
+  const compact = missing.length
+    ? `Missing tool index: ${missing.join(", ")}. Close readers on each affected machine and preview amem capture compact --all there before confirming the upgrade.`
+    : undefined;
   const retired = result.retiredIndexes;
   const indexes = retired && [
     `Retired index files ${result.dryRun ? "eligible" : "removed"}: ${retired.files} (${retired.bytes} bytes).`,
@@ -28,6 +32,7 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
     if (result.shards.length) out.table(["PROJECT", "EXPIRED", "TRIMMED", "STATE"], result.shards.map(row => [row.key, String(row.expired), String(row.trimmed), [row.remainingOverCap ? "over cap" : "within cap", ...(row.remainingExpired ? [`${row.remainingExpired} expired left`] : []), ...(row.remainingUnknown && !row.heldUnknown ? ["remainder count failed"] : []), ...(row.heldUnknown ? ["held count unknown"] : []), ...(row.held ? [heldCount(row)] : []), ...(row.heldTrimmed ? [`${row.heldTrimmed} held ${result.dryRun ? "would be removed" : "removed"} as last resort`] : []), ...(row.heldLoss ? [`${row.heldLoss} held removed in total`] : [])].join(", ")]), 0);
     else if (!unsafe) out.note("No project shards.");
     for (const row of result.skipped) out.bullet("absent", `${row.key}: skipped (${row.reason})`);
+    if (compact) out.note(compact);
     if (indexes) for (const line of indexes) out.note(line);
     // #1104 AC5: a bounded run can leave expired rows; the next confirmed run continues, then `amem capture compact` returns the space.
     const backlog = result.shards.reduce((sum, row) => sum + (row.remainingExpired ?? 0), 0);
@@ -43,6 +48,7 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
   }
   const lines = result.shards.map(s => `${s.key}: ${result.dryRun ? `${s.expired} expired row(s) would go` : `${s.expired} expired, ${s.trimmed} trimmed`}${s.remainingOverCap ? "; still over its cap, run gc again" : ""}${s.remainingExpired ? `; ${s.remainingExpired} expired left, run gc again` : ""}${s.remainingUnknown && !s.heldUnknown ? "; could not count the expired rows left" : ""}${s.heldUnknown ? `; held count unknown. ${holdRetry}` : ""}${s.held ? `; ${heldCount(s)}` : ""}${s.heldTrimmed ? `; ${s.heldTrimmed} held ${result.dryRun ? "would be removed" : "removed"} as last resort` : ""}${s.heldLoss ? `; ${s.heldLoss} held removed in total` : ""}`);
   for (const s of result.skipped) lines.push(`${s.key}: skipped (${s.reason})`);
+  if (compact) lines.push(compact);
   if (unsafe?.remedy) lines.push(unsafe.remedy);
   return [...(lines.length ? lines : ["no project shards"]), ...(indexes ?? [])].join("\n");
 }

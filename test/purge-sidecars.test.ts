@@ -358,8 +358,21 @@ for (const [key, expected] of [["offload-through-id", "2"], ["offload-cap-loss",
     const h = await metadataHome(key);
     try {
       expect(metaValue(h.file, key)).toBe(expected);
+      // #1117: exercise new, legacy and compacted schemas through real matcher purges.
+      const source = new Database(h.file);
+      try {
+        if (key !== "offload-through-id") source.run("DROP INDEX rows_tool_at");
+        else for (const name of ["tool-sweep-v1", "age-sweep-v1"]) {
+          source.run("INSERT INTO meta(key,value) VALUES(?,?)", [name, JSON.stringify({ after: [new Date(metaNow).toISOString(), 1], end: [new Date(metaNow).toISOString(), 2], forward: true })]);
+        }
+      } finally { source.close(); }
+      if (key === "claude-mem-pruned-through") {
+        const request = { action: "compact" } as const;
+        expect(confirmCaptureMaintenance(h.home, request, previewCaptureMaintenance(h.home, request).fingerprint).shards[0]).toHaveProperty("fileBytes");
+      }
       expect(await applyPurge(h.home, h.plan())).toMatchObject({ sidecarsRemoved: 1 });
       expect(readPurgeState(h.home)).toBeUndefined();
+      for (const name of ["tool-sweep-v1", "age-sweep-v1"]) expect(metaValue(h.file, name)).toBeUndefined();
       expect(metaValue(h.file, key)).toBe(expected);
       expect(readFileSync(h.file).includes(h.value)).toBe(false);
       expect(readFileSync(h.file).includes("surviving capture")).toBe(true);

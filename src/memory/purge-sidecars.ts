@@ -2,7 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, captureMetaCount } from "./capture-internal.ts";
+import { AUTHORED_SWEEP, TOOL_SWEEP, CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, captureMetaCount } from "./capture-internal.ts";
 import { CaptureStore } from "./capture.ts";
 import { CandidateStore } from "./candidates.ts";
 import { canonicalJSON, fsyncDirectory, hashJSON } from "./generation.ts";
@@ -104,7 +104,7 @@ function canonicalTime(value: unknown): value is string {
 
 /** Copy only recognized, validated values. `bytes` is recomputed; the derived hold bindings may cite a removed candidate. */
 function carryCaptureMeta(old: Database, next: Database): void {
-  const known = ["bytes", "record-holds-v1", PRUNED_THROUGH, ...CARRIED_COUNTS];
+  const known = ["bytes", "record-holds-v1", TOOL_SWEEP, AUTHORED_SWEEP, PRUNED_THROUGH, ...CARRIED_COUNTS];
   if (old.query(`SELECT 1 FROM meta WHERE key NOT IN (${known.map(() => "?").join(",")}) LIMIT 1`).get(...known)) throw new PurgeSidecarMetadata();
   const write = next.query("INSERT INTO meta(key,value) VALUES (?,?)");
   for (const key of CARRIED_COUNTS) {

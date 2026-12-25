@@ -61,3 +61,28 @@ export function captureOffloadHold(dir: string, base: string, home = readCapture
   } catch { /* An invalid shard override does not replace the home setting. */ }
   return home.offload_hold === true;
 }
+
+/** SQL membership test for authored rows; the event names are fixed literals, never input. */
+export const authoredEventSql = (column = "event", negate = false): string =>
+  `${column} ${negate ? "NOT " : ""}IN ('Record', 'Recap', 'Compact')`;
+
+export const TOOL_EVENT = authoredEventSql("event", true);
+export const TOOL_INDEX_SQL = `CREATE INDEX rows_tool_at ON rows(at) WHERE ${TOOL_EVENT}`;
+export const HAS_TOOL_INDEX: unique symbol = Symbol("amem capture tool index");
+export const TOOL_SWEEP = "tool-sweep-v1";
+
+export function toolIndexReady(db: Database): boolean {
+  return db.query<{ sql: string }, []>("SELECT sql FROM sqlite_schema WHERE name='rows_tool_at'").get()?.sql === TOOL_INDEX_SQL;
+}
+
+export const AUTHORED_SWEEP = "age-sweep-v1";
+export interface SweepHint { after: [string, number]; end: [string, number]; forward: boolean }
+export function sweepHint(value: string): SweepHint | undefined {
+  const valid = (pair: unknown) => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string"
+    && pair[0].length <= 32 && Number.isSafeInteger(pair[1]) && pair[1] > 0;
+  try {
+    const hint = JSON.parse(value);
+    if (valid(hint?.after) && valid(hint.end) && typeof hint.forward === "boolean"
+      && (hint.after[0] < hint.end[0] || (hint.after[0] === hint.end[0] && hint.after[1] < hint.end[1]))) return hint;
+  } catch { /* Stale progress never certifies absence. */ }
+}

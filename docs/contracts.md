@@ -642,6 +642,12 @@ Prune deletes bounded batches through the capture store's row deletion path. The
 
 Compaction uses an explicit in-place `VACUUM` with a zero-wait exclusive SQLite connection and checks both reader lease namespaces through the existing admission fence. It requires the previewed shard to match and sufficient free disk for temporary storage and margin. A busy reader leaves the shard and registered leases intact. Existing hook writers spool on lock contention and drain through their normal path. Auto-vacuum, retention, hook budgets and the 200 MB CI fixture gate keep their existing settings.
 
+### Capture eviction and index upgrade (#1117)
+
+A new empty capture table gets `rows_tool_at` on `rows(at)` for events other than Record, Recap and Compact. SQLite supplies the row ID tie break. Existing tables acquire it only through confirmed `capture compact`, under the same exclusive lock, reader admission and format checks as compaction. Preview binds the index definition and build decision. The build verifies the schema and seek plan before commit. An interrupted transaction rolls back. Resume with a fresh preview. No curated index version or format floor changes. SQLite maintains the index for older writers, including 0.67.0. That release refuses matcher purges against new and upgraded capture schemas. The current purge accepts indexed and unindexed sources and rebuilds the index from survivors.
+
+One append shares four pages of up to 256 entries and the configured eviction deadline (at most 25 ms). An in-flight transaction can finish after that deadline. Selection and deletion share a write lock. The offload filter applies after paging. For long blocked prefixes, disposable `tool-sweep-v1` and `age-sweep-v1` hints alternate head and forward turns to a fixed end. Each turn uses the current cutoff and watermark. Purge discards both hints. Cap checks always start at the head inside the trim transaction. Without the index, an inconclusive bounded probe defers append trimming. GC completes the check even on legacy databases.
+
 ### Incremental capture offload
 
 `amem capture offload` uses the same checkpointed local shard reads as capture maintenance, and the same row projection and secret and host-policy screens as project export. A fingerprint binds the source snapshots, screening receipt, destination and selection. Confirm rechecks the format floor, policy and source evidence at publication.
@@ -656,7 +662,7 @@ Pending candidate sources match Records by session, timestamp and text hash. Hoo
 
 Each batch deleting Records checks candidate evidence inside the capture transaction. On change, hooks roll back and GC reads the candidate store again before committing. The two databases have separate write-ahead logs. A candidate committed between the final check and the capture commit can still miss protection. Closing that gap requires a shared writer lock.
 
-The opt-in hold adds the watermark as an upper ID bound to age eviction and the GC preview uses the same bound. Cap eviction trims only enough rows to meet the cap, oldest first among unheld rows and then among Records held for pending candidates. It counts removals above the watermark and last-resort removals of held Records in the same transaction as deletion. Explicit class prune remains available and previews the selected count above an existing offload watermark. Offload runs only by explicit CLI request. The built-in 14-day and 45-day windows can ship only with or after offload.
+The opt-in hold adds the watermark as an upper ID bound to age eviction and the GC preview uses the same bound. Cap eviction trims only enough rows to meet the cap. It takes expired tools first even above the watermark, then other unheld rows in time order and finally Records held for pending candidates. It counts removals above the watermark and last-resort removals of held Records in the same transaction as deletion. Explicit class prune remains available and previews the selected count above an existing offload watermark. Offload runs only by explicit CLI request. The built-in 14-day and 45-day windows can ship only with or after offload.
 
 ## MCP read-call telemetry for capacity (#485)
 

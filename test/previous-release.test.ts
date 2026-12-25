@@ -88,6 +88,25 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     return child.stdout.toString().trim();
   };
 
+  test("#1117 previous writer reads, appends and evicts with the extra capture index", () => {
+    const f = fixture(), project = f.project;
+    const current = new CaptureStore({ memoryDir: f.base, project });
+    current.append({ project, agent: "codex", event: "PostToolUse", excerpt: "before upgrade" });
+    current.close();
+    const result = run(f, `
+      const { CaptureStore } = await import(${JSON.stringify(prev("src/memory/capture.ts"))});
+      const project = ${JSON.stringify(project)};
+      const store = new CaptureStore({ memoryDir: ${JSON.stringify(f.base)}, project });
+      console.log(store.rows()[0].excerpt);
+      store.append({ project, agent: "codex", event: "PostToolUse", excerpt: "old writer" });
+      store.append({ project, agent: "codex", event: "PostToolUse", excerpt: "expired", at: "2000-01-01T00:00:00.000Z" });
+      store.close();`);
+    expect(result).toBe("before upgrade");
+    const after = new CaptureStore({ memoryDir: f.base, project });
+    try { expect(after.rows().map(row => row.excerpt).sort()).toEqual(["before upgrade", "old writer"]); }
+    finally { after.close(); }
+  });
+
   test.skipIf(process.platform !== "darwin")("#921: an N-1 append needs a renewed APFS proof for a large source", async () => {
     const f = fixture();
     const oldWrite = (text: string) => JSON.parse(run(f, `

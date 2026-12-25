@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { TOOL_INDEX_SQL } from "../src/memory/capture-internal.ts";
 import { fts5Available } from "../src/memory/search-fts.ts";
 import { captureShardDir } from "../src/memory/shard.ts";
 
@@ -43,7 +44,7 @@ function duringOpen(open: () => CaptureStore, observe: (db: Database, sql: strin
   try { return open(); } finally { spy.mockRestore(); }
 }
 
-test("#1076 the fresh schema commits once and matches a shard interrupted after CREATE TABLE", () => {
+test("#1076 the fresh schema commits once and differs from interrupted CREATE TABLE only by rows_tool_at", () => {
   // Recover the exact first statement from the fresh path. Publishing just that
   // table before the presence check exercises the old statement-by-statement
   // path, including both ALTERs. No duplicate schema definition in the fixture.
@@ -70,7 +71,10 @@ test("#1076 the fresh schema commits once and matches a shard interrupted after 
     if (process.env.CI) console.log(JSON.stringify({ partial, schemaCommits, schemaMs, appendMs, total }));
     const reader = new Database(file, { readonly: true });
     try {
-      return { schemaCommits, schema: reader.query("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all() };
+      const schema = reader.query<{ type: string; name: string; sql: string | null }, []>(
+        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name",
+      ).all();
+      return { schemaCommits, schema };
     } finally { reader.close(); }
   }
   const fresh = measure(false);
@@ -78,7 +82,11 @@ test("#1076 the fresh schema commits once and matches a shard interrupted after 
   const partial = measure(true);
   expect(fresh.schemaCommits).toBe(1);
   expect(partial.schemaCommits).toBeGreaterThan(1);
-  expect(fresh.schema).toEqual(partial.schema);
+  // #1117: an existing rows table gets the tool index only through confirmed compact.
+  const toolIndex = { type: "index", name: "rows_tool_at", sql: TOOL_INDEX_SQL };
+  expect(fresh.schema.filter(row => row.name === toolIndex.name)).toEqual([toolIndex]);
+  expect(partial.schema.some(row => row.name === toolIndex.name)).toBeFalse();
+  expect(fresh.schema.filter(row => row.name !== toolIndex.name)).toEqual(partial.schema);
 });
 
 test("#1076 a late failure rolls back both nested brief index builds and the next open recovers", () => {

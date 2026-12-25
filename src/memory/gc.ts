@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, type CaptureOptions } from "./capture.ts";
-import { CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_HOLDS, CAPTURE_HOLD_COUNTS, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
+import { HAS_TOOL_INDEX, toolIndexReady, CAPTURE_HELD_TRIM_LOSS, CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_HOLDS, CAPTURE_HOLD_COUNTS, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { heldClause, matchHeldRows, pendingRecordHolds, type HoldSnapshot } from "./candidate-pending.ts";
 import { discoverShards } from "./shard-discovery.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
@@ -23,9 +23,9 @@ import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindo
  */
 
 /** `trimRows`: rows kept by age eviction, non-held first and oldest first within each group, that must go for the shard to fit its cap once the expired ones are gone. `evict()` removes them in bounded batches. */
-export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number; /** #1115: expired-but-held rows, kept out of expiredRows. */ heldRows: number; /** #1115: held rows the cap trim would still remove as a last resort. */ heldTrimRows?: number; heldUnknown?: true; heldLoss?: number }
+export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number; /** #1115: expired-but-held rows, kept out of expiredRows. */ heldRows: number; /** #1115: held rows the cap trim would still remove as a last resort. */ heldTrimRows?: number; heldUnknown?: true; heldLoss?: number; needsToolIndex?: true }
 /** `remainingExpired` (#1104): rows still past their window after this run's bounded batches; the next `gc --confirm` continues. */
-export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number; /** #1104: the remainder count itself failed; never reported as zero. */ remainingUnknown?: true; /** #1115: expired rows held for pending candidates. A lower bound when heldUnknown is set. */ held?: number; /** #1115: held rows this run removed as a last resort. */ heldTrimmed?: number; /** #1115: cumulative held rows removed by last-resort trims, from durable shard meta. */ heldLoss?: number; heldUnknown?: true }
+export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number; /** #1104: the remainder count itself failed; never reported as zero. */ remainingUnknown?: true; /** #1115: expired rows held for pending candidates. A lower bound when heldUnknown is set. */ held?: number; /** #1115: held rows this run removed as a last resort. */ heldTrimmed?: number; /** #1115: cumulative held rows removed by last-resort trims, from durable shard meta. */ heldLoss?: number; needsToolIndex?: true; heldUnknown?: true }
 export interface GcSkip { key: string; reason: string; remedy?: string }
 const unsafeShardRemedy = "Check permissions. Restore regular directories and a matching project.json. Run amem gc to preview, then amem gc --confirm.";
 export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
@@ -41,6 +41,7 @@ function planWith(base: string, now: number, values: ReadonlyMap<string, number>
     const state = stateOf(shard.key);
     if (state === "forgotten") continue;
     const held = pendingRecordHolds(base, shard.key, candidateLifecycle(values));
+    let needsToolIndex = false;
     let heldLoss = 0, rows = 0, bytes = 0, expiredRows = 0, capMb = 0, retentionDays = 0, trimRows = 0, heldRows = 0, heldTrimRows = 0;
     for (const dir of shard.machineDirs) {
       const config = readCaptureWindows(dir, base, settings);
@@ -49,10 +50,11 @@ function planWith(base: string, now: number, values: ReadonlyMap<string, number>
       rows += stats.rows; bytes += stats.bytes;
       if (!cut) continue;
       const eviction = planEviction(dir, cut, config.capMb * 1024 * 1024, captureOffloadHold(dir, base), waitMs, held, now);
+      needsToolIndex ||= !!eviction.needsToolIndex && stats.bytes > config.capMb * 1048576;
       heldLoss += eviction.heldLoss ?? 0;
       expiredRows += eviction.expiredRows; trimRows += eviction.trimRows; heldRows += eviction.heldRows; heldTrimRows += eviction.heldTrimRows ?? 0;
     }
-    out.push({ key: shard.key, state, rows, bytes, capMb, retentionDays, expiredRows, overCap: capMb > 0 && bytes > capMb * 1024 * 1024, trimRows, heldRows, ...(held === null ? { heldUnknown: true } : {}), ...(heldLoss ? { heldLoss } : {}), ...(heldTrimRows ? { heldTrimRows } : {}) });
+    out.push({ key: shard.key, state, rows, bytes, capMb, retentionDays, expiredRows, overCap: capMb > 0 && bytes > capMb * 1024 * 1024, ...(needsToolIndex ? { needsToolIndex: true } : {}), trimRows, heldRows, ...(held === null ? { heldUnknown: true } : {}), ...(heldLoss ? { heldLoss } : {}), ...(heldTrimRows ? { heldTrimRows } : {}) });
   }
   return out.sort((a, b) => a.key.localeCompare(b.key));
 }
@@ -61,7 +63,7 @@ function planWith(base: string, now: number, values: ReadonlyMap<string, number>
 const EXPIRED = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
 
 /** Read-only: rows age eviction would take (per class, behind the offload watermark under a hold) and the cap trim after them. */
-function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean, waitMs: number, snapshot: HoldSnapshot | null, now: number): { expiredRows: number; trimRows: number; heldRows: number; heldTrimRows?: number; heldLoss?: number; failed?: true } {
+function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean, waitMs: number, snapshot: HoldSnapshot | null, now: number): { expiredRows: number; trimRows: number; heldRows: number; heldTrimRows?: number; heldLoss?: number; needsToolIndex?: true; failed?: true } {
   const empty = { expiredRows: 0, trimRows: 0, heldRows: 0 };
   const file = join(dir, "capture.db");
   if (!existsSync(file)) return empty;
@@ -89,14 +91,15 @@ function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: 
           `SELECT COUNT(*) AS n FROM rows WHERE at < ? AND ${protectedRow}`).get(cut.authored, ...args)!.n : 0;
         const heldLoss = captureMetaCount(db, CAPTURE_HELD_TRIM_LOSS) ?? 0;
         const kept = db.query<{ bytes: number; held: number }, (string | number)[]>(
-          `SELECT bytes, ${protectedRow} AS held FROM rows WHERE NOT (${ageWhere}) ORDER BY held, at, id`).all(...args, ...bindings, ...args);
+          `SELECT bytes, ${protectedRow} AS held FROM rows WHERE NOT (${ageWhere}) ORDER BY held, (at < ? AND NOT ${authoredEventSql()}) DESC, at, id`).all(...args, ...bindings, ...args, cut.tool);
+        const needsToolIndex = !toolIndexReady(db);
         let left = kept.reduce((sum, row) => sum + row.bytes, 0), trimRows = 0, heldTrimRows = 0;
         for (const row of kept) {
           if (left <= capBytes || capBytes <= 0 || (row.held && held === null)) break;
           left -= row.bytes; trimRows++;
           if (row.held) heldTrimRows++;
         }
-        return { expiredRows, trimRows, heldRows, heldLoss, ...(heldTrimRows ? { heldTrimRows } : {}) };
+        return { expiredRows, trimRows, heldRows, heldLoss, ...(needsToolIndex ? { needsToolIndex: true as const } : {}), ...(heldTrimRows ? { heldTrimRows } : {}) };
       })();
     } finally { db.close(); }
   } catch { return { ...empty, failed: true }; }
@@ -113,14 +116,14 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   const { shards, unsafe } = discoverShards(base);
   for (const hash of unsafe) result.skipped.push({ key: hash ?? "projects", reason: "unsafe shard", remedy: unsafeShardRemedy });
   if (opts.dryRun === true) {
-    for (const plan of planWith(base, instant, values, shards)) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap, ...(plan.heldUnknown ? { heldUnknown: true, remainingUnknown: true } : {}), ...(plan.heldLoss ? { heldLoss: plan.heldLoss } : {}), ...(plan.heldRows ? { held: plan.heldRows } : {}), ...(plan.heldTrimRows ? { heldTrimmed: plan.heldTrimRows } : {}) });
+    for (const plan of planWith(base, instant, values, shards)) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap, ...(plan.needsToolIndex ? { needsToolIndex: true } : {}), ...(plan.heldUnknown ? { heldUnknown: true, remainingUnknown: true } : {}), ...(plan.heldLoss ? { heldLoss: plan.heldLoss } : {}), ...(plan.heldRows ? { held: plan.heldRows } : {}), ...(plan.heldTrimRows ? { heldTrimmed: plan.heldTrimRows } : {}) });
     for (const shard of shards) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });
     return result;
   }
   for (const shard of shards) {
     if (stateOf(shard.key) === "forgotten") { result.skipped.push({ key: shard.key, reason: "forgotten" }); continue; }
     let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0, unknown = false, heldTrimmed = 0, heldLoss = 0, held = 0;
-    let heldUnknown = false, countedMachines = 0;
+    let needsToolIndex = false, heldUnknown = false, countedMachines = 0;
     try {
       for (const dir of shard.machineDirs) {
         const machine = dir.slice(dir.lastIndexOf("/") + 1);
@@ -140,6 +143,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
             if (done.expired + done.trimmed + drained.rows === 0) break;
           }
           const stats = store.stats();
+          needsToolIndex ||= stats.bytes > stats.capMb * 1024 * 1024 && !store[HAS_TOOL_INDEX]();
           over ||= stats.bytes > stats.capMb * 1024 * 1024;
           // Counted by the writer itself, with the windows, hold and directory it captured at open (no config re-read).
           if (!unknown) try { remaining += store[COUNT_EXPIRED_CAPTURE_ROWS](); } catch { unknown = true; }
@@ -162,7 +166,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
       remaining = 0; // A partial expired count is not the remaining backlog.
       heldUnknown ||= countedMachines < shard.machineDirs.length;
     }
-    result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown || heldUnknown ? { remainingUnknown: true as const } : {}), ...(heldUnknown ? { heldUnknown: true } : {}), ...(heldTrimmed ? { heldTrimmed } : {}), ...(heldLoss ? { heldLoss } : {}), ...(held ? { held } : {}) });
+    result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(needsToolIndex ? { needsToolIndex: true } : {}), ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown || heldUnknown ? { remainingUnknown: true as const } : {}), ...(heldUnknown ? { heldUnknown: true } : {}), ...(heldTrimmed ? { heldTrimmed } : {}), ...(heldLoss ? { heldLoss } : {}), ...(held ? { held } : {}) });
   }
   result.shards.sort((a, b) => a.key.localeCompare(b.key)); result.skipped.sort((a, b) => a.key.localeCompare(b.key));
   return result;

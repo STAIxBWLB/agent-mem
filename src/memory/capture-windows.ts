@@ -16,8 +16,7 @@ import { authoredFloorDays, captureSetting, readCaptureSettings, strictAuthoredF
 export { CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_SHORT_TERM_AUTHORED_DAYS } from "./settings-file.ts";
 export const CAPTURE_AUTHORED_FLOOR_DAYS = authoredFloorDays({});
 export const CAPTURE_AUTHORED_EVENTS = ["Record", "Recap", "Compact"] as const;
-/** SQL membership test for authored rows; the event names are fixed literals, never input. */
-export const authoredEventSql = (column = "event"): string => `${column} IN ('Record', 'Recap', 'Compact')`;
+export { authoredEventSql } from "./capture-internal.ts";
 export const isAuthoredEvent = (event: string): boolean => (CAPTURE_AUTHORED_EVENTS as readonly string[]).includes(event);
 
 const DAY_MS = 24 * 3600_000;

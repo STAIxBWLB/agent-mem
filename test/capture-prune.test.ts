@@ -425,3 +425,41 @@ test("#1109 compaction still reports a malformed lease that appears after the fi
     expect(fs.readFileSync(f.file)).toEqual(before);
   } finally { spy.mockRestore(); }
 });
+
+test("#1117 compact alone migrates a historical table, rolls back interruption and resumes", () => {
+  const f = fixture();
+  f.store.append({ project: f.project, agent: "codex", event: "PostToolUse", excerpt: "survivor" });
+  f.store.close();
+  const index = () => {
+    const db = new Database(f.file, { readonly: true });
+    try { return db.query("SELECT sql FROM sqlite_schema WHERE name='rows_tool_at'").get(); }
+    finally { db.close(); }
+  };
+  const expected = index();
+  expect(expected).toMatchObject({ sql: expect.stringContaining("WHERE event NOT IN") });
+  const legacy = new Database(f.file);
+  legacy.run("DROP INDEX rows_tool_at"); legacy.close();
+  const writer = f.open();
+  writer.append({ project: f.project, agent: "codex", event: "PostToolUse", excerpt: "second" });
+  writer.close();
+  expect(index()).toBeNull();
+  expect(previewCaptureMaintenance(f.base, compact).shards[0]).toMatchObject({ buildToolIndex: true });
+  const original = Database.prototype.run;
+  const spy = spyOn(Database.prototype, "run").mockImplementation(function (this: Database, sql: string, ...args: unknown[]) {
+    const result = Reflect.apply(original, this, [sql, ...args]);
+    if (sql.startsWith("CREATE INDEX rows_tool_at")) throw new Error("interrupt build");
+    return result;
+  } as typeof original);
+  try { expect(() => apply(f.base, compact)).toThrow("interrupt build"); }
+  finally { spy.mockRestore(); }
+  expect(index()).toBeNull();
+  expect(apply(f.base, compact).shards[0]).toHaveProperty("fileBytes");
+  expect(index()).toEqual(expected);
+  expect(previewCaptureMaintenance(f.base, compact).shards[0]).toMatchObject({ buildToolIndex: false });
+  expect(apply(f.base, compact).shards[0]).toHaveProperty("fileBytes");
+  const reopened = f.open();
+  try { expect(reopened.stats().rows).toBe(2); } finally { reopened.close(); }
+  const wrong = new Database(f.file);
+  wrong.run("DROP INDEX rows_tool_at"); wrong.run("CREATE INDEX rows_tool_at ON rows(at)"); wrong.close();
+  expect(() => previewCaptureMaintenance(f.base, compact)).toThrow("unavailable");
+});

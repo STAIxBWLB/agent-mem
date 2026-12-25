@@ -6,6 +6,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- Capture appends now remove expired tool rows behind retained notes on new or compacted shards. Cap trimming checks for expired tools before removing retained notes. For existing shards, preview `amem capture compact` to add the index. Use the updated purge command on indexed shards. Refs #1117.
+
 - If `amem vault-promote --confirm` or `--result` is refused before it starts, the message no longer suggests starting over when an earlier run may have written notes. It keeps the cause and names `amem vault-promote --result <plan-id>`, or the manual check if `--result` cannot work either. An unreadable saved result is reported as unknown. This removes the known limitation of 0.67.0. Refs #1198.
 - Matcher purges now complete when a capture database holds an offload watermark, a count of unarchived rows removed by the size cap, or the claude-mem prune mark. The rebuilt database keeps these values. If capture metadata is not recognized, the refusal now names `amem purge --resume`, which discards the incomplete stage and reopens the home. Refs #1190.
 - Capacity changes preserve existing capture settings if the file cannot be read as a JSON object. SessionStart withholds cached capture when a config exceeds 64 KiB. Shard scans skip linked directories and invalid project identities. GC reports unsafe shards and capture exports refuse them. Refs #1121.
