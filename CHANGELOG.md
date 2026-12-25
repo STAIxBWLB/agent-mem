@@ -2,21 +2,27 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.68.0
 
 ### Fixed
 
 - Matcher purges now remove both capture brief caches and their publication temps when replacing a capture database. For earlier purges, follow [row 20 cleanup](docs/purge-design.md#row-20-cleanup) before starting another session. Refs #1204.
-
 - The installed hook check retries a Gemini BeforeAgent deadline once per runtime. When both JIT reference calls miss their deadline and the compiled host passes its own checks including the path checks against both JIT calls, the check now warns and counts that host as not compared. BeforeAgent still writes no metrics. Refs #1209.
-
 - Capture appends now remove expired tool rows behind retained notes on new or compacted shards. Cap trimming checks for expired tools before removing retained notes. For existing shards, preview `amem capture compact` to add the index. Use the updated purge command on indexed shards. Refs #1117.
-
 - If `amem vault-promote --confirm` or `--result` is refused before it starts, the message no longer suggests starting over when an earlier run may have written notes. It keeps the cause and names `amem vault-promote --result <plan-id>`, or the manual check if `--result` cannot work either. An unreadable saved result is reported as unknown. This removes the known limitation of 0.67.0. Refs #1198.
 - Matcher purges now complete when a capture database holds an offload watermark, a count of unarchived rows removed by the size cap, or the claude-mem prune mark. The rebuilt database keeps these values. If capture metadata is not recognized, the refusal now names `amem purge --resume`, which discards the incomplete stage and reopens the home. Refs #1190.
 - Capacity changes preserve existing capture settings if the file cannot be read as a JSON object. SessionStart withholds cached capture when a config exceeds 64 KiB. Shard scans skip linked directories and invalid project identities. GC reports unsafe shards and capture exports refuse them. Refs #1121.
 - A capture config change can no longer mix age windows within one MCP read, `amem import claude-mem` run, session brief or status count. The cached session brief shows a session's retained Compact once its Recap is past the age window, and a slow config read no longer hides the current recap. The console's cleanup message now starts with the expired rows left and the command to run again. Refs #1121.
 - Hook replay now recognizes a committed row after excerpt, path or screening settings change. It keeps the first copy and checks up to 32 rows at the same timestamp. Refs #1162.
+
+### Compatibility with N-1 (0.67.0)
+
+- **Runtime and setup.** The npm package still requires Bun 1.5.0 or later. Runtime dependencies are unchanged. Upgrade paired npm and executable installs together.
+- **Storage and capture.** Both versions read each other's curated notes and hook captures. The curated index stays at version 6. New capture shards include the `rows_tool_at` index, and an existing shard gains it through a confirmed `amem capture compact` or when a 0.68.0 matcher purge rebuilds its database. In isolated tests, 0.67.0 hooks, status, doctor, GC and capture compaction worked on an indexed shard. A 0.67.0 matcher purge accepts the preview, then `--confirm` refuses with `unsupported database schema` and leaves the rows unchanged. Its advice to open the project once does not help. Run `amem purge --resume` with 0.67.0 to discard the stage, then purge with 0.68.0. Finish an interrupted matcher purge with the version that started it, before upgrading. Version 0.68.0 refuses a sealed 0.67.0 replacement until its final receipt exists. Version 0.67.0 cannot resume a 0.68.0 purge and its `status` exits 1 until then. The 0.67.0 purge can leave capture brief caches, so follow [row 20 cleanup](docs/purge-design.md#row-20-cleanup).
+- **Settings.** No keys are added or removed. SessionStart withholds cached capture when a capture configuration file exceeds 64 KiB.
+- **CLI and JSON.** `capture compact --json` adds `buildToolIndex` to each shard. Building the index needs free space of seven times the file size plus a margin. Plain `amem gc` can report `needsToolIndex` for a shard and `remedy` for a skipped unsafe shard, and it exits 1 when it skips one. `amem gc --empty-shards` reports `skipped[].nextStep` instead and still exits 0. Doctor reports an unsafe capture shard as unavailable, and `project export --include-capture` refuses it.
+- **MCP, hooks and plugin.** Existing tool names and hook entry points remain available. A Recap in `brief-capture-v2.json` can carry a `fallback` field. Version 0.67.0 ignores it and reads the cache correctly. The console's cleanup message puts remaining work first.
+- **Host API.** `HOST_API_VERSION` stays at 1. The root and `./platform` exports are unchanged. The dependency ranges in agent-hub 0.71.0, vault-mem 0.26.4 and agent-review 0.37.1 accept 0.68.0, and their imports loaded in isolation. Each uses `@staix/cli-output` 0.1.6.
 
 ## 0.67.0
 

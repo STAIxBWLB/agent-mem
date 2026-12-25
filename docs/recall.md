@@ -51,7 +51,7 @@ Private cursors under `hook-transcripts/` keep the session hash, file identity, 
 
 If a full forward read leaves more than 256 KiB unread, the hook can scan backward through the last 16 MiB for the newest eligible timed Recap and Compact. This uses the remaining time and replay budget and leaves the forward cursor in place. Titles and Records still need a forward scan. Later hooks can advance the cursor, including a bounded sibling scan after the session ends. Rows the scans never reach remain uncaptured.
 
-Search gives these events the existing 1.25 conversation weight and session grouping. After eligible Records, the standalone brief selects a Recap from each of the latest three summary-bearing sessions, using Compact only for a session without a Recap, then fills from the existing chronological rows under the same record, byte and token caps. Recap display excerpts may use up to 480 UTF-8 bytes; the total brief budget is unchanged. With no Records or summaries the output is unchanged. See [verification evidence](bench/transcript-summaries-201.md).
+Search gives these events the existing 1.25 conversation weight and session grouping. After eligible Records, the standalone brief selects a Recap from each of the latest three summary-bearing sessions, using Compact only for a session without a Recap in its age window, then fills from the existing chronological rows under the same record, byte and token caps. Recap display excerpts may use up to 480 UTF-8 bytes; the total brief budget is unchanged. With no Records or summaries the output is unchanged. See [verification evidence](bench/transcript-summaries-201.md).
 
 ## Assistant records (#313)
 
