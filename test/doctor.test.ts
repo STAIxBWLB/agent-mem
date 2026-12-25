@@ -1,3 +1,4 @@
+import { catalogKeys, scanCatalog } from "../src/memory/catalog.ts";
 import { captureFinding, writerFinding } from "../src/memory/doctor-text.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
@@ -1238,3 +1239,41 @@ test("#1121 an unsafe machine root is unavailable, not a missing hook history", 
   expect(section.status).toBe("unavailable");
   expect(section.clis?.codex?.capture).not.toBe("never");
 });
+
+for (const surface of ["catalog", "gc", "doctor"]) {
+  test.skipIf(process.getuid?.() === 0)(`#1121 unreadable machine directory with a healthy sibling: ${surface}`, async () => {
+    const r = rig(); r.note("n"); r.capture("codex", new Date().toISOString());
+    const hash = readdirSync(join(r.memory, "projects"))[0]!;
+    const machine = join(r.memory, "projects", hash, "machine");
+    const sibling = new CaptureStore({ memoryDir: r.memory, project: "sibling" });
+    try { sibling.append({ project: "sibling", agent: "codex", event: "Record", excerpt: "healthy" }); }
+    finally { sibling.close(); }
+    const saved = process.env.AMEM_HOME;
+    chmodSync(machine, 0);
+    try {
+      if (surface === "catalog") {
+        const rows = scanCatalog(r.memory);
+        expect(rows.map(row => row.key).sort()).toEqual(catalogKeys(r.memory).sort());
+        expect(rows.find(row => row.key === r.project)?.captureRows).toBe(0);
+        expect(rows.find(row => row.key === "sibling")?.captureRows).toBe(1);
+      } else if (surface === "gc") {
+        process.env.AMEM_HOME = r.memory;
+        const codes: number[] = [];
+        const out = await runCli(["gc", "--confirm"], { cwd: r.cwd, env: {}, stdinTTY: false, onExitCode: code => codes.push(code) });
+        expect(codes).toContain(1);
+        expect(out).toContain(hash);
+        expect(out).toContain("unsafe shard");
+        expect(out).toContain("sibling");
+        expect(out).toContain("permissions");
+        expect(out).not.toContain(machine);
+      } else {
+        const capture = (await doctor(r)).sections.capture;
+        expect(capture.status).toBe("unavailable");
+        expect(capture.reason).toContain("permissions");
+      }
+    } finally {
+      chmodSync(machine, 0o700);
+      if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved;
+    }
+  });
+}

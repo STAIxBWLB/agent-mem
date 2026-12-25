@@ -3,7 +3,7 @@ import { Report } from "@staix/cli-output";
 import { PLAIN, singleLine, type Style } from "./style.ts";
 import type { GcResult, GcShardResult } from "./gc.ts";
 
-const unsafeRetry = "Restore regular directories and a matching project.json, then retry amem gc";
+const unsafeRetry = "Check permissions. Restore regular directories and a matching project.json, then retry amem gc";
 const holdRetry = "Check the capture store, candidate store and alias log, then retry amem gc --confirm.";
 const heldCount = (row: GcShardResult) => `${row.heldUnknown ? "at least " : ""}${row.held} held for pending candidates`;
 

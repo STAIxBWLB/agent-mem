@@ -40,16 +40,27 @@ export function discoverShards(base: string, mode: "walk" | "keys" | "catalog" |
       const machineDirs: string[] = [];
       const shard = { hash, key: value.key, local: value.local, machineDirs };
       if (mode === "keys") { shards.push(shard); continue; }
-      const machine = join(dir, "machine"), parent = lstatSync(machine, { throwIfNoEntry: false });
-      let linked = parent?.isSymbolicLink();
-      if (parent?.isDirectory()) {
-        for (const name of readdirSync(machine)) {
-          const child = join(machine, name), entry = lstatSync(child, { throwIfNoEntry: false });
-          if (entry?.isSymbolicLink()) { linked = true; break; }
-          if (entry?.isDirectory()) machineDirs.push(child);
+      let unsafeMachine = false;
+      try {
+        const machine = join(dir, "machine");
+        const parent = lstatSync(machine, { throwIfNoEntry: false });
+        unsafeMachine = parent?.isSymbolicLink() ?? false;
+        if (parent?.isDirectory()) {
+          for (const name of readdirSync(machine)) {
+            const child = join(machine, name), entry = lstatSync(child, { throwIfNoEntry: false });
+            if (entry?.isSymbolicLink()) { unsafeMachine = true; break; }
+            if (entry?.isDirectory()) machineDirs.push(child);
+          }
         }
+      } catch (error) {
+        if (strict) throw error;
+        if (absent(error) && mode !== "catalog") continue;
+        // A verified descriptor still belongs in the catalog, but a partial scan
+        // cannot establish that the machine directories are safe for maintenance.
+        machineDirs.length = 0;
+        unsafeMachine = !absent(error);
       }
-      if (linked) {
+      if (unsafeMachine) {
         unsafe.push(hash);
         if (mode !== "catalog") continue;
         machineDirs.length = 0;

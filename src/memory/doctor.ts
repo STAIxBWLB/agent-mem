@@ -454,7 +454,7 @@ function captureSection(setting: SettingReader, options: DoctorOptions, suiteMan
   const local = localMachineId(options.home);
   const { shards, unsafe } = discoverShards(options.home);
   if (unsafe.includes(null) || keys.some(key => unsafe.includes(shardKeyHash(key))))
-    return unavailable("Unsafe capture shard. Restore regular directories and a matching project.json, then retry amem doctor.");
+    return unavailable("Unsafe capture shard. Check permissions. Restore regular directories and a matching project.json, then retry amem doctor.");
   let readable = true, othersUnreadable = local === undefined || unsafe.length > 0;
   for (const shard of shards) {
     const own = keys.includes(shard.key);
