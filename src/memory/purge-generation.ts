@@ -1,7 +1,7 @@
 import { compiledBuild, RELEASE_NPM_REMEDY } from "../compiled-build.ts";
 import { platform } from "node:os";
 import { Database } from "bun:sqlite";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1035,18 +1035,25 @@ function extraBrief(name: string): boolean {
   return name === CAPTURE_BRIEF_V2 || name === CAPTURE_BRIEF + ".tmp" || name === CAPTURE_BRIEF_V2 + ".tmp" || isLegacyCaptureTemp(name);
 }
 
-function captureBriefInventory(home: string, path: string): BriefFiles {
+function captureBriefInventory(home: string, path: string, sealed?: BriefFiles): BriefFiles {
   const dir = dirname(path);
   try {
     const db = artifactPath(home, path);
     if (!db) return {};
     const files: BriefFiles = {};
-    let temps = 0;
-    for (const name of readdirSync(dirname(db))) {
-      if (name !== CAPTURE_BRIEF && !extraBrief(name)) continue;
-      if (name.endsWith(".tmp") && ++temps > MAX_BRIEF_TEMPS) return unavailable();
-      files[name] = readPurgeArtifact(home, dir + "/" + name, true)?.hash ?? unavailable();
-    }
+    const reader = opendirSync(dirname(db));
+    try {
+      let temps = 0, added = 0;
+      for (let entry; (entry = reader.readSync());) {
+        const name = entry.name;
+        if (name !== CAPTURE_BRIEF && !extraBrief(name)) continue;
+        if (!sealed && name.endsWith(".tmp") && ++temps > MAX_BRIEF_TEMPS) return unavailable();
+        files[name] = readPurgeArtifact(home, dir + "/" + name, true)?.hash ?? unavailable();
+        // A sealed cut already bounds known names. Collect at most one batch of
+        // additions for the refusal, regardless of directory enumeration order.
+        if (sealed && !Object.hasOwn(sealed, name) && ++added === MAX_BRIEF_TEMPS) break;
+      }
+    } finally { reader.closeSync(); }
     return files;
   } catch {
     throw new Error(`Unsafe or unreadable capture brief files in ${dir}. Stop writers, check private regular files and the ${MAX_BRIEF_TEMPS} temp limit per docs/purge-design.md row 20, then retry amem purge.`);
@@ -1065,10 +1072,10 @@ function assertBriefInventory(home: string, path: string, expected: BriefFiles):
 }
 
 function checkBriefCut(home: string, cut: SidecarCut): BriefFiles {
-  const actual = captureBriefInventory(home, cut.path);
-  if (!cut.briefFiles) legacyBriefCheck(cut.path, actual);
   const expected: BriefFiles = { ...cut.briefFiles };
   if (cut.brief !== null) expected[CAPTURE_BRIEF] = cut.brief;
+  const actual = captureBriefInventory(home, cut.path, expected);
+  if (!cut.briefFiles) legacyBriefCheck(cut.path, actual);
   // Removal is already the desired outcome, even before the database swap.
   const changed = Object.keys(actual).filter(name => actual[name] !== expected[name]);
   if (changed.length) {

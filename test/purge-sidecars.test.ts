@@ -625,3 +625,25 @@ test.skipIf(!metadataPlatform)("#1204 a refresh without a new row before sealing
     }
   } finally { h.close(); }
 }, 30000);
+
+test.skipIf(!metadataPlatform)("#1204 resume names the added temp even with 64 already sealed", async () => {
+  const h = await briefHome();
+  try {
+    const recorded = Array.from({ length: 64 - tempNames.length }, (_, i) => `brief-capture.json.${100 + i}.0123456789abcdef.tmp`);
+    for (const name of recorded) writeFileSync(h.file(name), h.value, { mode: 0o600 });
+    const added = "brief-capture.json.1.0123456789abcdef.tmp";
+    await expect(applyPurge(h.home, h.plan, { checkpoint(point) {
+      if (point === "after-seal") {
+        writeFileSync(h.file(added), h.value, { mode: 0o600 });
+        throw new Error("sealed fixture");
+      }
+    } })).rejects.toThrow("sealed fixture");
+    const refusal = await resumePurge(h.home).then(() => "", error => String(error));
+    expect(refusal).toContain(added);
+    expect(refusal).toContain("amem purge --resume");
+    for (const name of [...recorded, ...tempNames]) expect(refusal).not.toContain(name);
+    rmSync(h.file(added));
+    expect(await resumePurge(h.home)).toMatchObject({ sidecarsRemoved: 1 });
+    for (const name of [...recorded, ...tempNames]) expect(fs.existsSync(h.file(name))).toBeFalse();
+  } finally { h.close(); }
+}, 30000);
