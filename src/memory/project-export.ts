@@ -159,9 +159,17 @@ function markdownRecord(section: ExportSection, value: unknown): string {
   return `${lines.join("\n")}\n`;
 }
 
+function discoverExportShard(base: string, targetKey: string) {
+  try { return discoverShards(base, { targetKey }); }
+  catch {
+    // refusal-by-design: world-action the operator must restore access without exposing private paths.
+    throw new Error("Cannot read the capture shard. Check permissions on the project directories and project.json, then retry amem project export.");
+  }
+}
+
 export async function exportProject(base: string, key: string, opts: { to: string; policy?: MemoryPolicy; format?: ProjectExportFormat; includeCapture?: boolean }): Promise<ExportResult> {
   const includeCapture = opts.includeCapture === true;
-  const discovery = includeCapture ? discoverShards(base, { targetKey: resolveAlias(base, key.trim()) }) : undefined;
+  const discovery = includeCapture ? discoverExportShard(base, resolveAlias(base, key.trim())) : undefined;
   if (discovery?.unsafe.length) {
     // refusal-by-design: world-action the selected shard needs a safe directory chain and its own descriptor.
     throw new Error("Unsafe capture shard. Restore regular directories and a matching project.json before retrying amem project export.");

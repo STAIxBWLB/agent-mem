@@ -1,3 +1,4 @@
+import { exportProject } from "../src/memory/project-export.ts";
 import { catalogKeys, scanCatalog } from "../src/memory/catalog.ts";
 import { captureFinding, writerFinding } from "../src/memory/doctor-text.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
@@ -1240,7 +1241,7 @@ test("#1121 an unsafe machine root is unavailable, not a missing hook history", 
   expect(section.clis?.codex?.capture).not.toBe("never");
 });
 
-for (const entry of ["machine", "project.json"]) for (const surface of ["catalog", "gc", "doctor"]) {
+for (const entry of ["machine", "project.json"]) for (const surface of ["catalog", "gc", "doctor", "export"]) {
   test.skipIf(process.getuid?.() === 0)(`#1121 unreadable ${entry} with a healthy sibling: ${surface}`, async () => {
     const r = rig(); r.note("n"); r.capture("codex", new Date().toISOString());
     const hash = readdirSync(join(r.memory, "projects"))[0]!;
@@ -1261,6 +1262,12 @@ for (const entry of ["machine", "project.json"]) for (const surface of ["catalog
           expect(() => catalogKeys(r.memory)).toThrow();
         }
         expect(rows.find(row => row.key === "sibling")?.captureRows).toBe(1);
+      } else if (surface === "export") {
+        const to = join(r.root, "export.json");
+        const result = exportProject(r.memory, r.project, { to, includeCapture: true });
+        await expect(result).rejects.toThrow(/read.*permissions.*retry.*amem project export/);
+        await expect(result).rejects.not.toThrow(r.root);
+        expect(existsSync(to)).toBe(false);
       } else if (surface === "gc") {
         process.env.AMEM_HOME = r.memory;
         const codes: number[] = [];
