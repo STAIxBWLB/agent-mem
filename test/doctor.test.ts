@@ -1208,6 +1208,27 @@ test("#916: a recent writer refusal behind eight busy skips stays reported; a ne
   expect((await doctor(r)).sections.cadence.sync.writerRefusal).toBeUndefined();
 }, 60_000);
 
+test("#1215 AC5: a sync stopped at a size bound is an attention with its cause and category until a newer success", async () => {
+  const r = rig(); r.note("a note so the home exists");
+  const { SyncProgress, syncProgressSidecar } = await import("../src/memory/sync-progress.ts");
+  const { readSyncState, recordSyncAttempt } = await import("../src/memory/sync-cadence.ts");
+  const clock = { wall: Date.now() - 60_000 }, now = () => clock.wall, sink = syncProgressSidecar(r.memory), state = readSyncState(r.memory);
+  const fail = (operationId: string, cause: "bound" | "unavailable", category: "size-bound" | "other") => {
+    clock.wall += 1000;
+    const run = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId }); run.phase("publication-plan"); run.finish("failed", cause, category);
+  };
+  fail("e".repeat(16), "unavailable", "other");
+  expect((await doctor(r)).sections.cadence.sync.boundRefusal).toBeUndefined();
+  fail("f".repeat(16), "bound", "size-bound");
+  const cadence = (await doctor(r)).sections.cadence;
+  expect(cadence).toMatchObject({ status: "attention", hint: expect.stringContaining("run amem sync") });
+  expect(cadence.sync.boundRefusal).toEqual({ cause: "bound", category: "size-bound" });
+  expect(await doctor(r, ["doctor"])).toContain("last failure: bound (size-bound)");
+  expect(readSyncState(r.memory)).toEqual(state); // a local refusal still spends no sync backoff
+  recordSyncAttempt(r.memory, true, clock.wall + 1000);
+  expect((await doctor(r)).sections.cadence.sync.boundRefusal).toBeUndefined();
+}, 60_000);
+
 test("doctor reports wal pending for agy only when its WAL is not replayable", async () => {
   const r = rig(); r.note("n");
   const agyDir = join(process.env.HOME!, ".gemini", "antigravity-cli");

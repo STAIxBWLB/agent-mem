@@ -20,6 +20,12 @@ import { activePlacementWriterContext, initialPlacementWriterContext, placementW
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import * as writerMeasurement from "../src/memory/sync-placement-writers.ts";
 import { resolveSetupPaths } from "../src/setup-paths.ts";
+import { readSetupWriterRoots } from "../src/setup-writer-roots.ts";
+import * as activationLocks from "../src/memory/sync-placement-activation-locks.ts";
+import * as checkpointPerson from "../src/memory/sync-placement-checkpoint-person.ts";
+import * as materialize from "../src/memory/sync-placement-materialize.ts";
+import { PlacementSyncBoundError } from "../src/memory/sync-placement-bound.ts";
+import { resolvePlacementWindow } from "../src/memory/sync-placement-checkpoint-storage.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); releasePlacementStorageCaches(); });
@@ -639,4 +645,74 @@ test("#864 review: an absent inventory root whose removal is not strictly proven
   expect(previewActivePlacementWriters(f.base, activationOwnRoot, listing.suggestedRoots).complete).toBe(true);
   // The ordinary running root: printed commands name it, never the unproven missing root.
   expect(listing.renewal?.apply).toContain(realPath(activationOwnRoot)); expect(listing.renewal?.apply).not.toContain(lost);
+}, 300_000);
+
+/** The #1215 incident: both the running hub copy and the upgraded suite receipt root are outside the sealed inventory. */
+async function admittedOutsideInventory() {
+  const { f, own, rootB, pointer } = await suiteWiring();
+  writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "home", minReader: "0.30.0", since: "2026-11-19" }]) + "\n", { mode: 0o600 });
+  const version = join(pointer, "..", "0.48.0"), suite = writer(join(version, "node_modules", "@staix", "agent-mem"), "0.48.0");
+  const suiteProof = join(version, ".suite.json");
+  writeFileSync(suiteProof, JSON.stringify({ source: "@staix/agent-mem", version: "0.48.0",
+    tree_sha256: "b".repeat(64), resolved_versions: { "node_modules/@staix/agent-mem": "0.48.0" } }), { mode: 0o600 });
+  rmSync(pointer); symlinkSync("0.48.0", pointer);
+  const hub = hubReleaseCopy(f), hubProof = join(hub, "..", "..", "..", "..", "registry", "verified.json");
+  const sealed = () => readEffectiveSyncPlacementWriters(f.base).roots, before = sealed();
+  expect(before).toEqual([own, rootB].sort());
+  expect(readSetupWriterRoots(f.base)).toEqual([suite]);
+  const window = () => resolvePlacementWindow(f.base, readEffectiveSyncPlacementWriters(f.base).epochHash).window;
+  const attest = () => activePlacementWriterContext(f.base, hub).attest();
+  return { f, own, hub, hubProof, suite, suiteProof, sealed, before, window, attest };
+}
+
+test("#1215 AC1/AC2: an admitted hub copy and suite root outside the inventory checkpoint once, publish and keep the sealed writers", async () => {
+  const { f, hub, sealed, before, window, attest } = await admittedOutsideInventory();
+  const remote = createInspectionRemote(f.root), realCheckpoint = checkpointOnBound, realRows = materialize.materializePlacementRows;
+  let inCheckpoint = false, runs = 0;
+  // The sync process is this checkout, so the port hands the real checkpoint the hub copy as the running install.
+  const port = spyOn(checkpointPerson, "checkpointOnBound").mockImplementation(async (home, pins, _own, signal) => {
+    runs++; inCheckpoint = true;
+    try { return await realCheckpoint(home, pins, hub, signal); } finally { inCheckpoint = false; }
+  });
+  const rows = spyOn(materialize, "materializePlacementRows").mockImplementation(async (...args: Parameters<typeof realRows>) => {
+    if (!inCheckpoint && window() === 0) throw new PlacementSyncBoundError({ phase: "publication-plan", kind: "journal-objects", limit: 256, observed: 280 });
+    return realRows(...args);
+  });
+  cleanup.push(() => { rows.mockRestore(); port.mockRestore(); });
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ syncPlacement: { checkpointOnBound: true } }) + "\n", { mode: 0o600 });
+  const store = openShardStore({ memoryDir: f.base, project: f.project, deferPromotions: true });
+  try {
+    const result = await syncMemory(store, { remote, visibility: async () => "private", placementAttestation: attest, placementCheckpoint: true });
+    expect(result.error).toBeUndefined();
+    expect(result).toMatchObject({ ok: true, checkpoint: { window: 1 } });
+  } finally { store.close(); }
+  expect(runs).toBe(1); expect(window()).toBe(1); expect(sealed()).toEqual(before);
+}, 300_000);
+
+test("#1215 AC3/AC4: a root without proof refuses as pins, also when the proof goes before the fenced measurement; the person command stays strict", async () => {
+  const { f, own, hub, hubProof, suiteProof, sealed, before, window } = await admittedOutsideInventory();
+  const attest = () => undefined, hubBytes = readFileSync(hubProof), suiteBytes = readFileSync(suiteProof);
+  const pins = async (label: string, root = hub, pin: () => unknown = attest) => {
+    const files = inspectionFilesystemSnapshot(f.base);
+    expect(await checkpointOnBound(f.base, pin, root), label).toMatchObject({ ok: false, cause: "pins" });
+    expect(inspectionFilesystemSnapshot(f.base), label).toEqual(files);
+  };
+  rmSync(hubProof); await pins("running copy without its release proof"); writeFileSync(hubProof, hubBytes, { mode: 0o600 });
+  rmSync(suiteProof); await pins("receipt root without its suite proof", own); writeFileSync(suiteProof, suiteBytes, { mode: 0o600 });
+  await pins("an unproven running copy", writer(join(f.root, "unproven"), "0.59.0"));
+  // The attestation runs after the first check, so these proofs vanish before the preview measures.
+  await pins("hub proof lost later", hub, () => rmSync(hubProof)); writeFileSync(hubProof, hubBytes, { mode: 0o600 });
+  // Only the fenced measurement is left when the fence is taken.
+  for (const [proof, bytes] of [[hubProof, hubBytes], [suiteProof, suiteBytes]] as const) {
+    const real = activationLocks.withPlacementCheckpointFences;
+    const fence = spyOn(activationLocks, "withPlacementCheckpointFences").mockImplementation(async (home, directories, run, signal) =>
+      real(home, directories, (...args) => { rmSync(proof); return run(...args); }, signal));
+    try { expect(await checkpointOnBound(f.base, attest, hub), proof).toMatchObject({ ok: false, cause: "pins" }); }
+    finally { fence.mockRestore(); writeFileSync(proof, bytes, { mode: 0o600 }); }
+    expect(window()).toBe(0);
+  }
+  // The person-run preview still wants every running and receipt root declared, admitted or not.
+  await expect(previewPlacementCheckpoint(f.base, { writerRoots: before!, ownRoot: hub })).rejects.toMatchObject({ causeClass: "candidate" });
+  expect(() => initialPlacementWriterContext(f.base, before!, own)).toThrow("setup receipt category");
+  expect(window()).toBe(0); expect(sealed()).toEqual(before);
 }, 300_000);

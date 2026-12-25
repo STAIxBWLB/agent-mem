@@ -2,6 +2,13 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- The automatic checkpoint of an opted-in `amem sync` no longer refuses when the running agent-hub release copy or the current agent-suite install is locally admitted but not in the writer inventory. The inventory stays unchanged, and installs without a proof still refuse. Refs #1215.
+- `amem doctor` now reports a sync that stopped at a size bound as needing attention until a newer sync succeeds. JSON adds `sections.cadence.sync.boundRefusal`. Refs #1215.
+
 ## 0.68.0
 
 ### Fixed

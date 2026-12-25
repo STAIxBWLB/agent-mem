@@ -52,6 +52,8 @@ export const DOCTOR_HINTS: Readonly<Record<string, (section: Record<string, unkn
     ({ text: "the hook spool is nearly full; capture is dropped when both tiers fill", next: [] }),
   "sync has failed repeatedly. Run amem sync to retry now.": () => ({ text: "sync has failed 3 or more times in a row", next: ["amem sync"] }),
   "no recent successful sync: run amem sync": () => ({ text: "no recent successful sync", next: ["amem sync"] }),
+  "the last sync stopped at a size bound and published nothing: run amem sync to see the bound and its next step": () =>
+    ({ text: "the last sync stopped at a size bound and published nothing; the next run names the bound and its next step", next: ["amem sync"] }),
   "placement source inventory is nearing its entry or realm limit": section => ({
     text: `placement source inventory is nearing its bound (${section.entries} project entries${typeof section.realms === "number" ? `, ${section.realms} realms` : ", realm count unavailable"})`,
     next: ["amem migrate --sync-placement --dry-run", "amem gc --empty-shards"],
@@ -114,7 +116,8 @@ function sectionFact(name: string, detail: Record<string, unknown>, now: number)
     const sync = (detail.sync ?? {}) as Record<string, unknown>, ingest = (detail.ingest ?? {}) as Record<string, string>;
     return [`ingest ${Object.entries(ingest).map(([cli, how]) => `${cli} ${how}`).join(", ")}`,
       `sync remote ${sync.remote}${sync.remote === "configured" ? `, last ok ${relativeTime(sync.lastOkAt as string | null, now)}, ${sync.failures} failures${sync.due ? ", due" : ""}` : ""}`,
-      ...(validPlacementWriterRefusal(sync.writerRefusal) ? [`last failure: ${writerRefusalText(sync.writerRefusal)}`] : [])];
+      ...(validPlacementWriterRefusal(sync.writerRefusal) ? [`last failure: ${writerRefusalText(sync.writerRefusal)}`] : []),
+      ...(sync.boundRefusal ? ["last failure: bound (size-bound)"] : [])];
   }
   if (name === "drops") {
     if (detail.counts === undefined) return [];
