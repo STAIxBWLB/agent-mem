@@ -1240,21 +1240,26 @@ test("#1121 an unsafe machine root is unavailable, not a missing hook history", 
   expect(section.clis?.codex?.capture).not.toBe("never");
 });
 
-for (const surface of ["catalog", "gc", "doctor"]) {
-  test.skipIf(process.getuid?.() === 0)(`#1121 unreadable machine directory with a healthy sibling: ${surface}`, async () => {
+for (const entry of ["machine", "project.json"]) for (const surface of ["catalog", "gc", "doctor"]) {
+  test.skipIf(process.getuid?.() === 0)(`#1121 unreadable ${entry} with a healthy sibling: ${surface}`, async () => {
     const r = rig(); r.note("n"); r.capture("codex", new Date().toISOString());
     const hash = readdirSync(join(r.memory, "projects"))[0]!;
-    const machine = join(r.memory, "projects", hash, "machine");
+    const target = join(r.memory, "projects", hash, entry), mode = statSync(target).mode & 0o777;
     const sibling = new CaptureStore({ memoryDir: r.memory, project: "sibling" });
     try { sibling.append({ project: "sibling", agent: "codex", event: "Record", excerpt: "healthy" }); }
     finally { sibling.close(); }
     const saved = process.env.AMEM_HOME;
-    chmodSync(machine, 0);
+    chmodSync(target, 0);
     try {
       if (surface === "catalog") {
         const rows = scanCatalog(r.memory);
-        expect(rows.map(row => row.key).sort()).toEqual(catalogKeys(r.memory).sort());
-        expect(rows.find(row => row.key === r.project)?.captureRows).toBe(0);
+        if (entry === "machine") {
+          expect(rows.map(row => row.key).sort()).toEqual(catalogKeys(r.memory).sort());
+          expect(rows.find(row => row.key === r.project)?.captureRows).toBe(0);
+        } else {
+          expect(rows.map(row => row.key)).toEqual(["sibling"]);
+          expect(() => catalogKeys(r.memory)).toThrow();
+        }
         expect(rows.find(row => row.key === "sibling")?.captureRows).toBe(1);
       } else if (surface === "gc") {
         process.env.AMEM_HOME = r.memory;
@@ -1265,14 +1270,14 @@ for (const surface of ["catalog", "gc", "doctor"]) {
         expect(out).toContain("unsafe shard");
         expect(out).toContain("sibling");
         expect(out).toContain("permissions");
-        expect(out).not.toContain(machine);
+        expect(out).not.toContain(target);
       } else {
         const capture = (await doctor(r)).sections.capture;
         expect(capture.status).toBe("unavailable");
         expect(capture.reason).toContain("permissions");
       }
     } finally {
-      chmodSync(machine, 0o700);
+      chmodSync(target, mode);
       if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved;
     }
   });

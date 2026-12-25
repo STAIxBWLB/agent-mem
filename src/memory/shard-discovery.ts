@@ -69,7 +69,9 @@ export function discoverShards(base: string, mode: "walk" | "keys" | "catalog" |
       shards.push(shard);
     } catch (error) {
       // Neither the picker nor an export can use a partial result after a transient failure.
-      if (strict && !absent(error)) throw error;
+      if (absent(error)) continue;
+      if (strict) throw error;
+      unsafe.push(hash);
     }
   }
   return result;
