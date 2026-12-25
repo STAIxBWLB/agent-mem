@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- Matcher purges now complete when a capture database holds an offload watermark, a count of unarchived rows removed by the size cap, or the claude-mem prune mark. The rebuilt database keeps these values. If capture metadata is not recognized, the refusal now names `amem purge --resume`, which discards the incomplete stage and reopens the home. Refs #1190.
+
 ## 0.67.0
 
 ### Added
