@@ -52,7 +52,9 @@ A completed purge by 0.67.0 or earlier can leave a summary in the selection 2 ca
 2. Remove only the private, regular, singly linked cache files owned by you in that directory: `brief-capture.json`, `brief-capture-v2.json`, and either name followed by `.tmp` or `.<pid>.<nonce>.tmp` (a positive decimal PID without leading zeros and exactly 16 lowercase hexadecimal digits). Inspect names individually. Stop on a link, unexpected owner or unsafe permissions. Leave the database, SQLite companions, machine identity, journals and other files alone.
 3. Verify these cache names are absent before reopening the home. Normal publication rebuilds them from surviving rows. Repeat for each affected home. Backups and other machines remain separate cleanup work.
 
-If an older purge is **pending**, use the updated `amem purge --resume`. When it lists unverified files, follow the same precautions and clear **only those listed files**, then retry `amem purge --resume`. If the stage is already gone, the receipt lacks project locations, so the check can also flag rebuildable caches from other projects on this machine.
+If an older purge is **pending**, finish it with the version that started it, before upgrading any declared install. A sealed matcher replacement is bound to its original writers and to a reader floor equal to the running version, so a newer amem refuses it until the final receipt exists. The refusal names insufficient floors or a changed writer set. The cut stays retained. If an install was already upgraded, restore that exact version at the same path. Then run its `amem purge --resume` and follow steps 1-3 before starting another session.
+
+Once the final receipt exists and only cleanup remains, 0.68.0 or later can also finish it. When it lists unverified files, follow the same precautions and clear **only those listed files**, then retry `amem purge --resume`. If the stage is already gone, the receipt lacks project locations, so the check can also flag rebuildable caches from other projects on this machine.
 
 ## 2. Options
 

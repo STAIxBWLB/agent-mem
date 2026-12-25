@@ -37,7 +37,7 @@ Run `amem purge --print-handle-helper` to print the script and its exact sudoers
 
 The helper is optional. Without a usable helper, Linux scans the same-user process descriptors it can read. A readable match refuses even when `--accept-unproven-handles` is present. Otherwise, the flag acknowledges that unreadable processes could still hold the files. The receipt records only the unreadable process count and proof mode. Remove the helper and its sudoers rule yourself when no longer needed. macOS keeps its existing `lsof` proof. The other non-Linux platforms retain their refusal and manual procedure.
 
-If interrupted, keep the home closed and run `amem purge --resume`. An incomplete stage with no install is discarded and requires a fresh preview. Once the successor epoch is installed, recovery finishes the exact recorded replacement. If recovery names a changed or newly added brief cache file, follow the [row 20 precautions](purge-design.md#row-20-cleanup) and resume again. The receipt directs you to rotate or revoke the credential.
+If interrupted, keep the home closed and run `amem purge --resume` with the version that started the purge. Upgrade amem only after it finishes. See [row 20 cleanup](purge-design.md#row-20-cleanup) if an install was already upgraded. An incomplete stage with no install is discarded and requires a fresh preview. Once the successor epoch is installed, recovery finishes the exact recorded replacement. If recovery names a changed or newly added brief cache file, follow the [row 20 precautions](purge-design.md#row-20-cleanup) and resume again. The receipt directs you to rotate or revoke the credential.
 
 ## 3. Local bytes, if they must go
 
