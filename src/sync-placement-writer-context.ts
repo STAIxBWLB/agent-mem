@@ -215,15 +215,18 @@ export interface PlacementWriterContext {
   attest: PlacementCapturePort["attest"];
   lastRefusal?: PlacementWriterContextError;
 }
-/** Preview creates no quiescence claim. The coordinator invokes attest only while its live apply fences are held. */
-export function initialPlacementWriterContext(home: string, roots: readonly string[], ownRoot: string): PlacementWriterContext {
+/**
+ * Preview creates no quiescence claim. The coordinator invokes attest only while its live apply fences are held.
+ * Only the sync-run checkpoint passes `admitted` (#1215): a running or receipt root it accepts may stay undeclared.
+ */
+export function initialPlacementWriterContext(home: string, roots: readonly string[], ownRoot: string, admitted?: (root: string) => boolean): PlacementWriterContext {
   const selected = roots.length ? [...roots] : required(home,ownRoot,"initial").roots;
-  const measurement = measureComplete(home,selected,ownRoot,"initial"), canonical = measurement.roots.map(row=>row.root);
+  const measurement = measureComplete(home,selected,ownRoot,"initial",admitted), canonical = measurement.roots.map(row=>row.root);
   const floor = requirePlacementHomeFloor(home);
   const context: PlacementWriterContext = { measurement, attest: () => {
     try {
       if (requirePlacementHomeFloor(home) !== floor) return fail("home floor","changed","initial");
-      const current = measureComplete(home,canonical,ownRoot,"initial");
+      const current = measureComplete(home,canonical,ownRoot,"initial",admitted);
       if (canonicalJSON(current.writers) !== canonicalJSON(measurement.writers)) {
         const changed=current.roots.find(row=>!measurement.writers.some(old=>old.writerId===row.writerId&&old.version===row.version&&old.pin===row.pin));
         return fail(rootCategory(changed?.root,required(home,ownRoot,"initial")),"changed","initial","changed");

@@ -695,17 +695,20 @@ function cadenceSection(setting: SettingReader, options: DoctorOptions): Section
     .filter(op => op.state !== "running" && op.state !== "interrupted" && op.skipped === undefined && op.lastAliveUnixMs <= options.now)
     .sort((a, b) => b.lastAliveUnixMs - a.lastAliveUnixMs)[0];
   const lastOk = state.lastOkAt === null ? -Infinity : Date.parse(state.lastOkAt);
-  const writerRefusal = latest?.state === "failed" && latest.lastAliveUnixMs > lastOk ? latest.writerRefusal : undefined;
+  const failed = latest?.state === "failed" && latest.lastAliveUnixMs > lastOk ? latest : undefined, writerRefusal = failed?.writerRefusal;
+  // #1215: a bound is a local refusal, so the cadence state never counts it; without this a home that stopped publishing reads ok until it is stale.
+  const boundRefusal = failed?.cause === "bound" && failed.category === "size-bound" ? { cause: failed.cause, category: failed.category } : undefined;
   const command = options.syncCommand ?? "amem sync --if-due";
   const failing = syncFailingRepeatedly(state, setting);
   const stale = remote && (state.lastOkAt === null || options.now - Date.parse(state.lastOkAt) > setting("doctor.sync_stale_ms", SYNC_STALE_MS) || failing);
   const sync = { remote: remote ? "configured" : "none", lastAttemptAt: state.lastAttemptAt, lastOkAt: state.lastOkAt, failures: state.failures,
     nextAttemptAt: next === null ? null : new Date(next).toISOString(), due: remote ? syncDue(state, options.now, false, setting) : false,
-    ...(writerRefusal ? { writerRefusal } : {}),
+    ...(writerRefusal ? { writerRefusal } : {}), ...(boundRefusal ? { boundRefusal } : {}),
     ...(remote ? { schedule: `run \`${command}\` from your own shell (for example a zshexit or bash EXIT trap): it needs a terminal like every mutating command; amem registers no sync hook and runs nothing between sessions` } : {}) };
   const manual = CLIS.filter(cli => ingest[cli] === "manual");
-  return { status: stale || writerRefusal ? "attention" : "ok", ingest, ...(manual.length ? { manual } : {}), sync,
-    ...(stale ? { hint: failing ? "sync has failed repeatedly. Run amem sync to retry now." : "no recent successful sync: run amem sync" } : {}) };
+  return { status: stale || writerRefusal || boundRefusal ? "attention" : "ok", ingest, ...(manual.length ? { manual } : {}), sync,
+    ...(boundRefusal ? { hint: "the last sync stopped at a size bound, possibly after publishing earlier batches: run amem sync --status for its outcomes, then amem sync to see the bound and its next step" } :
+      stale ? { hint: failing ? "sync has failed repeatedly. Run amem sync to retry now." : "no recent successful sync: run amem sync" } : {}) };
 }
 
 /**

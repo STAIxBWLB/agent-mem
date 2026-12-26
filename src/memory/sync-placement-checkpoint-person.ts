@@ -18,6 +18,7 @@ import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
 import { readInitialSyncPlacementWriterLocator } from "./sync-placement-writer-roots.ts";
 import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
+import { isAdmittedPlacementWriter } from "./sync-placement-writer-admission.ts";
 import { readPlacementJournal, readPlacementPublicationMetadata, placementJournalObjectComposition, releasePlacementStorageCaches, type PlacementJournalObjectComposition } from "./sync-placement-journal-storage.ts";
 import { publicationFileNames } from "./sync-placement-publication-plan.ts";
 import { PLACEMENT_CHECKPOINT_COMMAND, PLACEMENT_CHECKPOINT_PENDING_MESSAGE, placementCheckpointPending, resolvePlacementWindow } from "./sync-placement-checkpoint-storage.ts";
@@ -86,12 +87,14 @@ function input(home: string, a: ActivePlacementBinding, roots: PlacementCheckpoi
   const locator = readInitialSyncPlacementWriterLocator(home);
   return { binding: { epochHash: a.profile.placementHead, activationHash: a.activation.seal, homeHash: a.epoch.homeHash, generation: a.epoch.generation, initialLocatorHash: locator.seal }, roots, requestId };
 }
-function measured(home: string, writerRoots: readonly string[], ownRoot: string): PlacementCheckpointInput["roots"] {
+/** #1215: accepts a root outside the declared list by local proof. Only the sync-run checkpoint passes one; person commands declare every root. */
+type AdmittedWriter = (root: string) => boolean;
+function measured(home: string, writerRoots: readonly string[], ownRoot: string, admitted?: AdmittedWriter): PlacementCheckpointInput["roots"] {
   if (!writerRoots.length) throw new PlacementCheckpointError("candidate");
   // #634: name a removed install before measurement turns it into a generic inventory refusal; preview and confirm both pass here.
   const missing = writerRoots.find(installAbsent);
   if (missing !== undefined) throw new PlacementCheckpointError("writer-missing", missingWriterMessage(missing));
-  try { return initialPlacementWriterContext(home, writerRoots, ownRoot).measurement.roots; }
+  try { return initialPlacementWriterContext(home, writerRoots, ownRoot, admitted).measurement.roots; }
   catch (error) {
     const refusal = placementWriterRefusalDetail(error);
     if (refusal && !(refusal.rootCategory === "running CLI" && refusal.causeClass === "missing")) throw error;
@@ -133,11 +136,11 @@ function assertCheckpointNamespace(home: string): void {
   }
 }
 
-export async function previewPlacementCheckpoint(homeInput: string, opts: { writerRoots: readonly string[]; ownRoot: string }): Promise<PlacementCheckpointPreview> {
+export async function previewPlacementCheckpoint(homeInput: string, opts: { writerRoots: readonly string[]; ownRoot: string; admitted?: AdmittedWriter }): Promise<PlacementCheckpointPreview> {
   const home = realPath(homeInput);
   assertCheckpointNamespace(home);
   const a = active(home), epochHash = a.profile.placementHead;
-  const roots = measured(home, opts.writerRoots, opts.ownRoot);
+  const roots = measured(home, opts.writerRoots, opts.ownRoot, opts.admitted);
   if (placementCheckpointPending(home, epochHash)) throw new PlacementCheckpointError("pending");
   checkWriterVersions(home, roots);
   const intent = plan(home, epochHash, input(home, a, roots, randomBytes(32).toString("hex")));
@@ -211,18 +214,18 @@ function checkWriterVersions(home: string, roots: PlacementCheckpointInput["root
  * Confirm one exact sealed plan under the profile, sync and home/realm fences: the floor first, then the planner's own
  * revalidation (fresh install, journal and history must reproduce the sealed bytes), then intent, staging and the commit line.
  */
-export async function confirmPlacementCheckpoint(homeInput: string, value: unknown, opts: { writerRoots: readonly string[]; ownRoot: string; phase?: (phase: PlacementCheckpointPhase) => void; signal?: AbortSignal }): Promise<{ window: number; renewed: true; planHash: string; nextStep: string }> {
+export async function confirmPlacementCheckpoint(homeInput: string, value: unknown, opts: { writerRoots: readonly string[]; ownRoot: string; admitted?: AdmittedWriter; phase?: (phase: PlacementCheckpointPhase) => void; signal?: AbortSignal }): Promise<{ window: number; renewed: true; planHash: string; nextStep: string }> {
   const home = realPath(homeInput);
   assertCheckpointNamespace(home);
   const intent = checkpointPlanFrom(value), a = active(home), minReader = PLACEMENT_CHECKPOINT_MIN_READER;
   // #660: without --writer-root the sealed plan names the roots; every one is still measured fresh here and under the fences.
   const writerRoots = opts.writerRoots.length ? opts.writerRoots : intent.writerRevision.roots.map(root => root.root);
   if (intent.epochHash !== a.profile.placementHead) throw new PlacementCheckpointError("changed");
-  checkFloor(home, undefined, minReader); checkFloor(home, measured(home, writerRoots, opts.ownRoot), minReader);
+  checkFloor(home, undefined, minReader); checkFloor(home, measured(home, writerRoots, opts.ownRoot, opts.admitted), minReader);
   const prospective = await checkpointHeadroom(home, intent);
   if (canonicalJSON(reviewedHeadroom(value)) !== canonicalJSON(prospective.headroom)) throw new PlacementCheckpointError("changed");
   return withPlacementCheckpointFences(home, placementFenceDirectories(home, a), async (mutation, owner) => {
-    const now = active(home), roots = measured(home, writerRoots, opts.ownRoot);
+    const now = active(home), roots = measured(home, writerRoots, opts.ownRoot, opts.admitted);
     if (canonicalJSON(now) !== canonicalJSON(a)) throw new PlacementCheckpointError("changed");
     prospective.assertCurrent();
     checkFloor(home, roots, minReader);
@@ -273,8 +276,9 @@ export type CheckpointOnBoundResult = { ok: true; window: number; objectsBefore:
  * #578 Q2 (owner choice c): a sync-run checkpoint with an unchanged writer inventory, behind the home opt-in.
  * The caller must already have released every placement lock its failed publication held (the transport's own finally),
  * because the checkpoint fence takes the same mutation and sync locks again in this process.
- * The root set is this package's own root (`import.meta.url`), every setup-receipt root and every effective root; it
- * runs only when that set is exactly the effective inventory and the caller's attestation re-measures identical pins.
+ * The checkpoint declares exactly the effective inventory. This package's own root (`import.meta.url`) and every
+ * setup-receipt root must be in it or hold a local admission proof (#1215), which each measurement checks again, also
+ * under the fences; such a root is never added to the sealed list. The caller's attestation must re-measure identical pins.
  * Every other refusal comes from the person preview and confirm themselves (headroom, floors, obligations, history).
  */
 export async function checkpointOnBound(homeInput: string, attest: () => unknown, ownRoot = fileURLToPath(new URL("../..", import.meta.url)), signal?: AbortSignal): Promise<CheckpointOnBoundResult> {
@@ -284,16 +288,21 @@ export async function checkpointOnBound(homeInput: string, attest: () => unknown
     const home = realPath(homeInput), effective = readEffectiveSyncPlacementWriters(home), roots = effective.roots;
     if (!roots) return refuse("pins", pins);
     let own: string; try { own = realPath(ownRoot); } catch { return refuse("pins", pins); }
-    const wanted = new Set([...roots, ...readSetupWriterRoots(home), own]);
-    if (wanted.size !== roots.length || ![...wanted].every(root => roots.includes(root))) return refuse("pins", pins);
+    const admitted: AdmittedWriter = root => isAdmittedPlacementWriter(home, root);
+    if (![...new Set([...readSetupWriterRoots(home), own])].every(root => roots.includes(root) || admitted(root))) return refuse("pins", pins);
     try { attest(); } catch { return refuse("pins", pins); }
     const window = resolvePlacementWindow(home, effective.epochHash);
     if (window.window + 1 >= PLACEMENT_CHECKPOINT_LIMIT - 1)
       return refuse("cap", `Sync-run placement checkpoint refused: window ${window.window + 1} would reach the last checkpoints of this epoch; a person decides it with ${CHECKPOINT_PREVIEW}.`);
-    const preview = await previewPlacementCheckpoint(home, { writerRoots: roots, ownRoot: own });
-    const done = await confirmPlacementCheckpoint(home, preview, { writerRoots: roots, ownRoot: own, ...(signal ? { signal } : {}) });
+    const preview = await previewPlacementCheckpoint(home, { writerRoots: roots, ownRoot: own, admitted });
+    // A renewal between the first read and the preview's head would be undone by these older roots; a later one changes the head the confirm checks.
+    try { effective.assertCurrent(); } catch { return refuse("pins", pins); }
+    const done = await confirmPlacementCheckpoint(home, preview, { writerRoots: roots, ownRoot: own, admitted, ...(signal ? { signal } : {}) });
     return { ok: true, window: done.window, objectsBefore: preview.currentObjects, objectsAfter: readPlacementJournal(home, effective.epochHash).objects };
   } catch (error) {
+    // A running or receipt root that lost its proof after the first check is an incomplete inventory, like one that never had it.
+    const writer = placementWriterRefusalDetail(error);
+    if (error instanceof PlacementCheckpointError && error.causeClass === "candidate" || writer?.rootCategory === "setup receipt" && writer.causeClass === "missing") return refuse("pins", pins);
     if (error instanceof PlacementCheckpointError) return refuse(error.causeClass, `Sync-run placement checkpoint refused: ${error.message}`);
     if (error instanceof Error && error.name === "PlacementInventoryFenceError") return refuse("fence", error.message);
     if (error instanceof SetupWriterRootsError) return refuse("pins", pins);
