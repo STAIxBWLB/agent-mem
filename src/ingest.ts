@@ -115,25 +115,29 @@ function cursorHint(file: string, budget: { bytes: number }): CursorHint | null 
 
 type ProbeBudget = { bytes: number; headers: number };
 /** Last known project scope only. A later turn_context can change it in either direction. */
-function codexUnread(file: string, directories: readonly string[], cwd: string, screen: (value: unknown) => boolean, budget: ProbeBudget): number | undefined {
+function codexUnread(file: string, directory: string | undefined, cwd: string, screen: (value: unknown) => boolean, budget: ProbeBudget, pending?: string): number | undefined {
   let fd: number | undefined;
   try {
     fd = publicFile(file);
     const stat = fstatSync(fd);
-    let name: string | undefined;
-    for (const directory of directories) {
-      name ??= hash("codex\n" + file) + ".db";
-      const cursor = join(directory, name);
-      if (!lstatSync(cursor, { throwIfNoEntry: false })) continue;
-      const saved = cursorHint(cursor, budget);
-      if (!saved || saved.identity !== sourceIdentity(stat) || !Number.isSafeInteger(saved.offset) || saved.offset < 0 || saved.offset > stat.size) return;
-      const size = Math.min(saved.offset, ANCHOR_BYTES);
-      if (size > budget.bytes) return;
-      budget.bytes -= size;
-      if (saved.anchor !== anchor(fd, saved.offset)) return;
-      if (saved.offset === stat.size) return 0;
-      if (saved.offset) return saved.scope === "own" ? stat.size - saved.offset : undefined;
-      break; // A zero-offset shard cursor still supersedes a stale pending copy.
+    if (directory || pending) {
+      const name = hash("codex\n" + file) + ".db";
+      const target = directory && join(directory, name), staged = pending && join(pending, name);
+      let cursor = target && lstatSync(target, { throwIfNoEntry: false }) ? target : undefined;
+      if (staged && lstatSync(staged, { throwIfNoEntry: false })) {
+        if (cursor) return; // Only ingest can reconcile two copies under its lease.
+        cursor = staged;
+      }
+      if (cursor) {
+        const saved = cursorHint(cursor, budget);
+        if (!saved || saved.identity !== sourceIdentity(stat) || !Number.isSafeInteger(saved.offset) || saved.offset < 0 || saved.offset > stat.size) return;
+        const size = Math.min(saved.offset, ANCHOR_BYTES);
+        if (size > budget.bytes) return;
+        budget.bytes -= size;
+        if (saved.anchor !== anchor(fd, saved.offset)) return;
+        if (saved.offset === stat.size) return 0;
+        if (saved.offset) return saved.scope === "own" ? stat.size - saved.offset : undefined;
+      }
     }
     if (!budget.headers) return;
     const size = Math.min(stat.size, 32 * 1024, budget.bytes);
@@ -407,18 +411,18 @@ export function codexBacklog(base: string, cwd: string, project: string, machine
     partial = found.bounded || !!found.incomplete || found.files.length > MAX_FILES;
     if (!found.files.length && !partial) return;
     // Work lists can create a shard before ingest migrates its pending cursors.
-    // Match moveCursor per source. Only a missing destination permits fallback.
-    const directories = [join(base, "ingest-pending", shardKeyHash(project))];
+    const pending = join(base, "ingest-pending", shardKeyHash(project));
+    let directory: string | undefined;
     if (existsSync(join(shardDir(base, project), "project.json"))) {
       if (!machine) return { unreadBytes, partial: true };
-      directories.unshift(join(shardMachineDir(base, project, machine), "ingest"));
+      directory = join(shardMachineDir(base, project, machine), "ingest");
     }
-    if (directories.some(dir => canonicalPath(dir) !== dir)) return { unreadBytes, partial: true };
+    if (canonicalPath(pending) !== pending || directory && canonicalPath(directory) !== directory) return { unreadBytes, partial: true };
     const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd));
     // Prefer the newest date-named rollouts when discovery exceeds the inspection cap.
     for (const file of found.files.slice(-MAX_FILES).reverse()) {
       if (!probes.bytes) { partial = true; break; }
-      const unread = codexUnread(file, directories, cwd, policy.screenStandalone, probes);
+      const unread = codexUnread(file, directory, cwd, policy.screenStandalone, probes, pending);
       if (unread === undefined || !Number.isSafeInteger(unreadBytes + unread)) partial = true;
       else unreadBytes += unread;
     }
@@ -747,11 +751,10 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       } else if (!current && !changed && !options.policy?.host && bytes > MAX_RECORD * 2) {
         // Charge hints against the same limits. Leave enough for any legal record.
         const probes = { bytes: Math.floor(bytes / 4), headers: Math.floor(maxRecords / 4) };
-        const directories = directory ? [directory] : [];
         budget -= probes.bytes; records += probes.headers;
         for (const item of ordered) {
           if (!probes.bytes) break;
-          if (codexUnread(item.file, directories, cwd, policy.screenStandalone, probes)) priority.add(item.id);
+          if (codexUnread(item.file, directory, cwd, policy.screenStandalone, probes)) priority.add(item.id);
         }
         budget += probes.bytes; records -= probes.headers;
         ordered.sort((a, b) => Number(priority.has(b.id)) - Number(priority.has(a.id)));
