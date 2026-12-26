@@ -1266,6 +1266,62 @@ test("#1121 legacy-only coercion agrees with window resolution", () => {
   }
 });
 
+function blockedRecordSweep(capMb?: number, now = () => NOW) {
+  const dir = home(), base = join(dir, "memory");
+  mkdirSync(base);
+  heldFixture(base, 55); // id 1, its own timestamp for the bounded candidate lookup
+  seed(dir, [
+    { event: "Record", daysAgo: 49 }, // id 2, eligible, later than both expired controls
+    { event: "Record", daysAgo: 35 }, // id 3, inside the window
+    { event: "Record", daysAgo: 52 }, // id 4, above the watermark
+    ...Array.from({ length: 1100 }, () => ({ event: "Recap", daysAgo: 60 })),
+  ]);
+  writeFileSync(join(base, "capture-config.json"), JSON.stringify({ retention_days: 45, tool_retention_days: 14, offload_hold: true }));
+  const writer = new CaptureStore({ home: dir, project: "proj", capMb, now });
+  const db = new Database(join(writer.dir, "capture.db"));
+  cleanup.push(() => writer.close(), () => db.close());
+  db.run("INSERT INTO meta(key,value) VALUES('offload-through-id','3')");
+  const append = () => writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "fresh" });
+  const records = () => db.query("SELECT id FROM rows WHERE event='Record' ORDER BY at,id").values().flat();
+  return { append, records, db };
+}
+
+test("#1206 append ages an unheld Record past a blocked prefix and spares all three controls", () => {
+  evictionClock();
+  const { append, records, db } = blockedRecordSweep();
+  expect(records()).toEqual([1, 4, 2, 3]);
+  for (let i = 0; i < 8; i++) append();
+  expect(records()).toEqual([1, 4, 3]);
+  expect(db.query("SELECT count(*) FROM rows WHERE event='Recap'").values()).toEqual([[1100]]);
+});
+
+test("#1206 an unresolved hold protects every Record until the next sweep wraps", () => {
+  evictionClock();
+  let now = NOW;
+  const { append, records, db } = blockedRecordSweep(undefined, () => now);
+  // An unfinished reservation keeps heldRecords null for the ten-minute cooldown.
+  db.run("INSERT INTO meta(key,value) VALUES('record-holds-v1',?)", [JSON.stringify({ attempt: now })]);
+  const hint = () => db.query("SELECT value FROM meta WHERE key='age-sweep-v1'").get();
+  append();
+  expect(hint()).not.toBeNull();
+  for (let i = 0; i < 10 && hint(); i++) append();
+  expect(hint()).toBeNull();
+  expect(records()).toEqual([1, 4, 2, 3]);
+  now += 600_001;
+  for (let i = 0; i < 8; i++) append();
+  expect(records()).toEqual([1, 4, 3]);
+});
+
+test("#1206 over cap a blocked non-Record head keeps all four trim batches", () => {
+  evictionClock();
+  const { append, records, db } = blockedRecordSweep(0.001);
+  append();
+  expect(records()).toEqual([1, 4, 2, 3]);
+  // IDs 5 through 1028 were the oldest 1024 rows. No hold reservation spent a batch.
+  expect(db.query("SELECT min(id),max(id),count(*) FROM rows WHERE event='Recap'").values()).toEqual([[1029, 1104, 76]]);
+  expect(db.query("SELECT value FROM meta WHERE key='offload-cap-loss'").get()).toEqual({ value: "1024" });
+});
+
 test("#1117 append reaches expired tools behind a retained prefix larger than four pages", () => {
   evictionClock();
   const dir = home();
