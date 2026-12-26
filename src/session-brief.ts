@@ -320,10 +320,12 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           if (seen.has(rowKey)) continue;
           seen.add(rowKey);
           if (source.event === "Record") {
-            if (preparedRecords.length >= 5) { coverage.capture = "partial"; continue; }
             preparedRecords.push({ ...prepare(row), at: source.at, session: source.session });
           } else addSummary(source, row);
         }
+        // An older writer updates only the compatibility cache, so its newer Records follow the selected cache's rows.
+        preparedRecords.sort((a, b) => a.at < b.at ? 1 : a.at > b.at ? -1 : 0);
+        if (preparedRecords.length > 5) { preparedRecords.length = 5; coverage.capture = "partial"; }
       }
     } else try {
       const { openCaptureStoreIfPresent } = await import("./memory/capture-open.ts");

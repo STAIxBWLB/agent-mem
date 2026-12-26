@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
@@ -17,7 +17,7 @@ function fixture() {
   });
   cleanup.push(() => store.close());
   const options = { cwd: f.cwd, base: f.base, project: f.project, maxTokens: 8000, measureOnly: {}, timeRemaining: () => 2000 };
-  return { ...f, append, options,
+  return { ...f, append, options, cache: join(store.dir, "brief-capture-v2.json"),
     prepare: () => buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId }),
   };
 }
@@ -29,8 +29,8 @@ function lines(context: string): { event: string; excerpt: string; paths: string
 const decision = "amem: decision | - | 새결정은 검증 후 보류하고 테스트만 한다";
 const sibling = "a".repeat(16), own = "b".repeat(16);
 const older = "이전작업 자료입니다. ";
-function startup(f: ReturnType<typeof fixture>, budget: number) {
-  f.prepare();
+function startup(f: ReturnType<typeof fixture>, budget: number, prepared = () => {}) {
+  f.prepare(); prepared();
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ briefBytes: budget }));
   const child = f.runFunctional("SessionStart", { source: "startup" }, {}, 2000, "codex");
   expect(child.exitCode, child.stderr.toString()).toBe(0);
@@ -61,6 +61,31 @@ test("#1224 a lower ceiling leaves a fitting decision whole and reports a skippe
   const context = startup(f, 850);
   expect(lines(context).map(row => row.excerpt)).toEqual([decision]);
   expect(context).toContain("capture=partial");
+});
+
+for (const count of [1, 5]) test(`#1224 a newer decision found only in the compatibility cache leads ${count} cached Records`, () => {
+  const f = fixture();
+  f.append(older.repeat(40), "Recap", { paths: [], session: sibling });
+  for (let n = 0; n < count; n++) f.append(`amem: decision | - | 이전결정 ${n}`, "Record", { paths: [], session: own });
+  f.prepare();
+  const selected = readFileSync(f.cache, "utf8");
+  f.append(decision, "Record", { paths: [], session: own });
+  const context = startup(f, 850, () => writeFileSync(f.cache, selected));   // an older writer leaves the selected cache behind
+  expect(lines(context)[0]!.excerpt).toBe(decision);
+});
+
+test("#1224 header growth shortens or drops the summary before the newer decision at every budget", () => {
+  const f = fixture();
+  f.append(older.repeat(40), "Recap", { paths: [], session: sibling });
+  f.append(decision, "Record", { paths: [], session: own });
+  const seen = new Set<string>();
+  for (let budget = 700; budget <= 1200; budget += 20) {
+    const events = lines(startup(f, budget)).map(row => row.event);
+    seen.add(events.join());
+    expect(["", "Record", "Record,Recap"], `${budget} bytes`).toContain(events.join());
+  }
+  expect(seen).toContain("Record");
+  expect(seen).toContain("Record,Recap");
 });
 
 for (const mode of ["same session", "older record", "subagent"] as const) test(`#1224 ${mode} leaves the summary reservation intact`, () => {
