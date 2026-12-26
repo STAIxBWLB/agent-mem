@@ -31,7 +31,7 @@ import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
 import { endLikeSignal, STOP_SIGNALS } from "./sync-cadence.ts";
 import { boundRepoRoot } from "./repo-scope.ts";
-import { aliasedKeys, shardDir, shardKeyHash, shardMachineDir } from "./shard.ts";
+import { aliasedKeys, shardDir, shardKeyHash } from "./shard.ts";
 import { curatedCount, projectTransition, transitionKey, transitionNotice } from "./roots.ts";
 import type { MemoryStore, NoteEntry, View } from "./store.ts";
 import { nextSyncAt, readSyncState, remoteConfigured, syncDue, syncFailingRepeatedly, usableState } from "./sync-cadence.ts";
@@ -498,10 +498,7 @@ function captureSection(settings: ReturnType<typeof doctorSettings>, options: Do
     const walNote = source === "wal_pending"
       ? `wal pending: ingest waits until ${cli === "agy" ? "Antigravity" : "OpenCode"} checkpoints its database`
       : undefined;
-    const backlog = cli === "codex" ? codexBacklog(options.home, options.cwd,
-      local && existsSync(join(shardDir(options.home, options.project), "project.json"))
-        ? join(shardMachineDir(options.home, options.project, local), "ingest")
-        : join(options.home, "ingest-pending", shardKeyHash(options.project)),
+    const backlog = cli === "codex" ? codexBacklog(options.home, options.cwd, options.project, local,
       ingestSettingsFrom(settings.values).maxDepth, env) : undefined;
     clis[cli] = { ...(backlog ? { backlog } : {}), hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
       machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(walNote ? { source: walNote } : {}), ...(hint ? { hint } : {}) };
