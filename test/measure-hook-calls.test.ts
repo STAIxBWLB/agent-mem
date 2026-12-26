@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { measureCalls } from "../scripts/measure-hook-calls.ts";
@@ -8,7 +8,7 @@ const root = resolve(import.meta.dir, "..");
 
 // Force queued and stored captures without a wall-clock race. Each sweep calls miss then hit.
 // Both defer for two sweeps, then complete on different sweeps. Keep the counter outside the cache.
-async function series(mode: "delayed" | "growth" | "stuck", log: Record<string, unknown>[] = []) {
+async function series(mode: "delayed" | "growth" | "stuck" | "exit" | "signal", log: Record<string, unknown>[] = []) {
   const dir = mkdtempSync(join(tmpdir(), "amem-jit-warmup-"));
   try {
     const entry = join(dir, "hook.ts");
@@ -23,9 +23,9 @@ const input = await Bun.stdin.json(), { cwd, hook_event_name: event, prompt } = 
 const base = process.env.AMEM_HOME, counter = join(process.env.HOME, "attempts");
 const attempt = (existsSync(counter) ? readFileSync(counter).length : 0) + 1;
 appendFileSync(counter, ".");
-const warmup = prompt === "call -1";
-const defer = warmup && (process.env.MODE === "stuck" ? attempt % 2 === 0 :
-  process.env.MODE === "delayed" && attempt !== 5 && attempt !== 8);
+const mode = ${JSON.stringify(mode)}, warmup = prompt === "call -1";
+const defer = warmup && (mode === "stuck" ? attempt % 2 === 0 :
+  mode === "delayed" && attempt !== 5 && attempt !== 8);
 if (defer) {
   if (!await stageHookCapture(event, input, { base, cwd })) throw Error("fixture did not queue");
 } else {
@@ -36,10 +36,23 @@ if (defer) {
   finally { store.close(); }
 }
 appendFileSync(join(base, "metrics.jsonl"), JSON.stringify({ kind: "hook", drained: defer ? 0 : 1 }));
-if (process.env.MODE === "growth" && prompt === "call 1") await import("./extra.ts");
+if (["growth", "exit", "signal"].includes(mode) && prompt === "call 1") {
+  await import("./extra.ts");
+  if (mode === "exit") process.exit(1);
+  if (mode === "signal") process.kill(process.pid, "SIGTERM");
+}
 `);
+    if (mode === "exit" || mode === "signal") {
+      // Only the default launch preloads the instrumenter and refuses a failed timed child.
+      // Retain the installed entry's real anchors, running the fixture first.
+      symlinkSync(join(root, "src"), join(dir, "src"), "dir");
+      mkdirSync(join(dir, "bin"));
+      const bin = readFileSync(join(root, "bin/amem.js"), "utf8").replace(/^#!.*\n/, "");
+      writeFileSync(join(dir, "bin/amem.js"), 'await import("../hook.ts"); process.exit(0);\n' + bin);
+      return await measureCalls(dir, 2, ["UserPromptSubmit"], false, undefined, row => log.push(row));
+    }
     return await measureCalls(root, 2, ["UserPromptSubmit"], false,
-      { argv: [process.execPath, "--smol", entry], env: { MODE: mode } }, row => log.push(row));
+      { argv: [process.execPath, "--smol", entry] }, row => log.push(row));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -61,3 +74,15 @@ test("#1213 an unrelated timed import still fails and identifies the call", asyn
   expect(change).toMatchObject({ kind: "cache-change", event: "UserPromptSubmit", cache: "miss", run: 1, outcome: "complete" });
   expect(change.actual as number).toBeGreaterThan(change.expected as number);
 }, 30000);
+
+for (const mode of ["exit", "signal"] as const) {
+  test(`#1213 preloaded JIT reports cache growth before a timed ${mode} failure`, async () => {
+    const log: Record<string, unknown>[] = [];
+    await expect(series(mode, log)).rejects.toThrow("warmup or preload failed");
+    expect(log.filter(row => row.kind === "sample").map(row => row.run)).toEqual([0]);
+    const changes = log.filter(row => row.kind === "cache-change");
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ event: "UserPromptSubmit", cache: "miss", run: 1, outcome: "unfinished" });
+    expect(changes[0]!.actual as number).toBeGreaterThan(changes[0]!.expected as number);
+  }, 30000);
+}

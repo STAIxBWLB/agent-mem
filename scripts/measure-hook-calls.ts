@@ -199,57 +199,61 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   const result = Bun.spawnSync(argv, { cwd: f.cwd, env,
     stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: CALL_BOUND_MS });
   const wallMs = performance.timeOrigin + performance.now() - started;
-  const anchorFailure = readFileSync(failure, "utf8").trim();
-  if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}`);
-  if ((run < 0 || preload) && (result.exitCode !== 0 || result.signalCode)) {
-    throw new Error(`measure-hook-calls ${event} ${cache} warmup or preload failed: ${stderrExcerpt(result.stderr.toString())}`);
-  }
-  const marks = preload ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
-    .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 })) : [];
-  // Snapshot immediately, but report any change with the outcome of this call.
+  // A failed child can also compile a module. Count before any preload or trace error can escape.
   const filesAfter = expectedCacheFiles === undefined ? undefined : transpilerCacheFiles(cacheHome);
-  const sample: CallSample = { event, cache, run, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, signal: result.signalCode ?? null, marks };
-  const hookRow = lastHookRow(f.base);
-  if (launch?.stopDiagnostics) Object.assign(sample, {
-    stdoutBytes: result.stdout.byteLength,
-    stopPhase: fixtureStopPhase(event, result.stdout.toString(), hookRow),
-  });
-  if (hookRow) {
-    sample.metric = comparableMetric(hookRow);
-    sample.reap = reapProof(hookRow);
-    if (typeof hookRow.hookRuntime === "string") sample.hookRuntime = hookRow.hookRuntime;
-    if (typeof hookRow.wallMs === "number") sample.handlerMs = hookRow.wallMs;
-    Object.assign(sample, hookProgress(hookRow), { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
-  }
-  // Read evidence after the clock stops. JIT warmups need the same outcome as timed calls,
-  // even without a diagnostic callback. Queued recovery does not warm the hook's own path.
-  if (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1" || hasJitStart(launch, event)) {
-    sample.descriptor = descriptorFixture(f.base);
-    const after = readHookSpoolStatus(f.base);
-    if (after.complete) sample.spoolAfter = after.active.files + after.reserve.files;
-    const capture = captureRowsInFixture(f.base);
-    sample.captureRowsAfter = capture.rows;
-    if (capture.unreadable.length) sample.captureUnreadable = capture.unreadable;
-    sample.stdout = maskVolatile(result.stdout.toString(), f.root);
-    sample.stderr = maskVolatile(result.stderr.toString(), f.root);
-    if (sample.exit !== 0 || sample.signal !== null) {
-      sample.failure = `exit ${sample.exit} signal ${sample.signal ?? "none"}: ${stderrExcerpt(sample.stderr)}`;
+  const sample: CallSample = { event, cache, run, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, signal: result.signalCode ?? null, marks: [] };
+  try {
+    const anchorFailure = readFileSync(failure, "utf8").trim();
+    if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}`);
+    if ((run < 0 || preload) && (result.exitCode !== 0 || result.signalCode)) {
+      throw new Error(`measure-hook-calls ${event} ${cache} warmup or preload failed: ${stderrExcerpt(result.stderr.toString())}`);
     }
-    // The home is listed before the row read: opening a store could add a file of its own to the listing.
-    sample.home = homePaths(f.base);
-    try {
-      const written = await captureRows(f);
-      sample.rows = written.map(comparableRow).sort();
-      sample.ownRow = ownRowOf(written, event, run);
-    } catch {
-      sample.captureUnreadable ??= ["capture.db"];
+    if (preload) sample.marks = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
+      .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 }));
+    const hookRow = lastHookRow(f.base);
+    if (launch?.stopDiagnostics) Object.assign(sample, {
+      stdoutBytes: result.stdout.byteLength,
+      stopPhase: fixtureStopPhase(event, result.stdout.toString(), hookRow),
+    });
+    if (hookRow) {
+      sample.metric = comparableMetric(hookRow);
+      sample.reap = reapProof(hookRow);
+      if (typeof hookRow.hookRuntime === "string") sample.hookRuntime = hookRow.hookRuntime;
+      if (typeof hookRow.wallMs === "number") sample.handlerMs = hookRow.wallMs;
+      Object.assign(sample, hookProgress(hookRow), { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
     }
-    sample.outcome = timedOutcome(sample);
+    // Read evidence after the clock stops. JIT warmups need the same outcome as timed calls,
+    // even without a diagnostic callback. Queued recovery does not warm the hook's own path.
+    if (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1" || hasJitStart(launch, event)) {
+      sample.descriptor = descriptorFixture(f.base);
+      const after = readHookSpoolStatus(f.base);
+      if (after.complete) sample.spoolAfter = after.active.files + after.reserve.files;
+      const capture = captureRowsInFixture(f.base);
+      sample.captureRowsAfter = capture.rows;
+      if (capture.unreadable.length) sample.captureUnreadable = capture.unreadable;
+      sample.stdout = maskVolatile(result.stdout.toString(), f.root);
+      sample.stderr = maskVolatile(result.stderr.toString(), f.root);
+      if (sample.exit !== 0 || sample.signal !== null) {
+        sample.failure = `exit ${sample.exit} signal ${sample.signal ?? "none"}: ${stderrExcerpt(sample.stderr)}`;
+      }
+      // The home is listed before the row read: opening a store could add a file of its own to the listing.
+      sample.home = homePaths(f.base);
+      try {
+        const written = await captureRows(f);
+        sample.rows = written.map(comparableRow).sort();
+        sample.ownRow = ownRowOf(written, event, run);
+      } catch {
+        sample.captureUnreadable ??= ["capture.db"];
+      }
+      sample.outcome = timedOutcome(sample);
+    }
+  } finally {
+    // Preserve the original failure if observation stopped before a full outcome was available.
+    if (filesAfter !== expectedCacheFiles) {
+      onRow?.({ kind: "cache-change", event, cache, run, outcome: sample.outcome ?? "unfinished", expected: expectedCacheFiles, actual: filesAfter });
+    }
   }
   if (expectedCacheFiles !== undefined && filesAfter !== undefined) {
-    if (filesAfter !== expectedCacheFiles) {
-      onRow?.({ kind: "cache-change", event, cache, run, outcome: sample.outcome, expected: expectedCacheFiles, actual: filesAfter });
-    }
     assertWarmCache(filesAfter, expectedCacheFiles, ` on ${event} ${cache} run ${run} (${sample.outcome})`);
   }
   return sample;
