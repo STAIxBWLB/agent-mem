@@ -88,7 +88,8 @@ function inventoryOnce(home: string, binding: EffectiveRealmBinding, readAnchors
       generation, initialProjectHashes }, { allowEmptyLog, attributeTorn: evidence => attributeTornRealmAppend(home, {
         epochHash, activationHash, homeHash, generation, initialProjectHashes }, evidence) });
     if (!extensions.records.length) return { realms: activated, extensionHead: realmExtensionGenesis(epochHash, activationHash), assertCurrent: extensions.assertCurrent };
-    const token = placementWriterJournalToken(home, epochHash), journal = readPlacementWriterJournalAnchors(home, epochHash);
+    const token = placementWriterJournalToken(home, epochHash);
+    const journal = readPlacementWriterJournalAnchors(home, epochHash, readAnchors === readProfileWriterAnchors ? () => note("changed") : undefined);
     if (journal.epoch.homeHash !== homeHash || journal.activation.seal !== activationHash) return fail();
     const writers = anchorsFor({ epochHash, activationHash, homeHash, generation });
     const writerHeads = [writerInventoryGenesis(epochHash, activationHash), ...writers.commits.map(commit => commit.seal)];
