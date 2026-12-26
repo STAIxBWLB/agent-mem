@@ -1314,6 +1314,13 @@
       ],
       "constructors": []
     },
+    "profileRevision": {
+      "type": "(memoryDir: string, opts?: { project?: string | undefined; user?: boolean | undefined; }) => string",
+      "calls": [
+        "(memoryDir: string, opts?: { project?: string | undefined; user?: boolean | undefined; }): string"
+      ],
+      "constructors": []
+    },
     "BoundProfile": {
       "type": "BoundProfile",
       "calls": [],

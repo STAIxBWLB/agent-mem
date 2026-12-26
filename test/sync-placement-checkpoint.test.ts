@@ -474,3 +474,77 @@ test("a recorded policy hold changes the next decision without a checkpoint", as
   const after = read().at(-1)!, next = after.bundle.chunks.filter(chunk => chunk.kind === "decisions").flatMap(chunk => chunk.items as PlacementPublicationDecision[]).find(row => canonicalJSON(row.key) === canonicalJSON(previous!.key));
   expect(next).toMatchObject({ hold: false, reason: "journal-hold" });
 }, 120_000);
+
+test("#1220 reuse detaches results, checks every member and releases the full proof", async () => {
+  const f = await fixture(); await f.sync(); f.checkpoint();
+  const resolve = () => resolvePlacementWindow(f.base, f.epochHash);
+  releasePlacementStorageCaches();
+  const cold = resolve(), expected = structuredClone(cold);
+  expect(cold.catalog.size).toBeGreaterThan(0);
+  cold.dir = "changed";
+  (cold.catalog as Map<string, unknown>).clear();
+  const warm = resolve();
+  expect(warm).toEqual(expected);
+  warm.archived[0]!.dir = "changed";
+  (warm.catalog as Map<string, unknown>).clear();
+  expect(resolve()).toEqual(expected);
+
+  const file = join(f.epochDir, readdirSync(f.epochDir).find(name => name.startsWith("records-"))!);
+  const original = readFileSync(file), changed = Buffer.from(original);
+  changed[0] = 0;
+  const nativeOpen = fs.openSync;
+  let reads = 0;
+  const spy = spyOn(fs, "openSync").mockImplementation(((path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+    if (String(path).startsWith(expected.checkpointDir) || path === file) reads++;
+    return nativeOpen(path, flags, mode);
+  }) as typeof fs.openSync);
+  try {
+    resolve(); expect(reads).toBe(0);
+    releasePlacementStorageCaches(); resolve(); expect(reads).toBeGreaterThan(0);
+  } finally { spy.mockRestore(); }
+
+  writeFileSync(file, changed);
+  fs.utimesSync(file, 1, 1);
+  expect(code(resolve)).toBe("corrupt");
+  releasePlacementStorageCaches();
+  expect(code(resolve)).toBe("corrupt");
+  writeFileSync(file, original);
+  expect(resolve()).toEqual(expected);
+  const projection = join(expected.dir, expected.manifests[0]!.projection.name);
+  const bytes = readFileSync(projection);
+  writeFileSync(projection, Buffer.alloc(bytes.length));
+  expect(code(resolve)).toBe("corrupt");
+}, 180_000);
+
+test("#1220 warm shard resolution still checks the live journal and frozen history after admission", async () => {
+  const { applyRealmAdmission } = await import("../src/memory/sync-placement-realm-admission.ts");
+  const { profileRevision, resolveShardProfile } = await import("../src/index.ts");
+  const f = await fixture();
+  await f.sync(); f.checkpoint();
+  const opts = { project: f.project };
+  const token = () => profileRevision(f.base, opts);
+  const resolve = () => resolveShardProfile(f.base, opts);
+  const initial = token();
+  await applyRealmAdmission(f.base, "example.test/placement/later", { mode: "apply" });
+  expect(token()).not.toBe(initial);
+  const profile = resolve();
+  expect(resolve()).toEqual(profile);
+  const live = resolvePlacementWindow(f.base, f.epochHash).dir;
+  const before = token();
+  const head = readPlacementJournal(f.base, f.epochHash).headHash, rowHash = sha("warm tail");
+  f.withMutation(io => appendPlacementEvent(f.base, f.epochHash, {
+    kind: "hold", reason: "person-local", sourcePlacement: "synced", requestId: sha("hold"),
+    effectHash: sha("effect"), key: { realm: { scope: "user" }, id: rowHash.slice(0, 32), rowHash },
+  }, head, io));
+  expect(token()).not.toBe(before);
+  expect(resolve()).toEqual(profile);
+  for (const dir of [live, f.epochDir]) {
+    const file = join(dir, readdirSync(dir).find(name => name.startsWith("records-"))!);
+    const bytes = readFileSync(file), prior = token();
+    appendFileSync(file, "invalid\n");
+    expect(token()).not.toBe(prior);
+    expect(resolve).toThrow();
+    writeFileSync(file, bytes);
+    expect(resolve()).toEqual(profile);
+  }
+}, 180_000);
