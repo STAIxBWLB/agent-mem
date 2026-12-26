@@ -64,8 +64,8 @@ function list(dir: string, maximum: number): string[] {
   try { for (;;) { const entry = reader.readSync(); if (!entry) break; if (out.length >= maximum) fail("bound"); out.push(entry.name); } } finally { reader.closeSync(); }
   return out.sort();
 }
-function read(file: string, maximum: number): { bytes: Buffer; stat: BigIntStats } | undefined {
-  const before = state(file); if (!before) return undefined; if (before.size > BigInt(maximum)) fail("bound");
+function read(file: string, maximum: number, proof?: WindowProof): { bytes: Buffer; stat: BigIntStats } | undefined {
+  const before = state(file); proof?.observe(file, before, false); if (!before) return undefined; if (before.size > BigInt(maximum)) fail("bound");
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const opened = fstatSync(fd, { bigint: true }); owned(opened); if (stamp(opened) !== stamp(before)) fail("changed");
@@ -81,8 +81,8 @@ function decode<T>(bytes: Buffer, validate: (value: unknown) => T): T {
   try { value = validate(JSON.parse(text)); } catch { return fail(); }
   if (canonicalJSON(value) + "\n" !== text) fail(); return value;
 }
-function sealedMember(dir: string, expected: CheckpointMember, maximum: number): Buffer {
-  const found = read(join(dir, expected.name), maximum);
+function sealedMember(dir: string, expected: CheckpointMember, maximum: number, proof?: WindowProof): Buffer {
+  const found = read(join(dir, expected.name), maximum, proof);
   if (!found || found.bytes.length !== expected.size || sha(found.bytes) !== expected.sha256) fail(); return found.bytes;
 }
 /**
@@ -90,13 +90,15 @@ function sealedMember(dir: string, expected: CheckpointMember, maximum: number):
  * ponytail: one entry per process; a same-size in-place rewrite inside one timestamp tick is caught only on the next miss.
  */
 let archiveProof: string | undefined;
-function verifyArchive(archived: readonly ArchivedPlacementWindow[]): string {
+function verifyArchive(archived: readonly ArchivedPlacementWindow[], proof: WindowProof): void {
   const stamps: unknown[] = []; let members = 0, bytes = 0;
   for (const window of archived) {
+    proof.observe(window.dir, state(window.dir, true) ?? fail("changed"), true);
     const names = list(window.dir, 4097);
     if (canonicalJSON(names) !== canonicalJSON(window.members.map(member => member.name))) fail();
     for (const member of window.members) {
       const s = state(join(window.dir, member.name)); if (!s || s.size !== BigInt(member.size)) fail();
+      proof.observe(join(window.dir, member.name), s, false);
       stamps.push([window.window, member.name, member.sha256, stamp(s)]); members++; bytes += member.size;
     }
   }
@@ -106,31 +108,68 @@ function verifyArchive(archived: readonly ArchivedPlacementWindow[]): string {
     for (const window of archived) for (const member of window.members) sealedMember(window.dir, member, MEMBER_MAX_BYTES);
     archiveProof = key;
   }
-  return sha(Buffer.from(key));
 }
-export function releasePlacementCheckpointCaches(): void { archiveProof = undefined; }
 
-/** Resolve the live window of one epoch and verify every frozen window, manifest, catalog page and projection snapshot. */
+// One private snapshot. Directory stamps cover additions and removals, never
+// edits to children. Keep every member stamp, including live-window evidence.
+class WindowProof {
+  private readonly paths = new Map<string, { directory: boolean; value?: string }>();
+  observe(file: string, stat: BigIntStats | undefined, directory: boolean) {
+    const value = stat && stamp(stat), prior = this.paths.get(file);
+    if (prior && prior.value !== value) fail("changed");
+    this.paths.set(file, { directory, value });
+  }
+  current(): boolean {
+    for (const [file, { directory, value }] of this.paths) {
+      const stat = state(file, directory);
+      if ((stat && stamp(stat)) !== value) return false;
+    }
+    return true;
+  }
+}
+let verified: { window: ResolvedPlacementWindow; proof: WindowProof } | undefined;
+export function releasePlacementCheckpointCaches(): void { archiveProof = undefined; verified = undefined; }
+
+/** The live journal is read separately. Only reuse verified, committed checkpoint evidence. */
 export function resolvePlacementWindow(homeInput: string, epochHash: string): ResolvedPlacementWindow {
+  const previous = verified;
+  verified = undefined;
   if (typeof epochHash !== "string" || !hex(epochHash)) fail("invalid");
-  const home = realPath(homeInput); const homeStat = state(home, true); if (!homeStat) fail("changed");
+  const home = realPath(homeInput); if (!state(home, true)) fail("changed");
+  if (previous && previous.window.home === home && previous.window.epochHash === epochHash &&
+      previous.proof.current() && placementWindowToken(home, epochHash) === previous.window.token) {
+    verified = previous;
+    return structuredClone(previous.window);
+  }
+  const proof = new WindowProof();
+  const window = verifyWindow(home, epochHash, proof);
+  if (window.window && !window.pending) {
+    if (!proof.current()) fail("changed");
+    verified = { window: structuredClone(window), proof };
+  }
+  return window;
+}
+
+function verifyWindow(home: string, epochHash: string, proof: WindowProof): ResolvedPlacementWindow {
   const epochDir = join(home, "sync-placement", "epochs", epochHash), root = join(home, PLACEMENT_CHECKPOINT_DIR), checkpointDir = join(root, epochHash);
   const windowsDir = join(checkpointDir, PLACEMENT_CHECKPOINT_WINDOWS), empty = sha(Buffer.alloc(0));
   const base = { home, epochHash, epochDir, checkpointDir, window: 0, dir: epochDir, parents: [home, join(home, "sync-placement"), join(home, "sync-placement", "epochs")],
     archived: [], manifests: [], commits: [], catalog: new Map(), pending: false, logBytes: 0, logHash: empty };
   const rootStat = state(root, true);
   if (!rootStat) return { ...base, token: placementWindowToken(home, epochHash) };
+  proof.observe(root, rootStat, true);
   for (const name of list(root, 4096)) if (!hex(name)) fail();
   const dirStat = state(checkpointDir, true);
   if (!dirStat) return { ...base, token: placementWindowToken(home, epochHash) };
+  proof.observe(checkpointDir, dirStat, true);
   for (const name of list(checkpointDir, 4)) if (![PLACEMENT_CHECKPOINT_COMMITS, PLACEMENT_CHECKPOINT_INTENT, PLACEMENT_CHECKPOINT_WINDOWS].includes(name)) fail();
   // The intent: complete canonical bytes are a validated plan; a torn file is a pending checkpoint with no owned staging yet.
-  const intentFile = read(join(checkpointDir, PLACEMENT_CHECKPOINT_INTENT), PLACEMENT_CHECKPOINT_INTENT_MAX_BYTES);
+  const intentFile = read(join(checkpointDir, PLACEMENT_CHECKPOINT_INTENT), PLACEMENT_CHECKPOINT_INTENT_MAX_BYTES, proof);
   let intent: CheckpointIntent | undefined;
   if (intentFile && intentFile.bytes.length && intentFile.bytes.at(-1) === 10) intent = decode(intentFile.bytes, validateCheckpointIntent);
   if (intent && intent.epochHash !== epochHash) fail();
   // The commit log: only complete lines are authority. A torn tail without an intent is corruption, never a commit.
-  const logFile = read(join(checkpointDir, PLACEMENT_CHECKPOINT_COMMITS), PLACEMENT_CHECKPOINT_COMMITS_MAX_BYTES), log = logFile?.bytes ?? Buffer.alloc(0);
+  const logFile = read(join(checkpointDir, PLACEMENT_CHECKPOINT_COMMITS), PLACEMENT_CHECKPOINT_COMMITS_MAX_BYTES, proof), log = logFile?.bytes ?? Buffer.alloc(0);
   const complete = log.lastIndexOf(10) + 1, torn = complete !== log.length;
   if (torn && !intentFile) fail("pending");
   if (logFile && !log.length && !intentFile) fail("pending");
@@ -142,7 +181,9 @@ export function resolvePlacementWindow(homeInput: string, epochHash: string): Re
     commits.push(commit); head = commit.seal;
   }
   if (intent && (intent.window < commits.length || intent.window > commits.length + 1)) fail();
-  const windows = state(windowsDir, true) ? list(windowsDir, PLACEMENT_CHECKPOINT_LIMIT + 1) : [];
+  const windowsStat = state(windowsDir, true);
+  proof.observe(windowsDir, windowsStat, true);
+  const windows = windowsStat ? list(windowsDir, PLACEMENT_CHECKPOINT_LIMIT + 1) : [];
   const expected = commits.map(commit => checkpointWindowName(commit.window));
   if (intent && intent.window === commits.length + 1 && windows.length === expected.length + 1) expected.push(checkpointWindowName(intent.window));
   if (canonicalJSON(windows) !== canonicalJSON(expected) || (commits.length && !state(windowsDir, true))) fail();
@@ -150,8 +191,8 @@ export function resolvePlacementWindow(homeInput: string, epochHash: string): Re
   const manifests: CheckpointManifest[] = [], archived: ArchivedPlacementWindow[] = [], catalog = new Map<string, CatalogedPublication>();
   let projection: CheckpointProjectionDigest | undefined;
   for (const commit of commits) {
-    const dir = join(windowsDir, checkpointWindowName(commit.window)); state(dir, true) ?? fail();
-    const bytes = read(join(dir, PLACEMENT_CHECKPOINT_MANIFEST), PLACEMENT_CHECKPOINT_MANIFEST_MAX_BYTES)?.bytes ?? fail();
+    const dir = join(windowsDir, checkpointWindowName(commit.window)); proof.observe(dir, state(dir, true) ?? fail(), true);
+    const bytes = read(join(dir, PLACEMENT_CHECKPOINT_MANIFEST), PLACEMENT_CHECKPOINT_MANIFEST_MAX_BYTES, proof)?.bytes ?? fail();
     const manifest = decode(bytes, validateCheckpointManifest), previous = manifests.at(-1);
     if (manifest.seal !== commit.manifestHash || manifest.epochHash !== epochHash || manifest.window !== commit.window
       || manifest.previousManifestHash !== (previous?.seal ?? null)) fail();
@@ -167,7 +208,7 @@ export function resolvePlacementWindow(homeInput: string, epochHash: string): Re
     }
     let cataloged = 0;
     for (const [index, page] of manifest.catalog.entries()) {
-      const value = decode(sealedMember(dir, page, PLACEMENT_CHECKPOINT_PAGE_MAX_BYTES), validateCheckpointCatalogPage);
+      const value = decode(sealedMember(dir, page, PLACEMENT_CHECKPOINT_PAGE_MAX_BYTES, proof), validateCheckpointCatalogPage);
       if (value.epochHash !== epochHash || value.window !== commit.window || value.page !== index) fail();
       for (const entry of value.entries) {
         const held = publications.get(entry.attemptHash);
@@ -176,19 +217,19 @@ export function resolvePlacementWindow(homeInput: string, epochHash: string): Re
       }
     }
     if (cataloged !== publications.size) fail();
-    projection = decode(sealedMember(dir, manifest.projection, PLACEMENT_CHECKPOINT_PAGE_MAX_BYTES), validateCheckpointProjection);
+    projection = decode(sealedMember(dir, manifest.projection, PLACEMENT_CHECKPOINT_PAGE_MAX_BYTES, proof), validateCheckpointProjection);
     if (projection.epochHash !== epochHash || projection.window !== commit.window || canonicalJSON(projection.journal) !== canonicalJSON({ sequence: manifest.journal.sequence, headHash: manifest.journal.headHash })) fail();
     // The commit line binds the window's (W, 1) writer revision and the first line of its writer commit log; a substituted
     // internally valid pair would otherwise pass the local chain check from the window genesis.
     const genesis = checkpointWriterGenesis(epochHash, manifest.activationHash, manifest.seal, manifest.writer.headHash);
-    const revision = decode(read(join(dir, writerRevisionFile(1)), WRITER_REVISION_MAX_BYTES)?.bytes ?? fail(), value => validateWriterRevision(value, genesis));
-    const writerLog = read(join(dir, WRITER_COMMIT_LOG), WRITER_COMMIT_MAX_BYTES)?.bytes ?? fail(), first = writerLog.indexOf(10);
+    const revision = decode(read(join(dir, writerRevisionFile(1)), WRITER_REVISION_MAX_BYTES, proof)?.bytes ?? fail(), value => validateWriterRevision(value, genesis));
+    const writerLog = read(join(dir, WRITER_COMMIT_LOG), WRITER_COMMIT_MAX_BYTES, proof)?.bytes ?? fail(), first = writerLog.indexOf(10);
     if (first < 0) fail();
     const writerCommit = decode(writerLog.subarray(0, first + 1), validateWriterCommit);
     if (revision.seal !== commit.writerRevisionHash || writerCommit.seal !== commit.writerCommitHash) fail();
     manifests.push(manifest);
   }
-  if (archived.length) verifyArchive(archived);
+  if (archived.length) verifyArchive(archived, proof);
   const window = commits.length, dir = window ? join(windowsDir, checkpointWindowName(window)) : epochDir;
   const token = placementWindowToken(home, epochHash);
   if (logFile && !token.includes(stamp(logFile.stat)) || intentFile && !token.includes(stamp(intentFile.stat))) fail("changed");
@@ -198,7 +239,7 @@ export function resolvePlacementWindow(homeInput: string, epochHash: string): Re
 }
 /**
  * Cheap identity of the checkpoint state: directory identities, commit log and intent stamps. Archived window contents are
- * immutable and content-verified by every `resolvePlacementWindow`; this token detects a checkpoint that starts, commits or
+ * verified separately by `resolvePlacementWindow`; this token detects a checkpoint that starts, commits or
  * is abandoned between two reads of the same operation.
  */
 export function placementWindowToken(home: string, epochHash: string): string {
