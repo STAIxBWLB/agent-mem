@@ -533,8 +533,9 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
     items: [{ task: "p3-work-marker", fields: { status: "doing" } }] } });
   const full = instruction + coverage + "\n" + work;
   const partial = header + "unavailable curated=complete capture=complete. work: deadline exhausted; use amem_work_state_read.";
+  const cache = ["hook-project", "hook-project/<hex64>.json"], everyPath = [...cache, "roots.jsonl"];
   const call = (arm: "compiled" | "jit", form: "full" | "empty" | "partial" = "full"): Parameters<typeof compareManagedHost>[1] => ({
-    view: { stdout: form === "empty" ? "" : output(form === "full" ? full : partial), stderr: "", exit: 0, signal: null, spool: 0, rows: [seed], paths: [] },
+    view: { stdout: form === "empty" ? "" : output(form === "full" ? full : partial), stderr: "", exit: 0, signal: null, spool: 0, rows: [seed], paths: cache },
     wallMs: 130, saved: false,
     metric: gemini ? {} : { hookRuntime: arm === "compiled" ? "parent" : undefined, rssMB: 40, wallMs: 120,
       ...(form === "empty" ? { sessionStartOmission: "deadline" } : {}) },
@@ -562,30 +563,79 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
     } finally { logs.mockRestore(); }
   });
 
+  test(`#1232 ${name} ${event} ${gemini ? "never excuses" : "repeats once"} a recorded project cache skip`, async () => {
+    const withPaths = (row: ReturnType<typeof call>, ...paths: string[]) => ({ ...row, view: { ...row.view, paths } });
+    const good = (arm: "compiled" | "jit") => withPaths(call(arm), ...everyPath);
+    const skipped = (arm: "compiled" | "jit") => {
+      const row = call(arm);
+      return { ...row, view: { ...row.view, paths: ["hook-project", "roots.jsonl"] }, metric: { ...row.metric, projectCacheSkip: "deadline" } };
+    };
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      expect(await compareManagedHost(name, good("compiled"), good("jit"), noRetry, [])).toBe("compared");
+      for (const arm of ["compiled", "jit"] as const) {
+        const pair = (row: ReturnType<typeof good>) => arm === "compiled" ? [row, good("jit")] as const : [good("compiled"), row] as const;
+        if (gemini) { expect(await compareManagedHost(name, ...pair(skipped(arm)), noRetry, [])).toBe("failed"); continue; }
+        const calls: string[] = [];
+        expect(await compareManagedHost(name, ...pair(skipped(arm)), async side => { calls.push(side); return good(side); }, [])).toBe("compared");
+        expect(calls).toEqual([arm]);
+        // A second skip is a failure, never an uncompared host.
+        expect(await compareManagedHost(name, ...pair(skipped(arm)), async side => skipped(side), [])).toBe("failed");
+        const silent = skipped(arm);
+        expect(await compareManagedHost(name, ...pair({ ...silent, metric: { ...silent.metric, projectCacheSkip: undefined } }) as ReturnType<typeof pair>, noRetry, [])).toBe("failed");
+      }
+      if (!gemini) for (const [first, next] of [[skipped("jit"), call("jit", "empty")], [call("jit", "empty"), skipped("jit")]] as const)
+        expect(await compareManagedHost(name, good("compiled"), first, async () => next, [])).toBe("failed");
+      if (!gemini) expect(await compareManagedHost(name, skipped("compiled"), skipped("jit"), async side => skipped(side), [])).toBe("failed");
+      // Equal inventories without the file or a reason fail, before and after a repeat.
+      const uncached = (arm: "compiled" | "jit") => withPaths(call(arm), "hook-project", "roots.jsonl");
+      expect(await compareManagedHost(name, uncached("compiled"), uncached("jit"), noRetry, [])).toBe("failed");
+      if (!gemini) {
+        expect(await compareManagedHost(name, skipped("compiled"), skipped("jit"), async side => uncached(side), [])).toBe("failed");
+        for (const arm of ["compiled", "jit"] as const) for (const paths of [["hook-project"], ["hook-project", "roots.jsonl", "unexpected"]]) {
+          const first = withPaths(skipped(arm), ...paths);
+          const [compiled, jit] = arm === "compiled" ? [first, good("jit")] : [good("compiled"), first];
+          expect(await compareManagedHost(name, compiled, jit, async side => good(side), [])).toBe("failed");
+          expect(JSON.parse(logs.mock.calls.at(-1)![0]).uncached)
+            .toEqual([`${arm} call skipped its project cache and its repeat changed paths; see the session-start-replacement event for arm ${arm}`]);
+        }
+        // A repeat that still skips its cache never leaves a host uncompared, whatever it printed.
+        for (const form of ["empty", "partial"] as const) {
+          const omitted = call("jit", form), omittedSkip = { ...omitted, metric: { ...omitted.metric, projectCacheSkip: "deadline" } };
+          expect(await compareManagedHost(name, good("compiled"), omitted, async () => omittedSkip, [])).toBe("failed");
+          expect(await compareManagedHost(name, good("compiled"), omittedSkip, async () => omitted, [])).toBe("not-compared");
+        }
+      }
+    } finally { logs.mockRestore(); }
+  });
+
   test(`#1209 ${name} ${event} checks both deadline path inventories and logs only allowed compiled additions`, async () => {
-    const candidate = call("compiled"), first = call("jit", "empty"), second = call("jit", "partial");
-    const withPaths = (row: typeof candidate, ...paths: string[]) => ({ ...row, view: { ...row.view, paths } });
+    const withPaths = (row: ReturnType<typeof call>, ...paths: string[]) => ({ ...row, view: { ...row.view, paths } });
+    const candidate = withPaths(call("compiled"), ...everyPath);
+    const first = withPaths(call("jit", "empty"), ...everyPath), second = withPaths(call("jit", "partial"), ...everyPath);
     const notices: string[] = [];
     const logs = spyOn(console, "log").mockImplementation(() => {});
     try {
-      for (const path of ["hook-project", "hook-project/<hex64>.json", "roots.jsonl"]) {
-        const compiled = withPaths(candidate, path);
-        expect(await compareManagedHost(name, compiled, first, async () => second, notices)).toBe("not-compared");
-        expect(await compareManagedHost(name, compiled, call("jit"), noRetry)).toBe("failed");
-        expect(await compareManagedHost(name, compiled, first, async () => call("jit"))).toBe("failed");
-        expect(await compareManagedHost(name, candidate, withPaths(first, path), async () => second)).toBe("failed");
-        expect(await compareManagedHost(name, candidate, first, async () => withPaths(second, path))).toBe("failed");
+      for (const path of everyPath) {
+        const without = (row: typeof candidate) => withPaths(row, ...everyPath.filter(other => other !== path));
+        expect(await compareManagedHost(name, candidate, without(first), async () => without(second), notices)).toBe("not-compared");
+        expect(await compareManagedHost(name, candidate, without(call("jit")), noRetry)).toBe("failed");
+        expect(await compareManagedHost(name, candidate, without(first), async () => without(call("jit")))).toBe("failed");
+        expect(await compareManagedHost(name, without(candidate), first, async () => without(second))).toBe("failed");
+        expect(await compareManagedHost(name, without(candidate), without(first), async () => second)).toBe("failed");
       }
       const skipped = logs.mock.calls.map(([line]) => JSON.parse(line)).filter(row => row.compared === false);
       expect(skipped).toHaveLength(3);
       expect(skipped[1].pathDeltas.map((delta: { compiledOnly: { paths: string[] } }) => delta.compiledOnly.paths))
         .toEqual([["hook-project/<hex64>.json"], ["hook-project/<hex64>.json"]]);
       expect(notices).toHaveLength(3);
+      // A deadline can precede every cache write.
+      expect(await compareManagedHost(name, candidate, withPaths(first), async () => withPaths(second), [])).toBe("not-compared");
       // An unrecognized path is redacted in diagnostics but still blocks the verdict.
-      const wrong = withPaths(candidate, "unexpected");
+      const wrong = withPaths(candidate, ...everyPath, "unexpected");
       expect(await compareManagedHost(name, wrong, first, async () => second)).toBe("failed");
-      expect(await compareManagedHost(name, wrong, withPaths(first, "unexpected"), async () => second)).toBe("failed");
-      expect(await compareManagedHost(name, wrong, first, async () => withPaths(second, "unexpected"))).toBe("failed");
+      expect(await compareManagedHost(name, wrong, withPaths(first, ...everyPath, "unexpected"), async () => second)).toBe("failed");
+      expect(await compareManagedHost(name, wrong, first, async () => withPaths(second, ...everyPath, "unexpected"))).toBe("failed");
       expect(await compareManagedHost(name, call("compiled", "empty"), first,
         async arm => arm === "compiled" ? wrong : second)).toBe("failed");
     } finally { logs.mockRestore(); }
@@ -593,7 +643,7 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
 
   test(`#1209 ${name} ${event} preserves masked path counts across both JIT deadlines`, async () => {
     const repeated = (row: Parameters<typeof compareManagedHost>[1], path: string, n: number) =>
-      ({ ...row, view: { ...row.view, paths: Array<string>(n).fill(path) } });
+      ({ ...row, view: { ...row.view, paths: [...cache, ...Array<string>(n).fill(path)] } });
     const logs = spyOn(console, "log").mockImplementation(() => {});
     try {
       for (const path of ["projects/<hex16>", "hook-project/<hex64>.json", "private-fixture-name"]) {

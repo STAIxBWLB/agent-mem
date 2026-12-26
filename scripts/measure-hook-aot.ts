@@ -434,6 +434,11 @@ export function omissionDiagnostic(event: string, metric: Metric | undefined, st
   return {};
 }
 
+/** #1232: only the exact recorded reason counts. A missing cache file alone proves nothing. */
+export function cacheSkipDiagnostic(event: string, metric: Metric | undefined): { projectCacheSkip?: "deadline" } {
+  return event === "SessionStart" && metric?.projectCacheSkip === "deadline" ? { projectCacheSkip: "deadline" } : {};
+}
+
 // CaptureStore also throws plain errors without a code. Never emit messages or arbitrary codes.
 export function snapshotReadError(error: unknown) {
   const code = (error as { code?: unknown } | null)?.code;
@@ -452,7 +457,7 @@ export function snapshotReadError(error: unknown) {
   }
 }
 
-export interface CallResult { snapshotReadError?: ReturnType<typeof snapshotReadError>; sessionStartOmission?: Omission; reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; stopPhase?: HookStopPhase | null; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+export interface CallResult { snapshotReadError?: ReturnType<typeof snapshotReadError>; sessionStartOmission?: Omission; projectCacheSkip?: "deadline"; reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; stopPhase?: HookStopPhase | null; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
 export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
@@ -478,6 +483,7 @@ export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run:
     arm: arm.name, event, run, exit: result.exitCode, signal: signalName(result.signalCode), wallMs, rssMB: typeof metric?.rssMB === "number" ? Math.round(metric.rssMB * 10) / 10 : undefined,
     hookRuntime: typeof metric?.hookRuntime === "string" ? metric.hookRuntime : undefined,
     ...omissionDiagnostic(event, metric, result.stdout.byteLength),
+    ...cacheSkipDiagnostic(event, metric),
     ...hookProgress(metric),
     handlerMs: typeof metric?.wallMs === "number" ? metric.wallMs : undefined,
     stdoutBytes: result.stdout.byteLength, ...(arm.stopDiagnostics ? { stopPhase: fixtureStopPhase(event, result.stdout.toString(), metric) } : {}), home: homeFiles, descriptor: descriptorFixture(f.base), rows: written.map(comparableRow).sort(), ownRow,

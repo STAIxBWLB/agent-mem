@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { styleText } from "node:util";
 import { buildCaptureBriefCache, recapDisplayExcerpt } from "../src/brief-capture.ts";
@@ -371,5 +371,33 @@ if (r.output) console.log(JSON.stringify(r.output));`);
     ]) expect(check("deadline", replace(anchor, anchor + " deadline = 0;"))).toBeUndefined();
     expect(check("unavailable", replace("if (hookCaptureScope(cwd, base) !== scope) { decision.skip", 'if ("changed-scope" !== scope) { decision.skip'))).toBeUndefined();
     if (entry === "runHook") expect(check("policy", replace("await publicBefore(policy, { context: result.context }, deadline)", "false"))).toBeUndefined();
+  } finally { f.close(); }
+}, 20000);
+
+test("#1232 SessionStart records a skipped project cache and prints the same brief", async () => {
+  const f = hookFixture();
+  try {
+    await f.seed();
+    const hooks = resolve(import.meta.dir, "../src/hooks.ts"), source = readFileSync(hooks, "utf8"), cache = join(f.base, "hook-project");
+    const anchor = "timeRemaining: nativeRemaining, publishCache:";
+    expect(source.split(anchor)).toHaveLength(2);
+    // Time runs out only when publication creates the cache directory.
+    const late = `timeRemaining: () => process.getBuiltinModule("node:fs").existsSync(${JSON.stringify(cache)}) ? 5 : nativeRemaining(), publishCache:`;
+    writeFileSync(join(f.root, "cache-probe.ts"), `Bun.plugin({ name: "cache-probe", setup(b) {
+      b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, late))} }));
+    } });`);
+    const start = (env: NodeJS.ProcessEnv = {}) => {
+      const result = f.runFunctional("SessionStart", { source: "startup" }, env);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      const metric = readMetrics(f.base).filter(row => row.kind === "hook" && row.wallMs !== undefined).at(-1)!;
+      return { metric, cached: readdirSync(cache).length, context: JSON.parse(result.stdout.toString()).hookSpecificOutput.additionalContext };
+    };
+    const skipped = start({ BUN_OPTIONS: "--preload=../cache-probe.ts" }), normal = start();
+    expect(skipped.metric).toHaveProperty("projectCacheSkip", "deadline");
+    expect(skipped.metric).not.toHaveProperty("sessionStartOmission");
+    expect(skipped.cached).toBe(0);
+    expect(normal.metric).not.toHaveProperty("projectCacheSkip");
+    expect(normal.cached).toBe(1);
+    expect(skipped.context).toBe(normal.context);
   } finally { f.close(); }
 }, 20000);

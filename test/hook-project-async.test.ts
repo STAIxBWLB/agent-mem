@@ -85,6 +85,24 @@ test("a scope change after an async native read refuses identity and publishes n
 });
 
 
+test("#1232 SessionStart identity forwards a cache skip without changing the project", async () => {
+  const f = hookFixture(), home = process.env.HOME;
+  try {
+    process.env.HOME = f.env.HOME;
+    const options = binding(f.cwd, f.base), dir = join(f.base, "hook-project"), usage = { rssKB: 0, rawRssKB: 0 };
+    let skips = 0, late = false;
+    // Time runs out only when publication creates the cache directory.
+    const timeRemaining = () => { late ||= existsSync(dir); return late ? 5 : options.timeRemaining(); };
+    const skipped = await resolveSessionProject({ ...options, timeRemaining, publishCache: true, onCacheSkip: () => { skips++; } }, usage);
+    expect(skips).toBe(1);
+    expect(readdirSync(dir)).toEqual([]);
+    const cached = await resolveSessionProject({ ...options, publishCache: true, onCacheSkip: () => { skips++; } }, usage);
+    expect(cached).toEqual(skipped);
+    expect(skips).toBe(1);
+    expect(readdirSync(dir)).toHaveLength(1);
+  } finally { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; f.close(); }
+});
+
 test("a suspended identity completion fence cannot publish even an otherwise valid native key", () => {
   const f = hookFixture(), home = process.env.HOME;
   try {
