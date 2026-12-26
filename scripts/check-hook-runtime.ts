@@ -9,6 +9,7 @@ import { captureBriefNeedsRefresh } from "../src/brief-cache.ts";
 import { drainHookCaptures, readHookSpoolStatus } from "../src/hook-spool.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { QUALIFICATION_EXIT_LIMIT_MS } from "../src/setup-hook-runtime.ts";
 import { resolveHookRuntime, supportedRuntime } from "../src/hook-runtime.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
 import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
@@ -635,12 +636,37 @@ function install(lab: string): string {
   return root;
 }
 
+// Forward only the fixed fixture fields, never arbitrary setup stderr.
+export function qualificationLog(stderr: string) {
+  return stderr.split("\n").flatMap(line => {
+    try {
+      const { kind, attempt, fixture, pid, exit, observedAfterHookReturnMs, limitMs, capture } = JSON.parse(line);
+      if (kind !== "qualification-worker" || ![1, 2].includes(attempt) || !["seeded", "fresh"].includes(fixture) ||
+          !(pid === null || Number.isSafeInteger(pid) && pid > 0 && pid <= 2147483647) ||
+          !["exited", "not-exited", "unknown"].includes(exit) || pid === null && exit !== "unknown" || limitMs !== QUALIFICATION_EXIT_LIMIT_MS ||
+          !["stored", "pending", "missing", "unknown"].includes(capture)) return [];
+      if (exit === "exited" ? !Number.isSafeInteger(observedAfterHookReturnMs) || observedAfterHookReturnMs < 0 ||
+          observedAfterHookReturnMs > limitMs : observedAfterHookReturnMs !== null) return [];
+      return [{ attempt, fixture, pid, exit, observedAfterHookReturnMs, limitMs, capture }];
+    } catch { return []; }
+  });
+}
+
+// Keep the isolated setup error, excluding even malformed diagnostic lines
+// before truncation so they cannot leak fields or crowd out the error.
+export function setupFailureDetail(stderr: string): string {
+  return stderr.split("\n").filter(line => !line.includes("qualification-worker")).join("\n").slice(0, 400);
+}
+
 function setup(root: string, home: string, flag?: string): string {
   const child = Bun.spawnSync([...command(root), "setup", "hook-runtime", ...(flag ? [flag] : []), "--json"], {
-    cwd: home, env: { HOME: home, AMEM_HOME: join(home, "memory"), PATH: process.env.PATH, TMPDIR: tmpdir(), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+    cwd: home, env: { HOME: home, AMEM_HOME: join(home, "memory"), PATH: process.env.PATH, TMPDIR: tmpdir(), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+      ...(flag === "--apply" ? { AMEM_QUALIFICATION_DIAGNOSTIC: "1" } : {}) },
     stdin: "ignore", stderr: "pipe", stdout: "pipe", timeout: 140_000,
   });
-  strictEqual(child.exitCode, 0, "setup hook-runtime failed: " + child.stderr.toString().slice(0, 400));
+  const stderr = child.stderr.toString();
+  for (const row of qualificationLog(stderr)) log("qualification-worker", row);
+  strictEqual(child.exitCode, 0, "setup hook-runtime failed: " + setupFailureDetail(stderr));
   const { hookRuntime: result, hookRuntimeStatus } = JSON.parse(child.stdout.toString());
   log("setup", { action: flag ?? "preview", result, hookRuntimeStatus });
   return hookRuntimeStatus;

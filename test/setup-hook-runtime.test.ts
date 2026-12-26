@@ -16,7 +16,7 @@ import { briefHeader } from "../src/brief-result.ts";
 import { RECORD_INSTRUCTION } from "../src/hook-record.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
-import { hostCallDiagnostics, seededDifference, seededSessionStart, sessionStartCell, verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
+import { hostCallDiagnostics, qualificationLog, seededDifference, seededSessionStart, sessionStartCell, verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
 import { cacheSkipDiagnostic, comparableRow, omissionDiagnostic, runArm, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 const homes: string[] = [];
@@ -619,6 +619,8 @@ const qualificationCases = [
   ["extra pending", "unavailable", "spool could not be verified"],
   ["wrong runtime", "unavailable", "Qualification (fresh): wrong runtime."],
   ["abandoned", "unavailable", "Qualification (fresh): abandoned worker. " + RETRY_REFUSED],
+  ["abandoned diagnostic", "unavailable", "Qualification (fresh): abandoned worker. " + RETRY_REFUSED],
+  ["abandoned pending", "unavailable", "Qualification (fresh): abandoned worker. " + RETRY_REFUSED],
   ["abandoned once", "active", "Verified and activated the compiled hook. " + RETRY_PASSED],
   ["drop", "unavailable", "Qualification (fresh): capture drop."],
   ["nonzero", "unavailable", "did not exit cleanly"],
@@ -626,6 +628,7 @@ const qualificationCases = [
   ["crash", "unavailable", "did not exit cleanly"],
 ] as const;
 for (const [outcome, status, message] of qualificationCases) native(`#1076 qualify a fresh capture with outcome ${outcome}`, () => {
+  const diagnostic = outcome === "abandoned diagnostic" || outcome === "abandoned pending";
   const f = fixture(realPath(join(import.meta.dir, "..")));
   unlinkSync(f.active);
   unlinkSync(f.file);
@@ -651,18 +654,19 @@ Bun.spawnSync = (args, opts) => {
     appendFileSync(${JSON.stringify(evidence)}, seeded ? "seed" : "fresh");
     const once = ${JSON.stringify(outcome === "abandoned once")}, again = readFileSync(${JSON.stringify(evidence)}, "utf8") === "seedfreshseedfresh";
     const scenario = seeded || once && again ? "immediate" : once ? "abandoned" : ${JSON.stringify(outcome)};
+    if (opts.env.AMEM_REAP_DIAGNOSTIC !== ${diagnostic ? '"1"' : 'undefined'}) throw Error("unexpected diagnostic switch");
     const empty = Buffer.alloc(0);
     if (scenario === "nonzero" || scenario === "crash" || scenario === "output")
       return {exitCode:scenario === "nonzero" ? 1 : 0, signalCode:scenario === "crash" ? "SIGKILL" : null,
         stdout:scenario === "output" ? Buffer.from("fixture output") : empty, stderr:empty};
     if (scenario === "missing metric") return {exitCode:0, stdout:empty, stderr:empty};
     mkdirSync(base, { recursive: true });
-    if (scenario === "queued" || scenario === "extra pending") {
-      for (let i = 0; i < (scenario === "queued" ? 1 : 2); i++) {
+    if (scenario === "queued" || scenario === "extra pending" || scenario === "abandoned pending") {
+      for (let i = 0; i < (scenario === "extra pending" ? 2 : 1); i++) {
         const queued = spawn([process.execPath, ${JSON.stringify(queue)}], opts);
         if (queued.exitCode !== 0) throw new Error(queued.stderr.toString());
       }
-    } else if (scenario === "immediate" || scenario === "duplicate") {
+    } else if (scenario === "immediate" || scenario === "duplicate" || scenario === "abandoned diagnostic" && !again) {
       const project = memoryProjectKey(cwd, { repositoryIsolation: true });
       const store = new CaptureStore({ memoryDir:base, project, cwd });
       try {
@@ -671,7 +675,9 @@ Bun.spawnSync = (args, opts) => {
       } finally { store.close(); }
     }
     writeFileSync(join(base, "metrics.jsonl"), scenario === "invalid metric" ? "private-fixture-input" : JSON.stringify({hookRuntime:scenario === "wrong runtime" ? "private-fixture-input" : ["parent", "fallback"].includes(scenario) ? scenario : "pair",
-      ...(scenario === "abandoned" ? {abandonedChildren:1} : {}), ...(scenario === "drop" ? {captureDrops:1} : {})}));
+      ...(scenario.startsWith("abandoned") ? {abandonedChildren:1, workerReapEvidence:[{
+        pid: 2100000000 + Number(again), groupKill: true, signature: again ? undefined : "d".repeat(64), private: "private-fixture-input"
+      }]} : {}), ...(scenario === "drop" ? {captureDrops:1} : {})}));
   } else if (Array.isArray(args) && args.includes("--eval")) {
     if (!existsSync(${JSON.stringify(join(f.dir, "setup.lock"))})) throw new Error("recovery ran outside the setup lock");
     appendFileSync(${JSON.stringify(evidence)}, "drain");
@@ -680,10 +686,22 @@ Bun.spawnSync = (args, opts) => {
   return {exitCode:0, stdout:Buffer.alloc(0), stderr:Buffer.alloc(0)};
 };`);
   const result = Bun.spawnSync([process.execPath, "--smol", "--preload", preload, join(f.root, "bin/amem.js"), "setup", "hook-runtime", "--apply", "--json"],
-    { cwd: f.home, env: { HOME: f.home, PATH: process.env.PATH, TMPDIR: f.home, AMEM_HOME: join(f.home, "memory") }, stdout: "pipe", stderr: "pipe", timeout: 8000 });
+    { cwd: f.home, env: { HOME: f.home, AMEM_REAP_DIAGNOSTIC: "1", ...(diagnostic ? { AMEM_QUALIFICATION_DIAGNOSTIC: "1" } : {}), PATH: process.env.PATH, TMPDIR: f.home, AMEM_HOME: join(f.home, "memory") }, stdout: "pipe", stderr: "pipe", timeout: 8000 });
   expect(result.exitCode).toBe(0);
   expect(readFileSync(evidence, "utf8")).toBe(outcome === "queued" ? "seedfreshdrain" : outcome.startsWith("abandoned") ? "seedfreshseedfresh" : "seedfresh"); // only an abandoned worker is verified twice
   expect(existsSync(join(f.home, "memory"))).toBeFalse();
+  if (diagnostic) {
+    const raw = result.stderr.toString();
+    for (const secret of [f.home, "d".repeat(64), "private-fixture-input", "echo 0", "aot-PreToolUse"]) expect(raw).not.toContain(secret);
+    const records = qualificationLog(raw);
+    expect(records).toEqual([
+      { attempt: 1, fixture: "fresh", pid: 2100000000, exit: "exited", observedAfterHookReturnMs: expect.any(Number),
+        limitMs: 200, capture: outcome === "abandoned pending" ? "pending" : "stored" },
+      { attempt: 2, fixture: "fresh", pid: 2100000001, exit: "unknown", observedAfterHookReturnMs: null,
+        limitMs: 200, capture: outcome === "abandoned pending" ? "pending" : "missing" },
+    ]);
+    expect(records[0]!.observedAfterHookReturnMs).toBeLessThanOrEqual(200);
+  } else expect(result.stderr.toString()).toBe("");
   const report = JSON.parse(result.stdout.toString());
   expect(report.hookRuntimeStatus).toBe(status);
   expect(report.hookRuntime).toContain(message);

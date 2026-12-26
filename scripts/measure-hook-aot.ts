@@ -39,6 +39,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
 import { readShardDescriptor, shardKeyHash } from "../src/memory/shard.ts";
+import { reapProof, type ReapProof } from "../src/setup-hook-runtime.ts";
+export { reapProof, type ReapProof };
 import { processGroupLiveness, processLiveness } from "../src/memory/platform.ts";
 import { R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { hookFixture, workMarker } from "../test/fakes/hooks-fixture.ts";
@@ -79,17 +81,6 @@ export function fixtureStopPhase(event: string, stdout: string, metric?: Metric)
 }
 
 export const reapFixtureEnv = { AMEM_REAP_DIAGNOSTIC: "1" };
-
-export interface ReapProof { pid: number; signature: string; groupKill: true }
-
-export function reapProof(metric: Metric | undefined): ReapProof[] | undefined {
-  const evidence: unknown = metric?.workerReapEvidence;
-  if (!Array.isArray(evidence) || !evidence.length || evidence.length !== metric?.abandonedChildren) return;
-  if (!evidence.every(item => item && Number.isSafeInteger(item.pid) && item.pid > 0 &&
-      typeof item.signature === "string" && /^[a-f0-9]{64}$/.test(item.signature) && item.groupKill === true)) return;
-  if (new Set(evidence.map(item => item.pid)).size !== evidence.length) return;
-  return evidence;
-}
 
 export function workersGone(proof: readonly ReapProof[], pid = processLiveness, group = processGroupLiveness): boolean {
   return proof.length > 0 && proof.every(worker => pid(worker.pid, worker.signature) === "gone" && group(worker.pid) === "gone");
