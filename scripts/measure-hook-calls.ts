@@ -19,8 +19,8 @@
  * `.bun/install/cache`. All three locations are counted, so both starts are read on either platform.
  * Only those calls fill it: the project resolver probe disables transpilation caching under the same HOME, and one untimed call per event reports
  * what a single start of the arm leaves, so the warm figure every sample asserts belongs to processes the series ran. A
- * warmup sweep per event and cache state must leave it stable, and only an arm whose starts are all compiled may leave
- * it at 0, which is then its reading rather than a missing one. A call whose write-open was contended spools and exits
+ * warmup sweep must leave it stable and each JIT event and cache state must have completed at least once.
+ * Only a fully compiled arm may leave it at 0. A call whose write-open was contended spools and exits
  * before the schema exists, so a pending spool with 0 capture rows keeps its place as an incomplete call.
  * --out writes every emitted row to one JSON array, and --compare-with <that file> compares this arm's timed calls one
  * by one against it: same event, same cache state, same position in the series, on what each call did (exit, signal,
@@ -152,9 +152,9 @@ export function hasJitStart(launch?: HookLaunch, event?: CallEvent): boolean {
     .some(part => /\.(?:ts|tsx|js|mjs|cjs)$/.test(part));
 }
 
-function assertWarmCache(actual: number, expected: number): void {
+function assertWarmCache(actual: number, expected: number, context = ""): void {
   if (actual !== expected) {
-    throw new Error(`Bun's platform transpiler cache under the series home changed during the series (expected ${expected} files, found ${actual}); check which start compiled something new and rerun with a fresh series.`);
+    throw new Error(`Bun's platform transpiler cache under the series home changed during the series${context} (expected ${expected} files, found ${actual}). Check which start compiled something new and rerun with a fresh series.`);
   }
 }
 
@@ -167,7 +167,9 @@ function lastHookRow(base: string): Record<string, unknown> | undefined {
 }
 
 /** Runs one installed-form hook call and returns its marks relative to the parent's spawn. */
-async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number, preload: string | undefined, trace: string, failure: string, cacheHome: string, expectedCacheFiles?: number, launch?: HookLaunch): Promise<CallSample> {
+async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number,
+  preload: string | undefined, trace: string, failure: string, cacheHome: string, expectedCacheFiles?: number, launch?: HookLaunch,
+  onRow?: (row: Record<string, unknown>) => void): Promise<CallSample> {
   const cwdEntries = readdirSync(f.cwd).length;
   const spool = readHookSpoolStatus(f.base);
   const spoolBefore = { active: spool.active.files, reserve: spool.reserve.files };
@@ -182,7 +184,7 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   // every arm spawns, because hooks.ts hands that worker PATH, HOME and AMEM_HOME only. A fully compiled arm writes
   // none, and 0 is then its figure rather than a missing one.
   const transpilerFiles = transpilerCacheFiles(cacheHome);
-  if (expectedCacheFiles !== undefined) assertWarmCache(transpilerFiles, expectedCacheFiles);
+  if (expectedCacheFiles !== undefined) assertWarmCache(transpilerFiles, expectedCacheFiles, ` before ${event} ${cache} run ${run}`);
   writeFileSync(trace, "", { mode: 0o600 });
   const payload = { session_id: `calls-${run}`, hook_event_name: event, cwd: f.cwd, prompt: `call ${run}`, tool_name: "Bash", tool_input: { command: `echo ${run}` }, tool_response: { stdout: "ok" } };
   const argv = launch ? [...launch.argv, "hook", event] : [process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event];
@@ -204,7 +206,8 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   }
   const marks = preload ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
     .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 })) : [];
-  if (expectedCacheFiles !== undefined) assertWarmCache(transpilerCacheFiles(cacheHome), expectedCacheFiles);
+  // Snapshot immediately, but report any change with the outcome of this call.
+  const filesAfter = expectedCacheFiles === undefined ? undefined : transpilerCacheFiles(cacheHome);
   const sample: CallSample = { event, cache, run, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, signal: result.signalCode ?? null, marks };
   const hookRow = lastHookRow(f.base);
   if (launch?.stopDiagnostics) Object.assign(sample, {
@@ -218,8 +221,9 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
     if (typeof hookRow.wallMs === "number") sample.handlerMs = hookRow.wallMs;
     Object.assign(sample, hookProgress(hookRow), { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
   }
-  // Every compared cell is read after the clock stopped, so the evidence costs the timed call nothing.
-  if (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1") {
+  // Read evidence after the clock stops. JIT warmups need the same outcome as timed calls,
+  // even without a diagnostic callback. Queued recovery does not warm the hook's own path.
+  if (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1" || hasJitStart(launch, event)) {
     sample.descriptor = descriptorFixture(f.base);
     const after = readHookSpoolStatus(f.base);
     if (after.complete) sample.spoolAfter = after.active.files + after.reserve.files;
@@ -241,6 +245,12 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
       sample.captureUnreadable ??= ["capture.db"];
     }
     sample.outcome = timedOutcome(sample);
+  }
+  if (expectedCacheFiles !== undefined && filesAfter !== undefined) {
+    if (filesAfter !== expectedCacheFiles) {
+      onRow?.({ kind: "cache-change", event, cache, run, outcome: sample.outcome, expected: expectedCacheFiles, actual: filesAfter });
+    }
+    assertWarmCache(filesAfter, expectedCacheFiles, ` on ${event} ${cache} run ${run} (${sample.outcome})`);
   }
   return sample;
 }
@@ -619,26 +629,37 @@ export async function measureCalls(root: string, runs: number, events: readonly 
         fixture.env.HOME = countedHome;
         fixture.env.XDG_CACHE_HOME = join(countedHome, ".cache");
         const projectCache = checkProjectCache(root, fixture, cache, launch);
-        const result = await runCall(root, fixture, event, cache, run, launch || !instrumented ? undefined : preload, trace, failure, countedHome, expected, launch);
+        const result = await runCall(root, fixture, event, cache, run, launch || !instrumented ? undefined : preload, trace, failure, countedHome, expected, launch, onRow);
         result.projectCache = projectCache;
         if (afterSample && (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1")) retained = (await afterSample(result, fixture)) === true;
         if (run < 0 && launch?.preparedHome) onRow?.({ kind: "warmup", ...result });
         return result;
       } finally { if (!retained) fixture.close(); }
     };
-    // One throwaway sweep per event and cache state warms every start this arm makes. The count it leaves is then fixed
-    // for the series, so a call that compiles something new is reported instead of averaged into the p50.
+    // Deferred calls can leave a stable cache without loading the completed path. Remember
+    // coverage across sweeps, separately for the instrumented worker and its plain control.
+    const pending = new Set<string>();
     let expectedCacheFiles = 0;
     for (let sweep = 0; sweep < 5; sweep++) {
       const before = transpilerCacheFiles(countedHome);
       for (const event of events) {
-        await sample(event, "miss", -1);
-        await sample(event, "hit", -1);
-        if (workerStages) { await sample(event, "miss", -1, undefined, false); await sample(event, "hit", -1, undefined, false); }
+        const jit = !launch?.preparedHome && hasJitStart(launch, event);
+        for (const instrumented of workerStages ? [true, false] : [true]) {
+          for (const cache of ["miss", "hit"] as const) {
+            const warmup = await sample(event, cache, -1, undefined, instrumented);
+            if (!jit) continue;
+            const cell = `${event} ${cache}${instrumented ? "" : " control"}`;
+            if (sweep === 0) pending.add(cell);
+            if (warmup.outcome === "complete") pending.delete(cell);
+          }
+        }
       }
       expectedCacheFiles = transpilerCacheFiles(countedHome);
-      if (expectedCacheFiles === before) break;
+      if (expectedCacheFiles === before && pending.size === 0) break;
       if (sweep === 4) {
+        if (pending.size) {
+          throw new Error(`No completed JIT call after five warmup sweeps for ${[...pending].join(", ")}. Check deferred calls and rerun with a fresh series.`);
+        }
         throw new Error(`Bun's platform transpiler cache under ${countedHome} did not stabilize after five warmup sweeps (found ${expectedCacheFiles} files); check which start compiles new modules, then rerun.`);
       }
     }
