@@ -31,7 +31,7 @@ import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
 import { endLikeSignal, STOP_SIGNALS } from "./sync-cadence.ts";
 import { boundRepoRoot } from "./repo-scope.ts";
-import { aliasedKeys, shardDir, shardKeyHash } from "./shard.ts";
+import { aliasedKeys, shardDir, shardKeyHash, shardMachineDir } from "./shard.ts";
 import { curatedCount, projectTransition, transitionKey, transitionNotice } from "./roots.ts";
 import type { MemoryStore, NoteEntry, View } from "./store.ts";
 import { nextSyncAt, readSyncState, remoteConfigured, syncDue, syncFailingRepeatedly, usableState } from "./sync-cadence.ts";
@@ -39,6 +39,8 @@ import { readSyncStatus } from "./sync-progress.ts";
 import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
 import { readHookProjectCacheStatus } from "../hook-project-cache.ts";
+import { codexBacklog } from "../ingest.ts";
+import { INGEST_LIMITS } from "./settings-io-defaults.ts";
 import { hostIngestSource } from "../ingest-hosts.ts";
 import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, placementProjectInventoryNearBound } from "./sync-placement-project-directories.ts";
 import type { PlacementWriterListing } from "./sync-placement-writer-listing.ts";
@@ -496,7 +498,12 @@ function captureSection(setting: SettingReader, options: DoctorOptions, suiteMan
     const walNote = source === "wal_pending"
       ? `wal pending: ingest waits until ${cli === "agy" ? "Antigravity" : "OpenCode"} checkpoints its database`
       : undefined;
-    clis[cli] = { hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
+    const backlog = cli === "codex" ? codexBacklog(options.home, options.cwd,
+      local && existsSync(join(shardDir(options.home, options.project), "project.json"))
+        ? join(shardMachineDir(options.home, options.project, local), "ingest")
+        : join(options.home, "ingest-pending", shardKeyHash(options.project)),
+      setting("ingest.max_depth", INGEST_LIMITS.maxDepth), env) : undefined;
+    clis[cli] = { ...(backlog ? { backlog } : {}), hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
       machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(walNote ? { source: walNote } : {}), ...(hint ? { hint } : {}) };
   }
   // #778: a count only, never keys or paths; retirement is the person's `amem gc --empty-shards --confirm`.
