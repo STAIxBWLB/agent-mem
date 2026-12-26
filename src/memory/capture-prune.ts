@@ -17,7 +17,7 @@ export type CapturePruneClass = typeof CAPTURE_PRUNE_CLASSES[number];
 export type CaptureMaintenanceRequest = { project?: string } & (
   { action: "prune"; classes: readonly CapturePruneClass[]; before?: string } | { action: "compact" });
 export class CaptureMaintenanceRefusal extends Error {
-  constructor(readonly reason: "busy" | "changed" | "space" | "unavailable") { super(reason); }
+  constructor(readonly reason: "busy" | "changed" | "space" | "unavailable" | "tool_index_mismatch", readonly project?: string) { super(reason); }
 }
 type Compaction = { buildToolIndex: boolean; fileBytes: number; freelistPages: number; reclaimableBytes: number; freeBytes: number; tempBytes: number; marginBytes: number };
 type ShardPreview = { project: string; rows: number; excerptBytes: number; oldest: string | null; newest: string | null; aboveOffloadWatermark?: number } |
@@ -90,7 +90,7 @@ export function localCaptureMaintenanceShards(base: string, project: string | un
   });
 }
 
-function compactFacts(db: Database, file: string): Compaction {
+function compactFacts(db: Database, file: string, project: string): Compaction {
   const { page_size: pageSize } = db.query("PRAGMA page_size").get() as { page_size: number };
   const { freelist_count: freelistPages } = db.query("PRAGMA freelist_count").get() as { freelist_count: number };
   const fileBytes = Number(regular(file)?.size ?? 0n);
@@ -98,7 +98,11 @@ function compactFacts(db: Database, file: string): Compaction {
   const freeBytes = Math.min(freeOn(dirname(file)), freeOn(tmpdir()));
   // SQLite may need a temporary copy and a journal. Keep additional space for concurrent filesystem activity.
   const buildToolIndex = !toolIndexReady(db);
-  if (buildToolIndex && db.query("SELECT 1 FROM sqlite_schema WHERE name='rows_tool_at' COLLATE NOCASE").get()) throw unavailable();
+  if (buildToolIndex) {
+    const existing = db.query<{ type: string }, []>("SELECT type FROM sqlite_schema WHERE name='rows_tool_at' COLLATE NOCASE").get();
+    if (existing?.type === "index") throw new CaptureMaintenanceRefusal("tool_index_mismatch", project);
+    if (existing) throw unavailable();
+  }
   // Allow a file-sized index, its sort and WAL, then VACUUM of the larger file.
   const tempBytes = fileBytes * (buildToolIndex ? 7 : 2);
   const marginBytes = Math.max(16 * 1024 * 1024, Math.ceil(fileBytes / 10));
@@ -147,7 +151,7 @@ function plan(base: string, request: CaptureMaintenanceRequest): { base: string;
     try {
       digest.update(JSON.stringify([project, file, before]));
       if (request.action === "compact") {
-        facts = { project, ...compactFacts(db, file) };
+        facts = { project, ...compactFacts(db, file, project) };
         digest.update(JSON.stringify([TOOL_INDEX_SQL, facts.buildToolIndex]));
       }
       else {
@@ -218,7 +222,7 @@ function applyShard(base: string, shard: PlanShard, evictMaxMs: number): ShardRe
     if (mode?.locking_mode?.toLowerCase() !== "exclusive") throw unavailable();
     db.run("BEGIN EXCLUSIVE");
     if (captureMaintenanceVersion(file) !== shard.version) throw changed();
-    const current = compactFacts(db, file);
+    const current = compactFacts(db, file, project);
     if (current.freeBytes < current.tempBytes + current.marginBytes) throw new CaptureMaintenanceRefusal("space");
     // EXCLUSIVE locking mode retains the lock after rollback; VACUUM requires an autocommit connection.
     db.run("ROLLBACK");

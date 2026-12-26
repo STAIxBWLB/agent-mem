@@ -390,6 +390,15 @@ New capture shards include the partial SQLite index `rows_tool_at`. Existing sha
 
 To upgrade, close readers, preview `amem capture compact` and repeat with `--confirm --fingerprint` and the printed fingerprint. The preview names each index build. After interruption, preview again. A committed index survives an interrupted vacuum. Older writers maintain the extra index automatically but keep their old eviction behavior. The 0.67.0 purge refuses to rebuild a new or upgraded shard that holds selected rows. Use 0.68.0 or later for purge.
 
+If an existing `rows_tool_at` index has an unexpected definition, preview and confirmation stop at the first such shard during the read-only checks. This also stops `--all` before it changes any shard. The command exits nonzero and names the project. JSON returns `reason` set to `tool_index_mismatch`, `project` and `message`. Use `amem capture compact --project <key>` to preview an unaffected project separately.
+
+A person can recover the affected shard manually. Compaction never removes an unexpected index.
+
+1. Close capture readers and writers. Locate the named project's local `capture.db` and back up the shard.
+2. In a SQLite tool, verify that `rows_tool_at` is the mismatched index in that database. Remove only that index. Leave tables, views and capture rows intact.
+3. Preview `amem capture compact --project <key>` for the affected project. Check that the preview proposes building `rows_tool_at`. Repeat with `--confirm --fingerprint <fingerprint>` using the new fingerprint to rebuild the index.
+4. Preview `amem capture compact --all` again to find any further mismatch.
+
 Compact reports file bytes, free pages, their estimated reclaimable bytes, free disk space, and the disk requirement. It budgets seven times the file size when building the index and twice the file size otherwise, plus the larger of 16 MiB and 10% of the file size and checks available space again before running in-place SQLite `VACUUM`. Close live readers and sessions with reader leases before confirming. Busy shards are left in place. Hooks continue to spool when they meet the writer lock.
 
 A live reader or a locked database gives the shard a `busy` result. If compaction cannot verify a reader lease, the shard stays in place and the JSON receipt reports `reason` as `unavailable`. The `cause` field and the text receipt distinguish `unknown reader liveness`, `invalid reader lease filename`, `unreadable or invalid reader lease` and `unreadable or invalid reader lease directory`. Run `amem doctor` and preview again after checking the lease problem.

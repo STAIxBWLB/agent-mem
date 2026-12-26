@@ -6,11 +6,13 @@ const reasons: Record<CaptureMaintenanceRefusal["reason"], string> = {
   busy: "busy; close capture readers and writers, then preview again",
   changed: "capture changed; preview again",
   space: "insufficient free disk; free disk space, then preview again",
+  // refusal-by-design: human-authority Only a person may remove an unexpected index after backing up the shard.
+  tool_index_mismatch: "rows_tool_at index mismatch. Close capture readers and writers, back up the shard and have a person remove that index. Preview amem capture compact again, then confirm to rebuild it.",
   unavailable: "capture shard unavailable; inspect it with amem doctor, then preview again",
 };
 
-export function captureMaintenanceText(result: CaptureMaintenancePreview | CaptureMaintenanceResult | { reason: CaptureMaintenanceRefusal["reason"] }): string {
-  if ("reason" in result) return reasons[result.reason];
+export function captureMaintenanceText(result: CaptureMaintenancePreview | CaptureMaintenanceResult | { reason: CaptureMaintenanceRefusal["reason"]; project?: string }): string {
+  if ("reason" in result) return (result.project === undefined ? "" : `${safeProject(result.project)}: `) + reasons[result.reason];
   if (result.preview) {
     const lines = result.shards.map(shard => "rows" in shard
       ? `${safeProject(shard.project)}: ${shard.rows} rows, ${shard.excerptBytes} excerpt bytes${shard.oldest ? ` (${shard.oldest} through ${shard.newest})` : ""}${shard.aboveOffloadWatermark === undefined ? "" : `, ${shard.aboveOffloadWatermark} above the offload watermark`}`

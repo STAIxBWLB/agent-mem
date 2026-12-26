@@ -2328,6 +2328,11 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       } catch (error) {
         if (!(error instanceof CaptureMaintenanceRefusal)) throw error;
         context.onExitCode?.(EXIT.fail);
+        if (error.reason === "tool_index_mismatch") {
+          const { reason, project } = error;
+          const refusal = administrative({ reason, project, message: captureMaintenanceText(error) });
+          return options["--json"] ? JSON.stringify(refusal) : refusal.message;
+        }
         return options["--json"] ? JSON.stringify({ reason: error.reason }) : captureMaintenanceText({ reason: error.reason });
       }
     }
