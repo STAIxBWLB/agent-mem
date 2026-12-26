@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { processSignature } from "../src/memory/platform.ts";
@@ -10,7 +12,7 @@ afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 function fixture() {
   const f = hookFixture(); cleanup.push(f.close);
   const store = new CaptureStore({ memoryDir: f.base, project: f.project }); let n = 0;
-  const append = (excerpt: string, event = "Record", extra: { paths?: string[]; subagent?: boolean } = {}) => store.append({
+  const append = (excerpt: string, event = "Record", extra: { paths?: string[]; subagent?: boolean; session?: string } = {}) => store.append({
     project: f.project, agent: "claude", event, excerpt, paths: ["src/a.ts"], at: new Date(Date.now() - 60_000 + n++).toISOString(), ...extra,
   });
   cleanup.push(() => store.close());
@@ -23,6 +25,54 @@ function lines(context: string): { event: string; excerpt: string; paths: string
   return context.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line))
     .filter(line => line.section === "capture").map(line => line.data);
 }
+
+const decision = "amem: decision | - | 새결정은 검증 후 보류하고 테스트만 한다";
+const sibling = "a".repeat(16), own = "b".repeat(16);
+const older = "이전작업 자료입니다. ";
+function startup(f: ReturnType<typeof fixture>, budget: number) {
+  f.prepare();
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ briefBytes: budget }));
+  const child = f.runFunctional("SessionStart", { source: "startup" }, {}, 2000, "codex");
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  const context: string = JSON.parse(child.stdout.toString()).hookSpecificOutput.additionalContext;
+  expect(Buffer.byteLength(context)).toBeLessThanOrEqual(budget);
+  expect(context).toContain("coverage work=");
+  return context;
+}
+
+for (const budget of [1200, 1000]) for (const repeat of [1, 40]) {
+  test(`#1224 a newer decision survives an older sibling recap of ${repeat} phrases at ${budget} bytes`, () => {
+    const f = fixture();
+    f.append(older.repeat(repeat), "Recap", { paths: [], session: sibling });
+    f.append(decision, "Record", { paths: [], session: own });
+    const context = startup(f, budget), rows = lines(context);
+    expect(rows.map(row => row.event)).toEqual(["Record", "Recap"]);
+    expect(rows[0]!.excerpt).toBe(decision);
+    expect(rows[1]!.excerpt).toContain("이전작업");
+    expect(older.repeat(repeat).startsWith(rows[1]!.excerpt)).toBe(true);
+    if (repeat > 1) expect(context).toContain("capture=partial");
+  });
+}
+
+test("#1224 a lower ceiling leaves a fitting decision whole and reports a skipped sibling summary", () => {
+  const f = fixture();
+  f.append(older.repeat(40), "Recap", { paths: [], session: sibling });
+  f.append(decision, "Record", { paths: [], session: own });
+  const context = startup(f, 850);
+  expect(lines(context).map(row => row.excerpt)).toEqual([decision]);
+  expect(context).toContain("capture=partial");
+});
+
+for (const mode of ["same session", "older record", "subagent"] as const) test(`#1224 ${mode} leaves the summary reservation intact`, () => {
+  const f = fixture();
+  const record = () => f.append(decision, "Record", { paths: [], session: mode === "same session" ? sibling : own, subagent: mode === "subagent" });
+  if (mode === "older record") record();
+  f.append(older.repeat(40), "Recap", { paths: [], session: sibling });
+  if (mode !== "older record") record();
+  const context = startup(f, 1000);
+  expect(lines(context).map(row => row.event)).toEqual(["Recap"]);
+  expect(context).toContain("이전작업");
+});
 
 test("five recent anchored main-session records lead summaries and raw rows, with no sixth Record fallback", async () => {
   const f = fixture();

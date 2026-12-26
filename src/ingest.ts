@@ -4,6 +4,8 @@ import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, r
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
+import { captureBriefNeedsRefresh } from "./brief-cache.ts";
+import { buildCaptureBriefCache } from "./brief-capture.ts";
 import { INGEST_FIXED } from "./memory/settings-io-defaults.ts";
 import { readIngestSettings } from "./memory/settings-file.ts";
 import { memoryHome } from "./memory/home.ts";
@@ -30,7 +32,7 @@ export interface IngestOptions {
 }
 export interface IngestReceipt {
   files: number; read: number; imported: number; skipped: number; spooled: number; remaining: boolean; errors: number;
-  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "unsupported_version";
+  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "unsupported_version" | "brief_unavailable";
   /** Kimi sets this on every receipt. A retry cannot extend discovery past a limit. */
   unreachable?: boolean;
   discoveryLimit?: KimiDiscoveryLimit;
@@ -602,8 +604,15 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (!candidates.length) return result;
     rotation = open(`.rotation-${kind}.db`);
     if (!rotation) { fail("cursor_busy", true); return result; }
-    const fingerprint = hash(JSON.stringify([since ?? "", candidates.map(item => [item.id, item.stamp])]));
+    // A thread id is an ordering hint only. Never construct a path from it or enlarge discovery.
+    // Every source still passes the ordinary descriptor, project, main-session and policy checks.
+    const thread = kind === "codex" && options.files === undefined ? process.env.CODEX_THREAD_ID : undefined;
+    const matches = thread && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(thread)
+      ? candidates.filter(({ file }) => basename(file).startsWith("rollout-") && file.endsWith(`-${thread}.jsonl`)) : [];
+    const current = matches.length === 1 ? matches[0] : undefined;
+    const fingerprint = hash(JSON.stringify([since ?? "", candidates.map(item => [item.id, item.stamp]), ...(current ? [current.id] : [])]));
     const tour = rotation.position;
+    const backfillDue = tour.protocol === "rotation-backfill";
     // Save the position before resetting coverage. An append invalidates the count, but the
     // next attempt still follows the last wire in preference order, even across smaller IDs.
     const hasPreferred = candidates[0]!.preferred;
@@ -628,11 +637,32 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       start = Math.max(0, candidates.findIndex(item => item.id > tour.identity));
     }
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
+    // Offer a changed tour's current source once. If it consumed the entire call,
+    // even a continuously growing transcript owes the next turn to backfill.
+    const early = current && !tour.offset && !backfillDue ? ordered.indexOf(current) : -1;
+    if (early > 0) {
+      tour.identity ||= ordered.at(-1)!.id;
+      ordered.unshift(...ordered.splice(early, 1));
+    }
     const allowance = Math.min(count, maxFiles, candidates.length - tour.offset);
+    // Publish the current session before a slow backfill can spend the rest of the hook deadline.
+    // Only a later commit or eviction can require another build during this call.
+    let preparedThrough = 0, briefFailed = false;
+    const prepareBrief = (probeMissing: boolean) => {
+      guard();
+      if (!capture || options.policy?.host || briefFailed) return;
+      try {
+        if (captureBriefNeedsRefresh(capture, preparedThrough, probeMissing)) {
+          buildCaptureBriefCache(capture, { base, project, cwd, builtThrough: capture.briefCommitId, policy: options.policy });
+          preparedThrough = capture.briefCommitId;
+        }
+      } catch { briefFailed = true; fail("brief_unavailable", true); }
+    };
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
     let hasUnreadInput = false;
     for (const { file, id: sourceId } of ordered) {
       if (budget <= 0 || records >= maxRecords || attempted >= allowance) break;
+      if (attempted === 1 && ordered[0] === current) prepareBrief(true);
       attempted++;
       const errorsBefore = result.errors;
       let sourceRemaining = false;
@@ -777,7 +807,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
           }
           const offset = from + consumed, line = window.subarray(consumed, end), next = offset + line.length + 1;
           records++; result.read++;
-          let raw: unknown;
+          let raw: unknown, inert = false;
           try { if (line.length > MAX_RECORD) throw new Error("record bound"); raw = JSON.parse(utf8.decode(line)); if (!object(raw)) throw new Error("record shape"); }
           catch { fail("schema_or_time"); result.skipped++; if (recordReader) await intakeRecords(recordReader.finish("record_invalid")); }
           if (object(raw)) {
@@ -798,6 +828,9 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             const qwenVersion = kind === "qwen" && !known && permitted ? versionToken(raw.version) : undefined;
             if (!known) { if (qwenVersion !== undefined && !QWEN_VERSIONS.includes(qwenVersion)) await unsupported(qwenVersion, value => policy.screen(value)); else fail("schema_or_time"); }
             const input = known ? extract(kind, raw, project) : undefined;
+            inert = permitted && !input && raw.cwd === undefined && (
+              kind === "codex" && raw.type === "event_msg" ||
+              kind === "kimi" && raw.type !== "metadata" && raw.agentId !== "main");
             if (input) {
               const at = timeOf(raw, kind);
               if (kind === "kimi" && permitted && at && position.scope !== "unknown" && position.protocol !== "unknown" && versionToken(position.protocol) !== undefined && !KIMI_PROTOCOLS.includes(position.protocol)) { await unsupported(position.protocol, value => policy.screen(value)); result.skipped++; }
@@ -850,8 +883,12 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             }
           }
           const committed = Math.min(next, recordReader?.pendingStart ?? next);
-          position.offset = committed; position.anchor = anchor(fd, committed); cursor.save(position);
+          position.offset = committed;
           consumed = end + 1;
+          // Only screened rows with no capture, identity or turn effect can share a cursor write.
+          // Save at every pass boundary. An interruption can replay at most 63 such rows.
+          if (inert && recordReader?.pendingStart === undefined && records % 64 !== 0 && records < maxRecords && window.indexOf(10, consumed) >= 0) continue;
+          position.anchor = anchor(fd, committed); cursor.save(position);
         }
         // The cursor already points to the open step. Require forward progress even when
         // another source used part of the budget: rotation can visit that source first again.
@@ -871,7 +908,15 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
           if (fd !== undefined) closeSync(fd);
           hasUnreadInput ||= sourceRemaining;
           unfinished ||= sourceRemaining || result.errors > errorsBefore;
-          tour.identity = sourceId; tour.offset++; tour.scope = unfinished ? "own" : "unknown";
+          // Advance the durable cursor only across a contiguous prefix of the original ring.
+          // If we stop short of the moved source, the next pass may visit its EOF again.
+          if (early > 0 && attempted === 1) tour.protocol = "rotation-backfill";
+          else {
+            tour.protocol = "rotation-v1";
+            tour.identity = sourceId; tour.offset++;
+            if (early > 0 && attempted === early + 1) { tour.identity = ordered[0]!.id; tour.offset++; }
+          }
+          tour.scope = unfinished ? "own" : "unknown";
           rotation.save(tour);
         }
       }
@@ -883,7 +928,8 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       if (!completeTour || hasUnreadInput) limitDiscovery("rotation");
     } else result.remaining ||= !completeTour || unfinished;
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
-    guard();
+    // Also recover a cache made unavailable by an earlier interrupted ingest, even at EOF.
+    prepareBrief(!preparedThrough);
   } catch { fail("scope_changed"); }
   finally { try { rotation?.close(); } finally { capture?.close(); } }
   return result;

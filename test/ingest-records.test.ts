@@ -1,15 +1,18 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as spool from "../src/hook-spool.ts";
+import * as brief from "../src/brief-capture.ts";
+import { briefCacheFile } from "../src/brief-cache.ts";
 import { ingestTranscript, type IngestKind } from "../src/ingest.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
 import { hookFixture, hookBin } from "./fakes/hooks-fixture.ts";
 
 const clean: (() => void)[] = [], original = { ...process.env };
-afterEach(() => { for (const close of clean.splice(0)) close(); for (const key of ["HOME", "AMEM_HOME", "AGENTHUB_HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"]) { if (original[key] === undefined) delete process.env[key]; else process.env[key] = original[key]; } });
+afterEach(() => { for (const close of clean.splice(0)) close(); for (const key of ["HOME", "AMEM_HOME", "AGENTHUB_HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "CODEX_HOME", "CODEX_THREAD_ID"]) { if (original[key] === undefined) delete process.env[key]; else process.env[key] = original[key]; } });
 const at = new Date(Date.now() - 3600000).toISOString();
 const valid = "amem: fix | src/read.ts#load | stale cache -> recheck source; basis:test";
 const malformed = "amem: fix | - | invalid anchorless fix";
@@ -37,6 +40,117 @@ function fixture(kind: IngestKind) {
   return { ...f, file, header, message, write, run, rows };
 }
 
+function startup(f: ReturnType<typeof fixture>): string {
+  const child = f.runFunctional("SessionStart", { source: "startup" }, {}, 2000, "codex");
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  const context = JSON.parse(child.stdout.toString()).hookSpecificOutput.additionalContext;
+  expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
+  expect(context).toContain("coverage work=");
+  return context;
+}
+
+function discovered(count: number) {
+  const f = fixture("codex"), folder = join(f.env.CODEX_HOME!, "sessions");
+  process.env.CODEX_HOME = f.env.CODEX_HOME!;
+  mkdirSync(folder, { recursive: true });
+  // Existing shard. Place the current session last in the normal hash rotation.
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project }); store.close();
+  const files = Array.from({ length: count }, () => {
+    const id = randomUUID(), file = join(folder, `rollout-2026-01-01T00-00-00-${id}.jsonl`);
+    return { file, id, hash: createHash("sha256").update("codex\n" + file).digest("hex") };
+  }).sort((a, b) => a.hash.localeCompare(b.hash));
+  const source = (index: number, cwd = f.cwd) => {
+    const { file, id } = files[index]!;
+    writeFileSync(file, line({ type: "session_meta", timestamp: at, payload: { id, cwd, source: "cli" } }) +
+      f.message(valid.replace("stale cache", "source-" + index)).map(line).join(""));
+  };
+  const current = files.at(-1)!;
+  process.env.CODEX_THREAD_ID = current.id;
+  const ingest = (maxFiles?: number) => ingestTranscript("codex", { base: f.base, cwd: f.cwd, maxFiles });
+  return { f, current, source, ingest };
+}
+
+test("#1224 existing Codex shard gives the current file a first turn and finishes older files", async () => {
+  const { f, source, current, ingest } = discovered(33);
+  for (let i = 0; i < 33; i++) source(i, i === 31 || i === 32 ? f.cwd : f.env.HOME!);
+  const publish = spyOn(brief, "buildCaptureBriefCache"), open = fs.openSync;
+  let publishedAtBackfill: number | undefined;
+  const spy = spyOn(fs, "openSync").mockImplementation(((name: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+    if (typeof name === "string" && name.endsWith(".jsonl") && name.startsWith(f.env.CODEX_HOME!) && name !== current.file)
+      publishedAtBackfill ??= publish.mock.calls.length;
+    return open(name, flags, mode);
+  }) as typeof fs.openSync);
+  try {
+    expect(await ingest()).toMatchObject({ files: 32, read: 64, remaining: true, errors: 0, records: { staged: 1 } });
+    expect(publishedAtBackfill).toBe(1);
+    expect(publish).toHaveBeenCalledTimes(1);
+  } finally { spy.mockRestore(); publish.mockRestore(); }
+  expect(f.rows().filter(row => row.event === "Record").map(row => row.excerpt)).toEqual([valid.replace("stale cache", "source-32")]);
+  expect(startup(f)).toContain("source-32");
+  expect(await ingest()).toMatchObject({ remaining: false, errors: 0, records: { staged: 1 } });
+  expect(f.rows().filter(row => row.event === "Record")).toHaveLength(2);
+});
+
+test("#1224 one file per call still advances backfill while the hinted transcript grows", async () => {
+  const { f, current, source, ingest } = discovered(3);
+  for (let i = 0; i < 3; i++) source(i);
+  for (let i = 0; i < 4; i++) {
+    appendFileSync(current.file, line({ type: "padding" }));
+    expect(await ingest(1)).toMatchObject({ files: 1, errors: 0 });
+  }
+  expect(f.rows().filter(row => row.event === "Record")).toHaveLength(3);
+});
+
+for (const hint of ["path", "foreign"] as const) test(`#1224 Codex ${hint} hint cannot enlarge discovery or bypass project scope`, async () => {
+  const { f, source, ingest } = discovered(2);
+  source(0); source(1, f.env.HOME!);
+  f.write(...f.message(valid));
+  if (hint === "path") process.env.CODEX_THREAD_ID = f.file;
+  const first = await ingest(1);
+  expect(first).toMatchObject({ files: 1, errors: 0, remaining: true, records: { staged: hint === "path" ? 1 : 0 } });
+  await ingest(1);
+  expect(f.rows().filter(row => row.event === "Record").map(row => row.excerpt)).toEqual([valid.replace("stale cache", "source-0")]);
+});
+
+test("#1224 a committed Codex batch publishes once before native startup and recovers a missing cache at EOF", async () => {
+  const f = fixture("codex");
+  f.write(...f.message(valid), ...f.message(valid.replace("stale cache", "next result")));
+  const publish = spyOn(brief, "buildCaptureBriefCache");
+  try {
+    expect(await f.run()).toMatchObject({ errors: 0, records: { staged: 2 } });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(startup(f).split(valid)).toHaveLength(2);
+    expect(await f.run()).toMatchObject({ read: 0, errors: 0 });
+    expect(publish).toHaveBeenCalledTimes(1);
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project }); store.close();
+    rmSync(briefCacheFile({ directory: store.dir, project: f.project, section: "capture" }, 2));
+    expect(startup(f)).toContain("capture cache missing");
+    expect(await f.run()).toMatchObject({ read: 0, errors: 0 });
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(startup(f).split(valid)).toHaveLength(2);
+  } finally { publish.mockRestore(); }
+});
+
+test("#1224 busy publication retains the Record and reports a retry without replaying the source", async () => {
+  const f = fixture("codex");
+  f.write(...f.message(valid));
+  const publish = spyOn(brief, "buildCaptureBriefCache").mockImplementation(() => { throw Error("SQLITE_BUSY"); });
+  try {
+    expect(await f.run()).toMatchObject({ errors: 1, reason: "brief_unavailable", remaining: true, records: { staged: 1 } });
+    expect(startup(f)).toContain("capture cache missing");
+  } finally { publish.mockRestore(); }
+  expect(await f.run()).toMatchObject({ errors: 0, remaining: false, read: 0, records: { staged: 0 } });
+  expect(f.rows().filter(row => row.event === "Record")).toHaveLength(1);
+  expect(startup(f).split(valid)).toHaveLength(2);
+});
+
+test("#1224 a host screen never publishes a shared standalone snapshot", async () => {
+  const f = fixture("codex"); f.write(...f.message(valid));
+  const result = await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [f.file], policy: { host: { screen: async () => true } } });
+  expect(result.records?.staged).toBe(1);
+  expect(startup(f)).toContain("capture cache missing");
+});
+
 for (const kind of ["codex", "pi", "kimi"] as const) {
   test(`${kind}: valid main final Records use capture staging, malformed lines refuse, and tool/nonfinal rows never yield Records`, async () => {
     const f = fixture(kind);
@@ -54,6 +168,7 @@ for (const kind of ["codex", "pi", "kimi"] as const) {
     const dir = where === "home" ? f.base : join(f.cwd, ".amem"); mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, where === "home" ? "amem.config.json" : "config"), JSON.stringify({ records: false }));
     const result = await f.run(); expect(result.errors).toBe(0); expect(result.records).toMatchObject({ found: 0, staged: 0 }); expect(f.rows().some(row => row.event === "Record")).toBe(false);
+    if (kind === "codex") expect(startup(f)).not.toContain(valid);
     if (kind !== "kimi") expect(result.imported).toBe(1);
   });
   test(`${kind}: explicit child attribution cannot supply main-session Records`, async () => {
@@ -62,6 +177,7 @@ for (const kind of ["codex", "pi", "kimi"] as const) {
     if (kind === "pi") (f.header as any).parentSession = join(f.root, "parent.jsonl");
     f.write(...f.message(valid, kind === "kimi" ? { agentId: "child-agent" } : {}));
     const result = await f.run(); expect(result.records!.staged).toBe(0); expect(f.rows().filter(row => row.event === "Record")).toEqual([]);
+    if (kind === "codex") expect(startup(f)).not.toContain(valid);
   });
   test(`${kind}: ingested Records use the existing brief slot and byte cap`, async () => {
     const f = fixture(kind); f.write(...f.message(valid)); await f.run();
@@ -123,6 +239,7 @@ test("Record screens preserve full source privacy and anchor policy before writi
   const f = fixture("codex"); f.write(...f.message(valid));
   mkdirSync(join(f.cwd, ".amem")); writeFileSync(join(f.cwd, ".amem", "config"), JSON.stringify({ denyPaths: ["src/read.ts"] }));
   const result = await f.run(); expect(result.records).toMatchObject({ found: 1, staged: 0, refused: { record_policy: 1 } }); expect(f.rows().filter(row => row.event === "Record")).toHaveLength(0);
+  expect(startup(f)).not.toContain(valid);
 });
 
 test("source replacement during an awaited Record screen cannot publish a pending body", async () => {
@@ -133,6 +250,7 @@ test("source replacement during an awaited Record screen cannot publish a pendin
     return true;
   } } } });
   expect(changed).toBe(true); expect(result.remaining).toBe(true); expect(f.rows().filter(row => row.event === "Record")).toHaveLength(0);
+  expect(startup(f)).not.toContain(valid);
   const pending = join(f.base, "hook-spool"); expect(existsSync(pending) ? readdirSync(pending).filter(name => name.startsWith("hook-v4-")) : []).toEqual([]);
 });
 
@@ -264,6 +382,32 @@ function kimiBudget(limit: number) {
   writeFileSync(join(f.base, "settings.json"), JSON.stringify({ "ingest.max_records": limit }));
   return f;
 }
+
+test("#1224 interrupted Kimi skips resume at the previous checkpoint and retain the next whole Record", async () => {
+  const f = fixture("kimi");
+  f.write(...Array(72).fill({ type: "progress" }), ...f.message(valid));
+  let seen = 0;
+  const first = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base, files: [f.file], policy: { host: { screen: async value => {
+    if ((value as { type?: string })?.type === "progress" && ++seen === 72) appendFileSync(join(f.root, "state.json"), " ");
+    return true;
+  } } } });
+  expect(seen).toBe(72);
+  expect(first).toMatchObject({ errors: 1, remaining: true, reason: "source_unavailable" });
+  // Header and 63 skips were saved together. The remaining 9 skips precede the 3-line turn.
+  expect(await f.run()).toMatchObject({ read: 12, errors: 0, records: { staged: 1 } });
+  expect((await f.run()).read).toBe(0);
+  expect(f.rows().filter(row => row.event === "Record").map(row => row.excerpt)).toEqual([valid]);
+});
+
+test("#1224 a bounded Codex pass checkpoints ignored events before a partial tail", async () => {
+  const f = fixture("codex");
+  f.write(...Array(9).fill({ type: "event_msg" }));
+  const message = line(f.message(valid)[0]);
+  appendFileSync(f.file, message.slice(0, 10));
+  expect(await f.run()).toMatchObject({ read: 10, remaining: true, errors: 0 });
+  appendFileSync(f.file, message.slice(10));
+  expect(await f.run()).toMatchObject({ read: 1, remaining: false, errors: 0, records: { staged: 1 } });
+});
 
 for (const [limit, padding, reread] of [[4096, 4093, 3], [4096, 4092, 0], [3, 0, 3], [4, 2, 3]] as const) {
   test(`#1144 Kimi step crossing ${limit} records with ${padding} padding rows`, async () => {

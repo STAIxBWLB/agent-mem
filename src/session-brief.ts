@@ -67,7 +67,7 @@ interface PreparedCapture { line: string; size: number; partial: boolean }
 interface PreparedSummary extends PreparedCapture { data: unknown; sourceText: string }
 interface PreparedSummaryCandidate { event: "Recap" | "Compact"; session?: string; at: string; id: number; prepared: PreparedSummary }
 
-function selectPreparedSummaries(candidates: readonly PreparedSummaryCandidate[], maximum = 3): PreparedSummary[] {
+function selectPreparedSummaries(candidates: readonly PreparedSummaryCandidate[], maximum = 3): PreparedSummaryCandidate[] {
   const groups = new Map<string, { latest: PreparedSummaryCandidate; recap?: PreparedSummaryCandidate; compact?: PreparedSummaryCandidate }>();
   const newer = (left: PreparedSummaryCandidate, right: PreparedSummaryCandidate) => left.at > right.at || left.at === right.at && left.id > right.id;
   for (const candidate of candidates) {
@@ -79,7 +79,7 @@ function selectPreparedSummaries(candidates: readonly PreparedSummaryCandidate[]
     if (candidate.event === "Compact" && (!group.compact || newer(candidate, group.compact))) group.compact = candidate;
   }
   return [...groups.values()].sort((a, b) => newer(a.latest, b.latest) ? -1 : newer(b.latest, a.latest) ? 1 : 0)
-    .slice(0, maximum).map(group => (group.recap ?? group.compact)!.prepared);
+    .slice(0, maximum).map(group => (group.recap ?? group.compact)!);
 }
 
 function workDisplay(view: WorkListView): { data: unknown; partial: boolean } {
@@ -220,8 +220,8 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     let candidateLine: string | undefined;
     const line = pendingLine(pendingSummary(base, [project, ...aliases], (options.now ?? Date.now)(), undefined, undefined, snapshot?.timing));
     if (line !== undefined && Buffer.byteLength(line) + 1 <= remaining) { remaining -= Buffer.byteLength(line) + 1; candidateLine = line; }
-    // Preload and screen before work can spend the deadline; only the newest summary reserves bytes here.
-    const preparedRecords: PreparedCapture[] = [];
+    // Preload and screen before work can spend the deadline. Keep attribution private to the packing decision.
+    const preparedRecords: (PreparedCapture & Pick<CaptureRow, "at" | "session">)[] = [];
     const summaryCandidates: PreparedSummaryCandidate[] = [];
     const summaryIds = new Set<number>();
     const prepare = (shown: { data: unknown; partial: boolean }): PreparedCapture => {
@@ -321,7 +321,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           seen.add(rowKey);
           if (source.event === "Record") {
             if (preparedRecords.length >= 5) { coverage.capture = "partial"; continue; }
-            preparedRecords.push(prepare(row));
+            preparedRecords.push({ ...prepare(row), at: source.at, session: source.session });
           } else addSummary(source, row);
         }
       }
@@ -432,13 +432,20 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         if (cached.length && cached.every(row => row.session && (verified.get(row.session) ?? "") >= row.at)) delete reasons.capture;
       } catch { coverage.capture = "partial"; }
     }
-    const preparedSummaries = selectPreparedSummaries(summaryCandidates, 3);
+    const selected = selectPreparedSummaries(summaryCandidates, 3);
+    const preparedSummaries = selected.map(row => row.prepared);
     const newest = preparedSummaries[0];
     const notices = () => [...(transitionLine ? [transitionLine] : []), ...(candidateLine ? [candidateLine] : [])];
     const buildContext = () => [header(coverage, reasons), ...notices(), ...lines].join("\n");
     // The parent has charged the instruction and capture-loss notice. Each prepared
     // line includes its leading newline. Work/repo reasons can grow the header later.
-    const summaryRoom = () => maximum - Buffer.byteLength([header(coverage, reasons), ...notices()].join("\n"));
+    const captureRoom = () => maximum - Buffer.byteLength([header(coverage, reasons), ...notices()].join("\n"));
+    // A newer whole Record from a different session takes precedence over the older summary.
+    // Never borrow the current compaction's reservation or guess the origin of an unattributed row.
+    const sibling = selected[0];
+    const priority = !compact && sibling?.session ? preparedRecords.find(row =>
+      row.session && row.session !== sibling.session && row.at > sibling.at && row.size - 1 <= RECORD_BYTES && row.size <= captureRoom()) : undefined;
+    const summaryRoom = () => captureRoom() - (priority?.size ?? 0);
     const fitNewest = async (row: PreparedSummary): Promise<PreparedSummary | undefined> => {
       if (row.partial) coverage.capture = "partial";
       const lineBytes = row.size - 1;
@@ -457,11 +464,11 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     };
     let reservedSummary = newest && nativeCache ? await fitNewest(newest)
       : newest && newest.size - 1 <= RECORD_BYTES && newest.size <= remaining ? newest : undefined;
-    if (newest && nativeCache) remaining = Math.max(0, summaryRoom());
+    if (newest && nativeCache) remaining = Math.max(0, captureRoom());
     if (reservedSummary) remaining -= reservedSummary.size;
     else if (newest) { coverage.capture = "partial"; if (compact) reasons.capture = deferred; }
     const firstRecord = coverage.repo ? preparedRecords[0] : undefined;
-    const reservedRecord = firstRecord && firstRecord.size - 1 <= RECORD_BYTES && firstRecord.size <= remaining ? firstRecord : undefined;
+    const reservedRecord = priority ?? (firstRecord && firstRecord.size - 1 <= RECORD_BYTES && firstRecord.size <= remaining ? firstRecord : undefined);
     if (reservedRecord) remaining -= reservedRecord.size;
     else if (firstRecord) coverage.capture = "partial";
     const emitPrepared = (row: PreparedCapture): boolean => {
@@ -472,7 +479,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     };
     // The reserved summary's position, recorded when it is emitted and kept current as lines are removed: a sibling's
     // line can equal it byte for byte (same timestamp and excerpt), so its text cannot identify it (#1011).
-    let reservedAt = -1;
+    let reservedAt = -1, priorityAt = -1;
     const emitReserved = () => {
       if (reservedSummary) { reservedAt = lines.length; lines.push(reservedSummary.line); if (reservedSummary.partial) coverage.capture = "partial"; }
     };
@@ -631,8 +638,9 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           // Charge the current header, notices and emitted lines, then both pending reservations.
           remaining = maximum - Buffer.byteLength(buildContext()) - (reservedSummary?.size ?? 0) - (reservedRecord?.size ?? 0);
         }
+        if (priority) priorityAt = lines.length;
         if (reservedRecord) { lines.push(reservedRecord.line); if (reservedRecord.partial) coverage.capture = "partial"; }
-        for (const row of preparedRecords.slice(reservedRecord ? 1 : 0)) emitPrepared(row);
+        for (const row of preparedRecords) if (row !== reservedRecord) emitPrepared(row);
         emitReserved();
         for (const row of preparedSummaries.slice(1)) emitPrepared(row);
       } else {
@@ -665,17 +673,21 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       while (Buffer.byteLength(context) > maximum) {
         const repoIndex = lines.findLastIndex(line => line.startsWith('{"section":"repo",'));
         const reservedIndex = reservedAt;
-        const otherIndex = lines.findLastIndex((_line, index) => index !== reservedIndex);
+        const otherIndex = lines.findLastIndex((_line, index) => index !== reservedIndex && index !== priorityAt);
         const removeIndex = repoIndex >= 0 ? repoIndex : otherIndex;
         if (removeIndex >= 0) {
           const removed = JSON.parse(lines.splice(removeIndex, 1)[0]!) as { section?: Section };
           if (removeIndex < reservedAt) reservedAt--;
+          if (removeIndex < priorityAt) priorityAt--;
           if (removed.section && coverage[removed.section] === "complete") coverage[removed.section] = "partial";
         } else if (candidateLine) candidateLine = undefined;
         else if (transitionLine) transitionLine = undefined;
         else if (reservedIndex >= 0) {
           lines.splice(reservedIndex, 1); reservedAt = -1;
           if (compact) reasons.capture = deferred;
+          if (coverage.capture === "complete") coverage.capture = "partial";
+        } else if (priorityAt >= 0) {
+          lines.splice(priorityAt, 1); priorityAt = -1;
           if (coverage.capture === "complete") coverage.capture = "partial";
         } else break;
         context = buildContext();
