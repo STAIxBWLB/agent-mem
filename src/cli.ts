@@ -2815,7 +2815,7 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     source_unavailable: "check that this client's native transcript root is available, then ingest again",
     source_bound: "review the native source size and supported discovery bounds before retrying",
     cursor_busy: "wait for the active ingest writer, then ingest again",
-    brief_unavailable: "retry ingest to prepare the startup brief from stored capture",
+    brief_unavailable: "retry ingest to prepare the startup brief from stored capture; if it repeats, look for an unsafe brief-capture*.json.tmp in the project's machine directory",
     scope_changed: "run ingest again from the same repository after its scope is stable",
     schema_or_time: "check the native transcript format and timestamps; unreadable records were skipped",
     unsupported_version: "check the reported writer version against the supported ingest contract before retrying",

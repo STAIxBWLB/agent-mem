@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, utimesSync,
 import { join } from "node:path";
 import * as spool from "../src/hook-spool.ts";
 import * as brief from "../src/brief-capture.ts";
-import { briefCacheFile } from "../src/brief-cache.ts";
+import { briefCacheFile, readBriefCache } from "../src/brief-cache.ts";
 import { ingestTranscript, type IngestKind } from "../src/ingest.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
@@ -142,6 +142,49 @@ test("#1224 busy publication retains the Record and reports a retry without repl
   expect(await f.run()).toMatchObject({ errors: 0, remaining: false, read: 0, records: { staged: 0 } });
   expect(f.rows().filter(row => row.event === "Record")).toHaveLength(1);
   expect(startup(f).split(valid)).toHaveLength(2);
+});
+
+test("#1224 the current Record stays cached at every backfill source while older Records commit", async () => {
+  const { f, current, source, ingest } = discovered(4);
+  for (let i = 0; i < 4; i++) source(i);
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project }); store.close();
+  const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+  const seen: boolean[] = [], open = fs.openSync;
+  const spy = spyOn(fs, "openSync").mockImplementation(((name: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+    if (typeof name === "string" && name.endsWith(".jsonl") && name.startsWith(f.env.CODEX_HOME!) && name !== current.file)
+      seen.push(JSON.stringify(readBriefCache(binding, 2)?.rows ?? []).includes("source-3"));
+    return open(name, flags, mode);
+  }) as typeof fs.openSync);
+  try { expect(await ingest()).toMatchObject({ errors: 0, remaining: false, records: { staged: 4 } }); }
+  finally { spy.mockRestore(); }
+  expect(seen.length).toBeGreaterThanOrEqual(3);
+  expect(seen).not.toContain(false);
+});
+
+test("#1224 a transient early publication failure is recovered by the final attempt", async () => {
+  const { f, source, ingest } = discovered(3);
+  for (let i = 0; i < 3; i++) source(i, i === 2 ? f.cwd : f.env.HOME!);
+  const publish = spyOn(brief, "buildCaptureBriefCache").mockImplementationOnce(() => { throw Error("SQLITE_BUSY"); });
+  try {
+    const result = await ingest();
+    expect(result).toMatchObject({ errors: 0, remaining: false, records: { staged: 1 } });
+    expect(result.reason).toBeUndefined();
+    expect(publish).toHaveBeenCalledTimes(2);
+  } finally { publish.mockRestore(); }
+  expect(startup(f)).toContain("source-2");
+});
+
+test("#1224 blocked cache temps keep reporting until they are cleared", async () => {
+  const f = fixture("codex"); f.write(...f.message(valid));
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project }); store.close();
+  const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+  const temps = [briefCacheFile(binding, 2) + ".tmp", briefCacheFile(binding) + ".tmp"];
+  for (const temp of temps) mkdirSync(temp);
+  for (let attempt = 0; attempt < 2; attempt++)
+    expect(await f.run()).toMatchObject({ errors: 1, reason: "brief_unavailable", remaining: true });
+  for (const temp of temps) rmSync(temp, { recursive: true });
+  expect(await f.run()).toMatchObject({ errors: 0, remaining: false, read: 0 });
+  expect(startup(f)).toContain(valid);
 });
 
 test("#1224 a host screen never publishes a shared standalone snapshot", async () => {

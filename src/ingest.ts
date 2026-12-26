@@ -646,23 +646,24 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     }
     const allowance = Math.min(count, maxFiles, candidates.length - tour.offset);
     // Publish the current session before a slow backfill can spend the rest of the hook deadline.
-    // Only a later commit or eviction can require another build during this call.
+    // A backfill commit of a Record or summary removes the cache, so rebuild before the next source.
+    // One early failure waits for the final attempt, which alone reports an unavailable brief.
     let preparedThrough = 0, briefFailed = false;
-    const prepareBrief = (probeMissing: boolean) => {
+    const prepareBrief = (probeMissing: boolean, final = false) => {
       guard();
-      if (!capture || options.policy?.host || briefFailed) return;
+      if (!capture || options.policy?.host || briefFailed && !final) return;
       try {
         if (captureBriefNeedsRefresh(capture, preparedThrough, probeMissing)) {
           buildCaptureBriefCache(capture, { base, project, cwd, builtThrough: capture.briefCommitId, policy: options.policy });
           preparedThrough = capture.briefCommitId;
         }
-      } catch { briefFailed = true; fail("brief_unavailable", true); }
+      } catch { briefFailed = true; if (final) fail("brief_unavailable", true); }
     };
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
     let hasUnreadInput = false;
     for (const { file, id: sourceId } of ordered) {
       if (budget <= 0 || records >= maxRecords || attempted >= allowance) break;
-      if (attempted === 1 && ordered[0] === current) prepareBrief(true);
+      if (attempted && ordered[0] === current) prepareBrief(attempted === 1);
       attempted++;
       const errorsBefore = result.errors;
       let sourceRemaining = false;
@@ -929,7 +930,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     } else result.remaining ||= !completeTour || unfinished;
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
     // Also recover a cache made unavailable by an earlier interrupted ingest, even at EOF.
-    prepareBrief(!preparedThrough);
+    prepareBrief(!preparedThrough, true);
   } catch { fail("scope_changed"); }
   finally { try { rotation?.close(); } finally { capture?.close(); } }
   return result;
