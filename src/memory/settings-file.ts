@@ -364,9 +364,12 @@ export function readHookValues(base: string, repoRoot?: string): ReadonlyMap<str
   return home;
 }
 
-/** Ingest ceilings can only be lowered, so each upper bound is also its built-in value. */
 export function readIngestSettings(base: string) {
-  const values = readHookValues(base);
+  return ingestSettingsFrom(readHookValues(base));
+}
+
+/** Ingest ceilings can only be lowered, so each upper bound is also its built-in value. */
+export function ingestSettingsFrom(values: ReadonlyMap<string, number>) {
   const limit = (key: string) => values.get(key) ?? SETTING_BOUNDS[key]!.max;
   return { maxFiles: limit("ingest.max_files"), maxRecords: limit("ingest.max_records"), maxDepth: limit("ingest.max_depth") };
 }

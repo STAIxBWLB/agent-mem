@@ -52,7 +52,10 @@ test("doctor reads one settings snapshot across pending candidates, brief and ca
   r.note("snapshot"); r.capture("codex", new Date().toISOString());
   const pending = new CandidateStore({ memoryDir: r.memory });
   try { pending.put({ project: r.project, kind: "memory", text: "a candidate" } as never, "public"); } finally { pending.close(); }
-  writeFileSync(file, JSON.stringify({ "brief.session_tokens": 1024, "candidates.age_days": 20 }));
+  const deep = join(process.env.CODEX_HOME!, "sessions", "one", "two");
+  mkdirSync(deep, { recursive: true });
+  writeFileSync(join(deep, "local.jsonl"), JSON.stringify({ type: "session_meta", payload: { cwd: r.cwd } }) + "\n");
+  writeFileSync(file, JSON.stringify({ "brief.session_tokens": 1024, "candidates.age_days": 20, "ingest.max_depth": 1 }));
   const original = fs.openSync;
   let reads = 0;
   const spy = spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
@@ -68,6 +71,7 @@ test("doctor reads one settings snapshot across pending candidates, brief and ca
     expect(reads).toBe(1);
     expect(report.sections.candidates).toMatchObject({ count: 1, oldestExpiresInDays: 20 });
     expect(report.sections.brief.budget).toBe(1024);
+    expect(report.sections.capture.clis.codex.backlog).toEqual({ unreadBytes: 0, partial: true });
   } finally { spy.mockRestore(); }
 }, 30000);
 

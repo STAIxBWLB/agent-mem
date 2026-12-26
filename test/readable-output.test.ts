@@ -466,7 +466,8 @@ test("ingest JSON keeps exact indented bytes and agent capture entry remains all
     expect(await readableCommand(h, ["ingest", "codex"], true, { NO_COLOR: "" })).toMatch(ANSI);
     expect(await readableCommand(h, ["ingest", "codex"], true, { TERM: "dumb" })).toBe(plain);
     const json = await readableCommand(h, ["ingest", "codex", "--json"], true, { CODEX_THREAD_ID: "agent" }, false);
-    expect(json).toBe(JSON.stringify(emptyIngest, null, 2)); expect(json).not.toMatch(ANSI);
+    const codex = { ...emptyIngest, skipReasons: { foreign: 0, alreadyStored: 0, nonCapturable: 0, other: 0 } };
+    expect(json).toBe(JSON.stringify(codex, null, 2)); expect(json).not.toMatch(ANSI);
     expect(await readableCommand(h, ["ingest", "codex", "--json"], false)).toBe(json);
   } finally { if (saved === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = saved; }
 }, 30_000);

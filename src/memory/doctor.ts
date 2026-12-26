@@ -25,7 +25,7 @@ import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { discoverShards } from "./shard-discovery.ts";
 import { countEmptyShards } from "./empty-shards.ts";
 import { SESSION_BRIEF_TOKENS } from "../brief-result.ts";
-import { ignoredSettingsWarning, DOCTOR_SETTINGS, builtInSettings, candidateLifecycle, captureSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
+import { ignoredSettingsWarning, DOCTOR_SETTINGS, builtInSettings, candidateLifecycle, captureSettingsFrom, ingestSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
@@ -40,7 +40,6 @@ import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
 import { readHookProjectCacheStatus } from "../hook-project-cache.ts";
 import { codexBacklog } from "../ingest.ts";
-import { INGEST_LIMITS } from "./settings-io-defaults.ts";
 import { hostIngestSource } from "../ingest-hosts.ts";
 import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, placementProjectInventoryNearBound } from "./sync-placement-project-directories.ts";
 import type { PlacementWriterListing } from "./sync-placement-writer-listing.ts";
@@ -447,7 +446,8 @@ export function captureHint(cli: Cli, registered: boolean, state: CaptureState, 
  * Both come from the same read-only aggregate in one walkShards pass; the machine-wide values are counts and times only, never another project's key, path or rows.
  * An other-shard database that is busy, missing rows table or unreadable makes the machine-wide state `unknown` (not `never`) and is not an error.
  */
-function captureSection(setting: SettingReader, options: DoctorOptions, suiteManagedTargets: ReadonlySet<string>): Section {
+function captureSection(settings: ReturnType<typeof doctorSettings>, options: DoctorOptions, suiteManagedTargets: ReadonlySet<string>): Section {
+  const { setting } = settings;
   const staleMs = setting("doctor.capture_stale_ms", CAPTURE_STALE_MS);
   const keys = [options.project, ...options.aliases];
   const here: Tally = new Map(), machine: Tally = new Map();
@@ -502,7 +502,7 @@ function captureSection(setting: SettingReader, options: DoctorOptions, suiteMan
       local && existsSync(join(shardDir(options.home, options.project), "project.json"))
         ? join(shardMachineDir(options.home, options.project, local), "ingest")
         : join(options.home, "ingest-pending", shardKeyHash(options.project)),
-      setting("ingest.max_depth", INGEST_LIMITS.maxDepth), env) : undefined;
+      ingestSettingsFrom(settings.values).maxDepth, env) : undefined;
     clis[cli] = { ...(backlog ? { backlog } : {}), hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
       machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(walNote ? { source: walNote } : {}), ...(hint ? { hint } : {}) };
   }
@@ -848,7 +848,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     const writers = await writersSection(options);
     const placementSource = placementSourceSection(options.home);
     const retiredIndexes = summarizeRetiredIndexes(planRetiredIndexes(options.home));
-    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(setting, options, curated, copyFailed), capture: captureSection(setting, options, suiteManagedTargets), brief: await briefSection(settings, options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(setting, options), ...hookMetricSections(setting, options.home), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), ...hookProjectCacheSection(options.home), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(setting, options, curated, copyFailed), capture: captureSection(settings, options, suiteManagedTargets), brief: await briefSection(settings, options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(setting, options), ...hookMetricSections(setting, options.home), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), ...hookProjectCacheSection(options.home), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);
