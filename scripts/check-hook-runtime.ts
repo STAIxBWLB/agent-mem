@@ -296,7 +296,8 @@ export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home
   log("queued-recovery-state", { label, paths: final.home, rows: rows.length, pending: final.spoolAfter });
 }
 
-const hookProjectPaths = new Set(["hook-project", "hook-project/<hex64>.json"]);
+const hookProjectBinding = "hook-project/<hex64>.json";
+const hookProjectPaths = new Set(["hook-project", hookProjectBinding]);
 
 // Replay commits the row without publishing the hook's derived project cache.
 function withoutAbsentCache(paths: string[], other: string[], otherRecovered: boolean) {
@@ -401,14 +402,14 @@ export function seededDifference(event: string, run: number, reference: CallResu
     verdict.equal = false;
     verdict.incomplete.push("SessionStart deadline after replacement");
   }
-  // #1232: the one repeat is spent. Equal arms can both lack the cache file, so no other exception applies.
-  const skipped = event === "SessionStart" && Boolean(reference.projectCacheSkip || candidate.projectCacheSkip);
-  if (skipped) {
+  // #1232: equal arms can both lack the cache file, so check each arm on its own. No other exception applies.
+  const uncached = event === "SessionStart" ? [candidate, reference].flatMap(row => cacheProblem(row, row.arm) ?? []) : [];
+  if (uncached.length) {
     verdict.equal = false;
-    verdict.incomplete.push("SessionStart project cache skip after replacement");
+    verdict.incomplete.push(...uncached);
   }
   const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
-  if (((skipped || side !== "equal") && difference({ ...verdict, run, pathDelta: fixturePathDelta(reference.home, candidate.home) }, side, reason, excepted && !skipped)) ||
+  if (((uncached.length || side !== "equal") && difference({ ...verdict, run, pathDelta: fixturePathDelta(reference.home, candidate.home) }, side, reason, excepted && !uncached.length)) ||
       (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) return "seeded " + event + " " + run;
 }
 
@@ -471,6 +472,40 @@ function deadlineOnly(row: SessionObservation, arm: SessionArm, gemini = false):
   return !gemini && ("view" in row ? row.metric : row).projectCacheSkip === "deadline" ? "cache-skip" : undefined;
 }
 
+const pathsOf = (row: SessionObservation) => ("view" in row ? row.view.paths : row.home) ?? [];
+const cacheSkipOf = (row: SessionObservation) => ("view" in row ? row.metric : row).projectCacheSkip;
+// The call that stands after a repeat, with what the repeat changed if it could not replace its original.
+const repeated = new WeakMap<SessionObservation, string[]>();
+
+// A recorded skip explains only cache entries that first appear on the repeat. Any other difference is evidence to keep.
+function changesBesidesCache(first: SessionObservation, next: SessionObservation): string[] {
+  const rest = (row: SessionObservation) => pathsOf(row).filter(path => !hookProjectPaths.has(path));
+  const changed: string[] = [];
+  if ("view" in first && "view" in next) {
+    const before = { ...first.view, paths: rest(first) }, after = { ...next.view, paths: rest(next) };
+    for (const key of Object.keys(before) as (keyof HostView)[]) {
+      if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) changed.push(key);
+    }
+  } else if (!("view" in first) && !("view" in next)) {
+    changed.push(...compareCalls([{ ...first, home: rest(first) }], [{ ...next, home: rest(next) }]).differing);
+  }
+  const count = (row: SessionObservation, name: string) => pathsOf(row).filter(path => path === name).length;
+  if (count(first, hookProjectBinding) || count(next, hookProjectBinding) > 1 ||
+      count(first, "hook-project") > count(next, "hook-project")) changed.push("project cache entries");
+  return changed;
+}
+
+/** Why a SessionStart call has no usable project cache file. Equal arms are not evidence that either wrote it. */
+function cacheProblem(row: SessionObservation, arm: string): string | undefined {
+  const changed = repeated.get(row), event = `see the session-start-replacement event for arm ${arm}`;
+  if (changed?.length) return `${arm} call skipped its project cache and its repeat changed ${changed.join(", ")}; ${event}`;
+  if (cacheSkipOf(row)) return `${arm} call records projectCacheSkip ` + (changed ? `after its one repeat; ${event}` : "and did not qualify for a repeat");
+  // A deadline that cut the brief can also precede the cache write. The omission itself is what fails there.
+  const stdout = "view" in row ? row.view.stdout : row.masked.stdout;
+  if (stdout && !partialDeadline(stdout) && !pathsOf(row).includes(hookProjectBinding))
+    return `${arm} call has no project cache file and recorded no projectCacheSkip`;
+}
+
 // Keep the original observation. Never replace a replacement.
 export function sessionStartCell(cell: string, gemini = false) {
   const counts = { compiled: 0, jit: 0 };
@@ -483,13 +518,14 @@ export function sessionStartCell(cell: string, gemini = false) {
     const timing = (row: SessionObservation) => ({
       wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
     });
-    const stdout = (row: SessionObservation) => "view" in row ? row.view.stdout : row.masked.stdout;
-    const outputChanged = form === "cache-skip" && stdout(next) !== stdout(first);
+    const changed = form === "cache-skip" ? changesBesidesCache(first, next) : [];
     log(gemini ? "before-agent-replacement" : "session-start-replacement", { cell, arm,
-      reason: form === "cache-skip" ? "project-cache-skip" : "deadline", form, ...(outputChanged && { outputChanged }),
+      reason: form === "cache-skip" ? "project-cache-skip" : "deadline", form, ...(changed.length && { changed }),
       original: timing(first), replacement: timing(next), counts });
-    // A cache skip never explains different output. The original still records its skip, so it fails.
-    return outputChanged ? first : next;
+    // A refused original still records its skip, so it fails.
+    const kept = changed.length ? first : next;
+    repeated.set(kept, changed);
+    return kept;
   };
 }
 
@@ -694,7 +730,7 @@ function expectedHostStdout(name: string): string {
 
 function completeHost(row: ManagedCall, arm: SessionArm, gemini: boolean, expected: string): boolean {
   return cleanHost(row, arm, gemini) && !row.beforeAgentOmission && row.metric.sessionStartOmission === undefined &&
-    row.metric.projectCacheSkip === undefined && row.view.stdout === expected;
+    !cacheProblem(row, arm) && row.view.stdout === expected;
 }
 
 // #1209, Path check for part 2: a JIT deadline can precede project cache
@@ -738,9 +774,10 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
   const valid = completeHost(candidate, "compiled", gemini, expected);
   if (valid) {
     warnSlowCall("compiled host " + name, candidate.wallMs, notices);
-    // A JIT call that only skipped its cache printed a whole brief. It never excuses the comparison.
+    // A JIT call that only skipped its cache printed a whole brief. It never excuses the comparison,
+    // and neither does a repeat that omitted its brief and still records a skip.
     const omitted = (row: ManagedCall) => ["empty", "partial"].includes(deadlineOnly(row, "jit", gemini) ?? "");
-    if (omitted(jit) && omitted(reference)) {
+    if (omitted(jit) && omitted(reference) && !cacheSkipOf(reference)) {
       const checks = [deadlinePaths(candidate, jit), deadlinePaths(candidate, reference)];
       const pathDeltas = checks.map(check => check.delta);
       if (!checks.every(check => check.valid)) {
@@ -755,7 +792,8 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
   }
   const reason = candidate.view.stdout === expected ? "host-mismatch" :
     "Compiled output differs from the pinned fixture output. For intentional changes, update expectedHostStdout in scripts/check-hook-runtime.ts.";
-  difference({ name, event, ...hostComparisonDiagnostics(candidate, reference) }, valid ? "unresolved" : "compiled", reason, false);
+  const uncached = [cacheProblem(candidate, "compiled"), cacheProblem(reference, "jit")].filter(Boolean);
+  difference({ name, event, ...(uncached.length && { uncached }), ...hostComparisonDiagnostics(candidate, reference) }, valid ? "unresolved" : "compiled", reason, false);
   return "failed";
 }
 

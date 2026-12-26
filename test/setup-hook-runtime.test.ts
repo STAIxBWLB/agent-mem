@@ -724,10 +724,11 @@ test("#1146 diagnostics accept only fixed reasons for silent SessionStart calls"
 
 const sessionSeed = comparableRow({ project: "project@<hex8>", paths: [], agent: "fixture", event: "PostToolUse",
   excerpt: "p3 public capture fixture", tool: null, status: null });
+const sessionCache = ["hook-project", "hook-project/<hex64>.json"];
 function sessionCall(arm: "compiled" | "jit", empty: boolean): CallResult {
   const stdout = empty ? "" : JSON.stringify({ hookSpecificOutput: { additionalContext: "p3-work-marker" } });
   return { arm, run: 0, event: "SessionStart", exit: 0, signal: null, masked: { stdout, stderr: "" },
-    stdoutBytes: stdout.length, wallMs: 150, handlerMs: 125, rssMB: 31, home: [], rows: [sessionSeed],
+    stdoutBytes: stdout.length, wallMs: 150, handlerMs: 125, rssMB: 31, home: empty ? [] : sessionCache, rows: [sessionSeed],
     spoolAfter: 1, ownRow: "none", transpilerFiles: 0, outcome: "complete", metric: "[]",
     ...(arm === "compiled" && { hookRuntime: "parent" }), ...(empty && { sessionStartOmission: "deadline" }) };
 }
@@ -848,6 +849,10 @@ for (const arm of ["compiled", "jit"] as const) {
   });
 }
 
+const cacheProblems = (logs: { mock: { calls: unknown[][] } }): string[] =>
+  logs.mock.calls.map(([line]) => JSON.parse(String(line))).findLast(row => row.kind === "comparison")
+    .incomplete.filter((line: string) => line.includes("roject cache") || line.includes("projectCacheSkip"));
+
 test("#1232 diagnostics accept only the exact recorded cache skip of a SessionStart", () => {
   const skip = { projectCacheSkip: "deadline" as const };
   expect(cacheSkipDiagnostic("SessionStart", skip)).toEqual(skip);
@@ -858,7 +863,7 @@ test("#1232 diagnostics accept only the exact recorded cache skip of a SessionSt
 });
 
 for (const arm of ["compiled", "jit"] as const) {
-  const cached = ["hook-project", "hook-project/<hex64>.json", "roots.jsonl"];
+  const cached = [...sessionCache, "roots.jsonl"], other = arm === "jit" ? "compiled" : "jit";
   const full = (side: "compiled" | "jit"): CallResult => ({ ...sessionCall(side, false), home: cached });
   const skipped = (side: "compiled" | "jit"): CallResult => ({ ...full(side), home: ["hook-project", "roots.jsonl"], projectCacheSkip: "deadline" });
   const unexpected = async (): Promise<never> => { throw Error("unexpected SessionStart retake"); };
@@ -873,7 +878,7 @@ for (const arm of ["compiled", "jit"] as const) {
       expect(await cell(arm, skip, async () => good)).toBe(good);
       const event = logs.mock.calls.map(([line]) => JSON.parse(line)).find(row => row.kind === "session-start-replacement");
       expect(event).toMatchObject({ arm, reason: "project-cache-skip", form: "cache-skip" });
-      expect(event).not.toHaveProperty("outputChanged");
+      expect(event).not.toHaveProperty("changed");
       // The allowance is shared with the empty and partial forms, in either order.
       expect(compare(await cell(arm, skip, unexpected))).toBeDefined();
       expect(compare(await cell(arm, sessionCall(arm, true), unexpected))).toBeDefined();
@@ -883,7 +888,9 @@ for (const arm of ["compiled", "jit"] as const) {
       // A second skip fails, also when the other arm skipped and every file matches.
       const again = await sessionStartCell("seeded 0")(arm, skip, async () => skip);
       expect(compare(again)).toBeDefined();
-      expect(compare(again, skipped(arm === "jit" ? "compiled" : "jit"))).toBeDefined();
+      expect(compare(again, skipped(other))).toBeDefined();
+      expect(cacheProblems(logs)).toEqual(["compiled", "jit"].map(side => `${side} call records projectCacheSkip ` + (side === arm
+        ? `after its one repeat; see the session-start-replacement event for arm ${arm}` : "and did not qualify for a repeat")));
     } finally { logs.mockRestore(); }
   });
 
@@ -893,17 +900,37 @@ for (const arm of ["compiled", "jit"] as const) {
       const silent = { ...skip, projectCacheSkip: undefined };
       expect(await sessionStartCell("seeded 0")(arm, silent, unexpected)).toBe(silent);
       expect(compare(silent)).toBeDefined();
+      // Equal inventories do not excuse two arms that both lack the file for no recorded reason.
+      const uncached = (side: "compiled" | "jit") => ({ ...full(side), home: ["hook-project", "roots.jsonl"] });
+      expect(compare(uncached(arm), uncached(other))).toBeDefined();
+      expect(cacheProblems(logs)).toEqual(["compiled", "jit"].map(side => `${side} call has no project cache file and recorded no projectCacheSkip`));
+      expect(compare(await sessionStartCell("seeded 0")(arm, skip, async () => uncached(arm)), uncached(other))).toBeDefined();
       for (const patch of [{ exit: 1 }, { signal: "SIGTERM" }, { rows: [] }, { spoolAfter: 0 }, { metric: "none" },
         { metric: '[["captureDrops",1]]' }, { hookRuntime: "pair" }, { event: "Stop" }, { masked: { ...skip.masked, stderr: "error" } }]) {
         const bad = { ...skip, ...patch };
         expect(await sessionStartCell("seeded 0")(arm, bad, unexpected)).toBe(bad);
       }
+      // A deadline that cut the brief explains the missing file by itself.
+      expect(compare({ ...sessionCall(arm, true), home: [] })).toBeDefined();
+      expect(cacheProblems(logs)).toEqual([]);
       const stdout = sessionOutput("p3-work-marker changed");
-      const changed = { ...good, masked: { stdout, stderr: "" }, stdoutBytes: stdout.length };
-      const kept = await sessionStartCell("seeded 0")(arm, skip, async () => changed);
-      expect(kept).toBe(skip);
-      expect(compare(kept)).toBeDefined();
-      expect(logs.mock.calls.map(([line]) => JSON.parse(line)).find(row => row.kind === "session-start-replacement")).toMatchObject({ outputChanged: true });
+      // The skip explains only the cache entries. The original stands when anything else differs.
+      const cases: [CallResult, CallResult, string][] = [
+        [skip, { ...good, masked: { stdout, stderr: "" }, stdoutBytes: stdout.length }, "stdout"],
+        [{ ...skip, home: ["hook-project"] }, good, "home paths"],
+        [{ ...skip, home: [...skip.home!, "unexpected"] }, good, "home paths"],
+        [skip, { ...good, rows: [sessionSeed, "extra"] }, "capture rows"],
+        [{ ...skip, home: cached }, good, "project cache entries"],
+        [skip, { ...good, home: ["roots.jsonl"] }, "project cache entries"],
+        [skip, { ...good, home: [...sessionCache, sessionCache[1]!, "roots.jsonl"] }, "project cache entries"],
+      ];
+      for (const [first, next, changed] of cases) {
+        const kept = await sessionStartCell("seeded 0")(arm, first, async () => next);
+        expect(kept).toBe(first);
+        expect(logs.mock.calls.map(([line]) => JSON.parse(line)).findLast(row => row.kind === "session-start-replacement")).toMatchObject({ arm, changed: [changed] });
+        expect(compare(kept)).toBeDefined();
+        expect(cacheProblems(logs)).toEqual([`${arm} call skipped its project cache and its repeat changed ${changed}; see the session-start-replacement event for arm ${arm}`]);
+      }
     } finally { logs.mockRestore(); }
   });
 }
