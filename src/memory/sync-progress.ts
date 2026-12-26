@@ -14,7 +14,7 @@ import { processLiveness, processSignature, type Liveness } from "./platform.ts"
 
 export const SYNC_PROGRESS_SCHEMA = "agent-mem.sync-progress/v1", SYNC_PROGRESS_INTERVAL_MS = 1000, SYNC_PROGRESS_DIR = "sync-status";
 const MAX_OPERATIONS = 8, MAX_BYTES = 4096, MAX_NAMES = 64;
-const PHASES = ["writer-verification", "remote-verification", "source-capture", "policy-evaluation", "dependency-decisions", "artifact-construction",
+const PHASES = ["writer-verification", "lock-wait", "remote-verification", "source-capture", "policy-evaluation", "dependency-decisions", "artifact-construction",
   "publication-plan", "journal", "publication", "acknowledgment", "import", "receipt"] as const;
 const UNITS = ["rows", "records", "objects"] as const, STATES = ["running", "succeeded", "failed", "cancelled", "interrupted"] as const;
 const CAUSES = ["bound", "unknown-outcome", "unavailable", "cancelled"] as const;
@@ -185,6 +185,7 @@ function validate(value: unknown, operationId: string): { snapshot: SyncStatusSn
     || ![v.attempt, v.startedUnixMs, v.elapsedMs, v.phaseElapsedMs, v.lastWorkProgressUnixMs, v.lastAliveUnixMs].every(count)
     || !proofs || !count(proofs.complete) || !count(proofs.fence) || !owner || !count(owner.pid) || owner.signature !== undefined && (typeof owner.signature !== "string" || owner.signature.length > 256)
     || v.unit !== undefined && (!(UNITS as readonly unknown[]).includes(v.unit) || !count(v.completed)) || v.total !== undefined && !count(v.total)
+    || v.lockWait !== undefined && v.lockWait !== true
     || v.skipped !== undefined && (v.skipped !== "busy" || v.state !== "cancelled" || v.cause !== undefined || v.category !== undefined)
     || v.cause !== undefined && !(CAUSES as readonly unknown[]).includes(v.cause)
     || v.category !== undefined && !(PLACEMENT_REFUSAL_CATEGORIES as readonly unknown[]).includes(v.category)
@@ -194,7 +195,7 @@ function validate(value: unknown, operationId: string): { snapshot: SyncStatusSn
       || inventory.truncated !== undefined && inventory.truncated !== true
       || inventory.outcomes !== undefined && (!Array.isArray(inventory.outcomes) || inventory.outcomes.length > MAX_REALM_OUTCOMES
         || inventory.outcomes.some((item: unknown) => !item || typeof item !== "object" || !realmLabel((item as { realm?: unknown }).realm) || !(SYNC_REALM_OUTCOMES as readonly unknown[]).includes((item as { outcome?: unknown }).outcome))))) return undefined;
-  const snapshot: SyncStatusSnapshot = { schema: SYNC_PROGRESS_SCHEMA, operationId, state: v.state as SyncProgressState, phase: v.phase as SyncProgressPhase, attempt: v.attempt as number,
+  const snapshot: SyncStatusSnapshot = { schema: SYNC_PROGRESS_SCHEMA, operationId, state: v.state as SyncProgressState, phase: v.lockWait ? "lock-wait" : v.phase as SyncProgressPhase, attempt: v.attempt as number,
     startedUnixMs: v.startedUnixMs as number, elapsedMs: v.elapsedMs as number, phaseElapsedMs: v.phaseElapsedMs as number,
     ...(v.unit !== undefined ? { unit: v.unit as SyncProgressUnit, completed: v.completed as number, ...(v.total !== undefined ? { total: v.total as number } : {}) } : {}),
     ...(counts ? { counts: { permitted: counts.permitted as number, local: counts.local as number, declined: counts.declined as number, held: counts.held as number } } : {}),
@@ -217,8 +218,11 @@ function load(dir: string, name: string): { snapshot: SyncStatusSnapshot; owner:
  */
 export function syncProgressSidecar(home: string, owner: Owner = { pid: process.pid, ...(processSignature(process.pid) ? { signature: processSignature(process.pid)! } : {}) }): SyncProgressSink {
   const dir = join(home, SYNC_PROGRESS_DIR); let ready = false;
+  // #1222: older status readers reject unknown phases. Preserve the enclosing phase on disk.
+  let enclosing: SyncProgressPhase = "writer-verification";
   return snapshot => {
-    const body = JSON.stringify({ ...snapshot, owner }) + "\n";
+    if (snapshot.phase !== "lock-wait") enclosing = snapshot.phase;
+    const body = JSON.stringify({ ...snapshot, ...(snapshot.phase === "lock-wait" ? { phase: enclosing, lockWait: true } : {}), owner }) + "\n";
     if (Buffer.byteLength(body) > MAX_BYTES) throw new Error("sync status exceeds its byte bound");
     if (!ready) {
       mkdirSync(dir, { mode: 0o700, recursive: true }); if (!privateDirectory(dir)) throw new Error("sync status directory unavailable");
