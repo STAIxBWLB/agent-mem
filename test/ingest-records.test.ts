@@ -65,9 +65,8 @@ function discovered(count: number) {
       f.message(valid.replace("stale cache", "source-" + index)).map(line).join(""));
   };
   const current = files.at(-1)!;
-  process.env.CODEX_THREAD_ID = current.id;
-  const ingest = (maxFiles?: number) => ingestTranscript("codex", { base: f.base, cwd: f.cwd, maxFiles });
-  return { f, current, source, ingest };
+  const ingest = (maxFiles?: number, thread: string = current.id) => ingestTranscript("codex", { base: f.base, cwd: f.cwd, maxFiles, thread });
+  return { f, files, current, source, ingest };
 }
 
 test("#1224 existing Codex shard gives the current file a first turn and finishes older files", async () => {
@@ -91,6 +90,33 @@ test("#1224 existing Codex shard gives the current file a first turn and finishe
   expect(f.rows().filter(row => row.event === "Record")).toHaveLength(2);
 });
 
+// Codex passes the ending thread only on the hook's stdin. The variable names the parent when Codex starts inside a Codex shell.
+for (const inherited of [false, true]) test(`#1224 the registered SessionEnd hook puts the ending session first${inherited ? " over an inherited thread" : ""}`, () => {
+  const { f, source, current, files } = discovered(33);
+  for (let i = 0; i < 33; i++) source(i, i > 30 ? f.cwd : f.env.HOME!);
+  const { CODEX_THREAD_ID: _, ...env } = f.env;
+  const child = Bun.spawnSync(["/bin/sh", "-c", `'${process.execPath}' --smol '${hookBin}' ingest codex --json`], {
+    cwd: f.cwd, env: { ...env, ...(inherited ? { CODEX_THREAD_ID: files[31]!.id } : {}) }, stdout: "pipe", stderr: "pipe", timeout: 30_000,
+    stdin: Buffer.from(JSON.stringify({ session_id: current.id, transcript_path: current.file, cwd: f.cwd, hook_event_name: "SessionEnd", reason: "other" })),
+  });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(JSON.parse(child.stdout.toString())).toMatchObject({ files: 32, remaining: true, errors: 0 });
+  expect(startup(f)).toContain("source-32");
+}, 40_000);
+
+test("#1224 a silent open stdin falls back to CODEX_THREAD_ID and never holds ingest", async () => {
+  const { f, source, current } = discovered(33);
+  for (let i = 0; i < 33; i++) source(i, i > 30 ? f.cwd : f.env.HOME!);
+  const child = Bun.spawn([process.execPath, "--smol", hookBin, "ingest", "codex", "--json"], {
+    cwd: f.cwd, env: { ...f.env, CODEX_THREAD_ID: current.id }, stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout: 30_000,
+  });
+  const receipt = await new Response(child.stdout).text();
+  expect(await child.exited).toBe(0);
+  child.stdin.end();
+  expect(JSON.parse(receipt)).toMatchObject({ files: 32, remaining: true, errors: 0 });
+  expect(startup(f)).toContain("source-32");
+}, 40_000);
+
 test("#1224 one file per call still advances backfill while the hinted transcript grows", async () => {
   const { f, current, source, ingest } = discovered(3);
   for (let i = 0; i < 3; i++) source(i);
@@ -105,10 +131,10 @@ for (const hint of ["path", "foreign"] as const) test(`#1224 Codex ${hint} hint 
   const { f, source, ingest } = discovered(2);
   source(0); source(1, f.env.HOME!);
   f.write(...f.message(valid));
-  if (hint === "path") process.env.CODEX_THREAD_ID = f.file;
-  const first = await ingest(1);
+  const thread = hint === "path" ? f.file : undefined;
+  const first = await ingest(1, thread);
   expect(first).toMatchObject({ files: 1, errors: 0, remaining: true, records: { staged: hint === "path" ? 1 : 0 } });
-  await ingest(1);
+  await ingest(1, thread);
   expect(f.rows().filter(row => row.event === "Record").map(row => row.excerpt)).toEqual([valid.replace("stale cache", "source-0")]);
 });
 

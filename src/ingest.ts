@@ -29,6 +29,8 @@ export interface IngestOptions {
   /** Trusted host/test seam. The ordinary CLI discovers native roots instead. */
   files?: readonly string[];
   since?: string; policy?: StandalonePolicyOptions; maxBytes?: number; maxFiles?: number;
+  /** Untrusted Codex thread id. It orders discovered sources and never adds one. */
+  thread?: string;
 }
 export interface IngestReceipt {
   files: number; read: number; imported: number; skipped: number; spooled: number; remaining: boolean; errors: number;
@@ -606,7 +608,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (!rotation) { fail("cursor_busy", true); return result; }
     // A thread id is an ordering hint only. Never construct a path from it or enlarge discovery.
     // Every source still passes the ordinary descriptor, project, main-session and policy checks.
-    const thread = kind === "codex" && options.files === undefined ? process.env.CODEX_THREAD_ID : undefined;
+    const thread = kind === "codex" && options.files === undefined ? options.thread : undefined;
     const matches = thread && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(thread)
       ? candidates.filter(({ file }) => basename(file).startsWith("rollout-") && file.endsWith(`-${thread}.jsonl`)) : [];
     const current = matches.length === 1 ? matches[0] : undefined;
