@@ -109,8 +109,11 @@ function sectionFact(name: string, detail: Record<string, unknown>, now: number)
     ? `largest source may need up to ${detail.requiredBytes} bytes, limit ${detail.limitBytes} bytes`
     : `freshness estimate unavailable, limit ${detail.limitBytes} bytes`];
   if (name === "capture" && detail.clis && typeof detail.clis === "object") {
-    return Object.entries(detail.clis as Record<string, Record<string, unknown>>).map(([cli, row]) =>
+    const lines = Object.entries(detail.clis as Record<string, Record<string, unknown>>).map(([cli, row]) =>
       `${cli} hook ${row.hook}${row.setup ? ` (${row.setup})` : ""}, capture ${row.capture}${row.lastCaptureAt ? ` ${relativeTime(String(row.lastCaptureAt), now)}` : ""}, ${row.rows} rows; machine-wide ${row.machineCapture ?? "unknown"}${row.machineLastCaptureAt ? ` ${relativeTime(String(row.machineLastCaptureAt), now)}` : ""}${row.note ? `, ${row.note}` : ""}${row.source ? `, ${row.source}` : ""}`);
+    const backlog = (detail.clis as { codex?: { backlog?: { unreadBytes: number; partial: boolean } } }).codex?.backlog;
+    if (backlog) lines.push(`codex project backlog, estimated ${humanBytes(backlog.unreadBytes)} unread${backlog.partial ? " (partial)" : ""}`);
+    return lines;
   }
   if (name === "cadence") {
     const sync = (detail.sync ?? {}) as Record<string, unknown>, ingest = (detail.ingest ?? {}) as Record<string, string>;

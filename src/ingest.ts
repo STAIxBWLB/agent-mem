@@ -21,7 +21,7 @@ import { drainHookCaptures, stageTranscriptCapture } from "./hook-spool.ts";
 import { recordIntakeCounts, recordRefusal, type RecordIntakeCounts, type RecordDropReason } from "./hook-record.ts";
 import { IngestRecordReader, recordMainHeader, type NativeRecordTurn } from "./ingest-records.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
+import { effectiveAliases, shardDir, shardKeyHash, shardMachineDir } from "./memory/shard.ts";
 
 export type IngestKind = "codex" | "kimi" | "pi" | "qwen";
 export interface IngestOptions {
@@ -41,6 +41,8 @@ export interface IngestReceipt {
   /** With `unsupported_version` (#136): the first native writer version seen that this decoder does not support. A validated version token, never transcript text. */
   version?: string;
   records?: RecordIntakeCounts;
+  /** Codex only. These disjoint counts describe skipped source rows, independently of Record intake. */
+  skipReasons?: { foreign: number; alreadyStored: number; nonCapturable: number; other: number };
 }
 
 type Scope = "own" | "foreign" | "unknown";
@@ -91,6 +93,64 @@ function anchor(fd: number, offset: number): string {
   const from = Math.max(0, offset - ANCHOR_BYTES);
   return hash(readBytes(fd, from, offset - from));
 }
+// Inspect a bounded copy. Neither ordering nor doctor takes a lease, opens SQLite on
+// the live file, or promotes a pending cursor. A busy or suspect snapshot is unknown.
+type CursorHint = Pick<Position, "identity" | "offset" | "anchor" | "scope">;
+function cursorHint(file: string, budget: { bytes: number }): CursorHint | null | undefined {
+  const fd = publicFile(file);
+  try {
+    const stat = fstatSync(fd);
+    if (stat.size > MAX_CURSOR_BYTES || stat.size > budget.bytes || !stat.size ||
+        ["-journal", "-wal", "-shm"].some(suffix => existsSync(file + suffix))) return;
+    budget.bytes -= stat.size;
+    const data = readBytes(fd, 0, stat.size);
+    if (data.length !== stat.size || fstatSync(fd).mtimeMs !== stat.mtimeMs) return;
+    const db = Database.deserialize(data, { readonly: true });
+    try {
+      if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cursor'").get()) return;
+      return db.query("SELECT identity, offset, anchor, scope FROM cursor WHERE id=1 AND token IS NULL").get() as CursorHint | null;
+    } finally { db.close(); }
+  } finally { closeSync(fd); }
+}
+
+type ProbeBudget = { bytes: number; headers: number };
+/** Last known project scope only. A later turn_context can change it in either direction. */
+function codexUnread(file: string, directory: string | undefined, cwd: string, screen: (value: unknown) => boolean, budget: ProbeBudget, pending?: string): number | undefined {
+  let fd: number | undefined;
+  try {
+    fd = publicFile(file);
+    const stat = fstatSync(fd);
+    if (directory || pending) {
+      const name = hash("codex\n" + file) + ".db";
+      const target = directory && join(directory, name), staged = pending && join(pending, name);
+      let cursor = target && lstatSync(target, { throwIfNoEntry: false }) ? target : undefined;
+      // moveCursor treats a pending copy as stale once the shard cursor exists.
+      if (!cursor && staged && lstatSync(staged, { throwIfNoEntry: false })) cursor = staged;
+      if (cursor) {
+        const saved = cursorHint(cursor, budget);
+        if (!saved || saved.identity !== sourceIdentity(stat) || !Number.isSafeInteger(saved.offset) || saved.offset < 0 || saved.offset > stat.size) return;
+        const size = Math.min(saved.offset, ANCHOR_BYTES);
+        if (size > budget.bytes) return;
+        budget.bytes -= size;
+        if (saved.anchor !== anchor(fd, saved.offset)) return;
+        if (saved.offset === stat.size) return 0;
+        if (saved.offset) return saved.scope === "own" ? stat.size - saved.offset : undefined;
+      }
+    }
+    if (!budget.headers) return;
+    const size = Math.min(stat.size, 32 * 1024, budget.bytes);
+    budget.bytes -= size;
+    const bytes = readBytes(fd, 0, size), newline = bytes.indexOf(10);
+    if (newline < 0) return;
+    budget.headers--;
+    const raw: unknown = JSON.parse(utf8.decode(bytes.subarray(0, newline)));
+    // Never run Git or create a pending directory for an untrusted ordering hint.
+    if (object(raw) && raw.type === "session_meta" && object(raw.payload) && typeof raw.payload.cwd === "string" &&
+        isAbsolute(raw.payload.cwd) && screen(headerScreen("codex", raw)) && realPath(raw.payload.cwd) === cwd) return stat.size;
+  } catch { /* The leased reader still attempts this source and reports failures. */ }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 function privateDirectory(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!lstatSync(dir).isDirectory() || lstatSync(dir).isSymbolicLink()) throw new Error("cursor unavailable");
@@ -213,7 +273,7 @@ function lease(file: string): { position: Position; save(value: Position): void;
   }
 }
 
-type Discovery = { files: string[]; preferred: Set<string>; bounded: boolean; unavailable: boolean; discoveryLimit?: IngestReceipt["discoveryLimit"] };
+type Discovery = { files: string[]; preferred: Set<string>; bounded: boolean; unavailable: boolean; incomplete?: boolean; discoveryLimit?: IngestReceipt["discoveryLimit"] };
 const pathInside = (root: string, path: string): string | undefined => {
   const rel = relative(root, path);
   return rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel : undefined;
@@ -300,14 +360,14 @@ function discoverKimiIndex(folder: string, root: string, cwd: string): KimiIndex
 }
 
 /** Native roots only. Discovery never follows a directory symlink or enters an unbounded tree. */
-function discover(kind: IngestKind, cwd: string, maxDepth: number): Discovery {
+function discover(kind: IngestKind, cwd: string, maxDepth: number, env: NodeJS.ProcessEnv = process.env): Discovery {
   if (kind === "qwen") return { ...discoverQwen(), preferred: new Set<string>() };
-  const roots = nativeRoots(kind), seen = new Set<string>(), preferred = new Set<string>();
-  const files: string[] = []; let visited = 0, bounded = false, rootsRead = 0;
+  const roots = nativeRoots(kind, env), seen = new Set<string>(), preferred = new Set<string>();
+  const files: string[] = []; let visited = 0, bounded = false, rootsRead = 0, incomplete = false;
   const walk = (folder: string, depth: number, deleted?: ReadonlySet<string>) => {
     if (depth > maxDepth) { bounded = true; return; }
     let dir: ReturnType<typeof opendirSync>;
-    try { if (lstatSync(folder).isSymbolicLink()) return; dir = opendirSync(folder); if (depth === 0) rootsRead++; } catch { return; }
+    try { if (lstatSync(folder).isSymbolicLink()) return; dir = opendirSync(folder); if (depth === 0) rootsRead++; } catch { incomplete = true; return; }
     try {
       for (let item = dir.readSync(); item; item = dir.readSync()) {
         if (++visited > MAX_DISCOVERY) { bounded = true; break; }
@@ -321,7 +381,8 @@ function discover(kind: IngestKind, cwd: string, maxDepth: number): Discovery {
     } finally { dir.closeSync(); }
   };
   for (const { folder } of roots) {
-    const root = inspectNativeRoot(folder);
+    const root = inspectNativeRoot(folder, env.HOME?.trim() || undefined);
+    if (root.state === "unsafe") incomplete = true;
     if (root.state !== "ready" || seen.has(root.path)) continue;
     seen.add(root.path);
     if (kind === "kimi") {
@@ -335,8 +396,36 @@ function discover(kind: IngestKind, cwd: string, maxDepth: number): Discovery {
     }
     walk(root.path, 0);
   }
-  return { files: files.sort(), preferred, bounded, unavailable: rootsRead === 0,
+  return { files: files.sort(), preferred, bounded, incomplete, unavailable: rootsRead === 0,
     ...(kind === "kimi" && bounded ? { discoveryLimit: "tree" } : {}) };
+}
+
+/** A snapshot of unread bytes in sources last attributed to this project, never a count of eligible rows. */
+export function codexBacklog(base: string, cwd: string, project: string, machine: string | undefined, maxDepth: number, env: NodeJS.ProcessEnv) {
+  let unreadBytes = 0, partial = false;
+  const probes = { bytes: DEFAULT_BYTES, headers: MAX_FILES };
+  try {
+    const found = discover("codex", cwd, maxDepth, env);
+    partial = found.bounded || !!found.incomplete || found.files.length > MAX_FILES;
+    if (!found.files.length && !partial) return;
+    // Work lists can create a shard before ingest migrates its pending cursors.
+    const pending = join(base, "ingest-pending", shardKeyHash(project));
+    let directory: string | undefined;
+    if (existsSync(join(shardDir(base, project), "project.json"))) {
+      if (!machine) return { unreadBytes, partial: true };
+      directory = join(shardMachineDir(base, project, machine), "ingest");
+    }
+    if (canonicalPath(pending) !== pending || directory && canonicalPath(directory) !== directory) return { unreadBytes, partial: true };
+    const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd));
+    // Prefer the newest date-named rollouts when discovery exceeds the inspection cap.
+    for (const file of found.files.slice(-MAX_FILES).reverse()) {
+      if (!probes.bytes) { partial = true; break; }
+      const unread = codexUnread(file, directory, cwd, policy.screenStandalone, probes, pending);
+      if (unread === undefined || !Number.isSafeInteger(unreadBytes + unread)) partial = true;
+      else unreadBytes += unread;
+    }
+  } catch { partial = true; }
+  return { unreadBytes, partial };
 }
 
 /** Only the native projects/<one directory>/chats/*.jsonl layout, never settings or account files. */
@@ -507,6 +596,11 @@ function extract(kind: IngestKind, raw: Record<string, any>, project: string): C
 export async function ingestTranscript(kind: IngestKind, options: IngestOptions): Promise<IngestReceipt> {
   const recordCounts = recordIntakeCounts(kind !== "qwen");
   const result: IngestReceipt = { records: recordCounts, files: 0, read: 0, imported: 0, skipped: 0, spooled: 0, remaining: false, errors: 0 };
+  if (kind === "codex") result.skipReasons = { foreign: 0, alreadyStored: 0, nonCapturable: 0, other: 0 };
+  const skip = (reason: keyof NonNullable<IngestReceipt["skipReasons"]> = "other") => {
+    result.skipped++;
+    if (result.skipReasons) result.skipReasons[reason]++;
+  };
   if (kind === "kimi") result.unreachable = false;
   const limitDiscovery = (limit: KimiDiscoveryLimit) => {
     result.unreachable = true;
@@ -615,6 +709,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const fingerprint = hash(JSON.stringify([since ?? "", candidates.map(item => [item.id, item.stamp]), ...(current ? [current.id] : [])]));
     const tour = rotation.position;
     const backfillDue = tour.protocol === "rotation-backfill";
+    const changed = tour.scope === "own" && tour.anchor !== fingerprint;
     // Save the position before resetting coverage. An append invalidates the count, but the
     // next attempt still follows the last wire in preference order, even across smaller IDs.
     const hasPreferred = candidates[0]!.preferred;
@@ -638,15 +733,34 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     } else {
       start = Math.max(0, candidates.findIndex(item => item.id > tour.identity));
     }
-    const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
-    // Offer a changed tour's current source once. If it consumed the entire call,
-    // even a continuously growing transcript owes the next turn to backfill.
-    const early = current && !tour.offset && !backfillDue ? ordered.indexOf(current) : -1;
-    if (early > 0) {
-      tour.identity ||= ordered.at(-1)!.id;
-      ordered.unshift(...ordered.splice(early, 1));
+    const ring = [...candidates.slice(start), ...candidates.slice(0, start)];
+    const left = candidates.length - tour.offset, limit = Math.min(count, maxFiles);
+    const ordered = ring.slice(0, Math.min(limit, left));
+    const priority = new Set<string>();
+    let budget = bytes, records = 0;
+    if (kind === "codex" && options.files === undefined && !backfillDue) {
+      if (current && (!tour.offset || tour.scope === "own")) {
+        // A hint can earn another turn even after its slot in the ring passed.
+        priority.add(current.id);
+        const index = ordered.indexOf(current);
+        if (index >= 0) ordered.splice(index, 1);
+        ordered.unshift(current);
+        if (ordered.length > limit) ordered.pop();
+      } else if (!current && !changed && !options.policy?.host && bytes > MAX_RECORD * 2) {
+        // Charge hints against the same limits. Leave enough for any legal record.
+        const probes = { bytes: Math.floor(bytes / 4), headers: Math.floor(maxRecords / 4) };
+        budget -= probes.bytes; records += probes.headers;
+        for (const item of ordered) {
+          if (!probes.bytes) break;
+          if (codexUnread(item.file, directory, cwd, policy.screenStandalone, probes)) priority.add(item.id);
+        }
+        budget += probes.bytes; records -= probes.headers;
+        ordered.sort((a, b) => Number(priority.has(b.id)) - Number(priority.has(a.id)));
+      }
     }
-    const allowance = Math.min(count, maxFiles, candidates.length - tour.offset);
+    if (priority.size) tour.identity ||= ring.at(-1)!.id;
+    const visited = new Set<string>();
+    let covered = 0;
     // Publish the current session before a slow backfill can spend the rest of the hook deadline.
     // A backfill commit of a Record or summary removes the cache, so rebuild before the next source.
     // One early failure waits for the final attempt, which alone reports an unavailable brief.
@@ -661,14 +775,14 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         }
       } catch { briefFailed = true; if (final) fail("brief_unavailable", true); }
     };
-    let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
+    let attempted = 0, unfinished = tour.scope === "own";
     let hasUnreadInput = false;
     for (const { file, id: sourceId } of ordered) {
-      if (budget <= 0 || records >= maxRecords || attempted >= allowance) break;
+      if (budget <= 0 || records >= maxRecords) break;
       if (attempted && current) prepareBrief(attempted === 1);
       attempted++;
       const errorsBefore = result.errors;
-      let sourceRemaining = false;
+      let sourceRemaining = false, progressed = false;
       let fd: number | undefined, cursor: ReturnType<typeof lease> = undefined;
       try {
         fd = publicFile(file);
@@ -801,7 +915,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             const unread = window.length - consumed;
             if (unread > MAX_RECORD) {
               // Confirmed oversized without parsing it. Later calls discard bounded chunks through its newline.
-              records++; result.read++; result.skipped++; fail("source_bound");
+              records++; result.read++; skip(); fail("source_bound");
               if (recordReader) await intakeRecords(recordReader.finish("record_length"));
               position.offset = from + window.length; position.skipping = 1;
               position.anchor = anchor(fd, position.offset); cursor.save(position);
@@ -812,7 +926,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
           records++; result.read++;
           let raw: unknown, inert = false;
           try { if (line.length > MAX_RECORD) throw new Error("record bound"); raw = JSON.parse(utf8.decode(line)); if (!object(raw)) throw new Error("record shape"); }
-          catch { fail("schema_or_time"); result.skipped++; if (recordReader) await intakeRecords(recordReader.finish("record_invalid")); }
+          catch { fail("schema_or_time"); skip(); if (recordReader) await intakeRecords(recordReader.finish("record_invalid")); }
           if (object(raw)) {
             const context = kind === "codex" && ["session_meta", "turn_context"].includes(raw.type) ? raw.payload
               : kind === "pi" && raw.type === "session" ? raw : undefined;
@@ -836,9 +950,9 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
               kind === "kimi" && raw.type !== "metadata" && raw.agentId !== "main");
             if (input) {
               const at = timeOf(raw, kind);
-              if (kind === "kimi" && permitted && at && position.scope !== "unknown" && position.protocol !== "unknown" && versionToken(position.protocol) !== undefined && !KIMI_PROTOCOLS.includes(position.protocol)) { await unsupported(position.protocol, value => policy.screen(value)); result.skipped++; }
-              else if (!at || position.scope === "unknown" || kind === "kimi" && !KIMI_PROTOCOLS.includes(position.protocol)) { fail("schema_or_time"); result.skipped++; }
-              else if (!permitted || position.scope !== "own" || since !== undefined && at < since) result.skipped++;
+              if (kind === "kimi" && permitted && at && position.scope !== "unknown" && position.protocol !== "unknown" && versionToken(position.protocol) !== undefined && !KIMI_PROTOCOLS.includes(position.protocol)) { await unsupported(position.protocol, value => policy.screen(value)); skip(); }
+              else if (!at || position.scope === "unknown" || kind === "kimi" && !KIMI_PROTOCOLS.includes(position.protocol)) { fail("schema_or_time"); skip(); }
+              else if (!permitted || position.scope !== "own" || since !== undefined && at < since) skip(position.scope === "foreign" ? "foreign" : "other");
               else {
                 input.at = at;
                 // #839 B1: a Pi summary follows the Pi Record identity rules: only a permitted main-session header binds it, and it
@@ -853,9 +967,9 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
                 }
                 // #839 B2: a Kimi compaction carries the session key Kimi Records use (the wire file); Qwen's is set in extractQwen.
                 if (kind === "kimi" && input.event === "Compact") input.session = captureSessionKey(`${kind}:${canonical}`)!;
-                if (binding && (!input.at || !binding.permitted || !binding.binding.main || binding.binding.child)) result.skipped++;
+                if (binding && (!input.at || !binding.permitted || !binding.binding.main || binding.binding.child)) skip();
                 // A summary the secret screen would mask is refused whole rather than stored as the marker.
-                else if ((input.event === "Title" || input.event === "Compact") && looksSecret(stripPrivateSpans(input.excerpt ?? "")) || !await policy.screen(input)) result.skipped++;
+                else if ((input.event === "Title" || input.event === "Compact") && looksSecret(stripPrivateSpans(input.excerpt ?? "")) || !await policy.screen(input)) skip();
                 else {
                   guard(); metadataGuard();
                   const now = fstatSync(fd), named = lstatSync(file);
@@ -866,11 +980,11 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
                     : hash(`${kind}\n${identity}\n${offset}\n${hash(line)}`);
                   const appended = store().append(input, { receipt });
                   if ("spooled" in appended) result.spooled++;
-                  else if (appended.already) result.skipped++;
+                  else if (appended.already) skip("alreadyStored");
                   else result.imported++;
                 }
               }
-            } else result.skipped++;
+            } else skip(position.scope === "foreign" ? "foreign" : permitted ? "nonCapturable" : "other");
             if (recordReader && offset >= recordFrom) {
               if (!known || position.scope !== "own") await intakeRecords(recordReader.finish("record_identity"));
               else {
@@ -903,6 +1017,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
           const committed = from + consumed;
           if (committed > position.offset) { position.offset = committed; position.anchor = anchor(fd, committed); cursor.save(position); }
         }
+        progressed = position.offset > from;
         if (position.offset < initial.size) sourceRemaining = true;
       } catch { fail("source_unavailable", true); }
       finally {
@@ -911,13 +1026,14 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
           if (fd !== undefined) closeSync(fd);
           hasUnreadInput ||= sourceRemaining;
           unfinished ||= sourceRemaining || result.errors > errorsBefore;
-          // Advance the durable cursor only across a contiguous prefix of the original ring.
-          // If we stop short of the moved source, the next pass may visit its EOF again.
-          if (early > 0 && attempted === 1) tour.protocol = "rotation-backfill";
-          else {
-            tour.protocol = "rotation-v1";
-            tour.identity = sourceId; tour.offset++;
-            if (early > 0 && attempted === early + 1) { tour.identity = ordered[0]!.id; tour.offset++; }
+          // Only a stable local tail making forward progress can keep the next
+          // slice. An append changes the fingerprint and restores ring order.
+          const resume = priority.has(sourceId) && !current && progressed && sourceRemaining && (budget <= 0 || records >= maxRecords);
+          tour.protocol = priority.has(sourceId) && (current || !progressed) ? "rotation-backfill" : "rotation-v1";
+          // Save only a contiguous prefix. Out-of-order attempts may revisit EOF.
+          if (!resume) visited.add(sourceId);
+          while (covered < left && visited.has(ring[covered]!.id)) {
+            tour.identity = ring[covered++]!.id; tour.offset++;
           }
           tour.scope = unfinished ? "own" : "unknown";
           rotation.save(tour);

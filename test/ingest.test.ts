@@ -50,8 +50,21 @@ test("Codex ingestion is incremental, waits for partial tails, and replays a los
   const store = new CaptureStore({ memoryDir: f.base, project: memoryProjectKey(f.cwd) }); const cursors = join(store.dir, "ingest"); store.close();
   for (const name of readdirSync(cursors)) if (name.endsWith(".db")) rmSync(join(cursors, name));
   const replay = await ingestTranscript("codex", { ...f, files: [f.file] }); expect(replay.imported).toBe(0); expect(rows(f)).toHaveLength(2);
+  expect(replay.skipReasons).toEqual({ foreign: 0, alreadyStored: 2, nonCapturable: 1, other: 0 });
+  expect(replay.skipped).toBe(3);
   const cursorText = readdirSync(cursors).filter(n => n.endsWith(".db")).map(n => readFileSync(join(cursors,n),"utf8")).join("");
   expect(cursorText).not.toContain("first public answer"); expect(cursorText).not.toContain(f.cwd);
+});
+
+test("#1239 Codex skip counts contain only disjoint source-row totals across a cwd change", async () => {
+  const f = fixture();
+  writeFileSync(f.file, line(codexHeader(f.other)) + line(codexMessage("foreign text")) +
+    line({ type: "turn_context", payload: { cwd: f.cwd } }) + line({ type: "event_msg" }) +
+    "malformed\n" + line(codexMessage("local text")));
+  const receipt = await ingestTranscript("codex", { ...f, files: [f.file] });
+  expect(receipt).toMatchObject({ read: 6, imported: 1, skipped: 5, errors: 1 });
+  expect(receipt.skipReasons).toEqual({ foreign: 2, alreadyStored: 0, nonCapturable: 2, other: 1 });
+  expect(rows(f).map(row => row.excerpt)).toEqual(["local text"]);
 });
 
 test("Pi accepts native session/message entries but never foreign, untimed, private or denied complete records", async () => {

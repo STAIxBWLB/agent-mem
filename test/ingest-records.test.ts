@@ -69,6 +69,66 @@ function discovered(count: number) {
   return { f, files, current, source, ingest };
 }
 
+const filler = line({ type: "event_msg", timestamp: at, payload: { type: "token_count", info: "x".repeat(2500) } });
+const bulk = (mib: number) => filler.repeat(Math.ceil(mib * 1024 * 1024 / filler.length));
+
+for (const hinted of [false, true]) test("#1239 the project tail beats foreign backfill " + (hinted ? "with" : "without") + " a hint", async () => {
+  const { f, source, files, current } = discovered(5);
+  const foreign = bulk(9);
+  for (let i = 0; i < 4; i++) {
+    source(i, f.env.HOME!);
+    // Even a file that starts elsewhere can change into this project at its last turn.
+    appendFileSync(files[i]!.file, foreign + line({ type: "turn_context", payload: { cwd: f.cwd } }) +
+      f.message("backfill-" + i).map(line).join(""));
+  }
+  source(4);
+  const tail = valid.replace("stale cache", "tail");
+  appendFileSync(current.file, bulk(10) + f.message(tail).map(line).join(""));
+  const run = () => ingestTranscript("codex", { base: f.base, cwd: f.cwd, thread: hinted ? current.id : undefined });
+  let first: number | undefined, last: number | undefined, remaining = true;
+  for (let call = 1; call <= 30 && remaining; call++) {
+    const receipt = await run();
+    expect(receipt.errors).toBe(0);
+    expect(Object.values(receipt.skipReasons!).reduce((sum, n) => sum + n, 0)).toBe(receipt.skipped);
+    remaining = receipt.remaining;
+    const records = f.rows().filter(row => row.event === "Record");
+    if (records.length) first ??= call;
+    if (records.some(row => row.excerpt === tail)) last ??= call;
+  }
+  expect(first).toBe(1);
+  expect(last).toBeLessThanOrEqual(hinted ? 5 : 3);
+  expect(remaining).toBe(false);
+  expect(await run()).toMatchObject({ read: 0, imported: 0, errors: 0, remaining: false });
+  expect(f.rows().filter(row => row.event === "Record")).toHaveLength(2);
+  expect(f.rows().filter(row => row.excerpt?.startsWith("backfill-")).map(row => row.excerpt).sort())
+    .toEqual(["backfill-0", "backfill-1", "backfill-2", "backfill-3"]);
+}, 60_000);
+
+test("#1239 the bounded lookahead admits multiple local files and charges header reads to the pass", async () => {
+  const { f, source, files } = discovered(4);
+  source(0, f.env.HOME!);
+  appendFileSync(files[0]!.file, filler.repeat(40));
+  source(1); source(2); source(3);
+  writeFileSync(join(f.base, "settings.json"), JSON.stringify({ "ingest.max_records": 12, "ingest.max_files": 3 }));
+  const run = () => ingestTranscript("codex", { base: f.base, cwd: f.cwd });
+  // Three header probes leave nine rows. Two local files precede the long
+  // foreign file, and the fourth file stays outside this pass.
+  expect(await run()).toMatchObject({ files: 3, read: 9, remaining: true, errors: 0, records: { staged: 2 } });
+  expect(f.rows().filter(row => row.event === "Record").map(row => row.excerpt).sort()).toEqual(
+    [1, 2].map(i => valid.replace("stale cache", "source-" + i)));
+  expect(await run()).toMatchObject({ records: { staged: 1 } });
+});
+
+test("#1239 even a full slice of new hinted data per call leaves turns for older sources", async () => {
+  const { f, source, current, ingest } = discovered(4);
+  for (let i = 0; i < 4; i++) source(i);
+  for (let i = 0; i < 6; i++) {
+    appendFileSync(current.file, bulk(4));
+    expect(await ingest(1)).toMatchObject({ files: 1, errors: 0, remaining: true });
+  }
+  expect(f.rows().filter(row => row.event === "Record")).toHaveLength(4);
+}, 30_000);
+
 test("#1224 existing Codex shard gives the current file a first turn and finishes older files", async () => {
   const { f, source, current, ingest } = discovered(33);
   for (let i = 0; i < 33; i++) source(i, i === 31 || i === 32 ? f.cwd : f.env.HOME!);

@@ -105,6 +105,8 @@ Both manual and session-end `amem ingest` runs treat an invalid `settings.json` 
 
 The ingest settings apply to Codex, Kimi, Pi and Qwen. Run ingest again when a file or record budget leaves work outstanding. A deeper directory stays outside discovery until the depth limit changes. Exceeding an export limit returns only an incomplete trailer with reason `bounds`. These limits do not change internal handoff reads.
 
+Without a unique Codex thread hint, standalone ingest can use up to a quarter of the call's bytes and record limit to identify local work within the next file window. It checks a saved cursor or reads up to 32 KiB of a new header. Probe bytes and parsed headers reduce the remaining allowance. The receipt's `read` counts only rows processed by the ordinary reader. Trusted byte limits of 512 KiB or less disable this lookahead. The `SessionEnd` timeout stays at 3 seconds.
+
 See [Fixed limits](#fixed-limits) for traversal, parser and per-run input bounds.
 
 ## Capacity advisor

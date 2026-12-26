@@ -14,10 +14,12 @@ import * as fs from "node:fs";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ingestTranscript } from "../src/ingest.ts";
 import { runCli } from "../src/cli.ts";
 import { DOCTOR_GIT_TIMEOUT_MS, captureHint, doctorReport, sweepStaleScratch } from "../src/memory/doctor.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { WorkListStore } from "../src/memory/work-lists.ts";
 import { memoryGitSync, realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { MemoryStore, openShardStore } from "../src/memory/store.ts";
@@ -29,7 +31,7 @@ beforeEach(() => {
   // doctor also probes native CLI stores outside AMEM_HOME, including in child processes.
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-doctor-native-")));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-  for (const [name, value] of Object.entries({ HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), GEMINI_CLI_HOME: home })) {
+  for (const [name, value] of Object.entries({ HOME: home, CODEX_HOME: join(home, ".codex"), XDG_DATA_HOME: join(home, ".local", "share"), GEMINI_CLI_HOME: home })) {
     const prior = process.env[name];
     cleanup.push(() => { if (prior === undefined) delete process.env[name]; else process.env[name] = prior; });
     process.env[name] = value;
@@ -51,7 +53,10 @@ test("doctor reads one settings snapshot across pending candidates, brief and ca
   r.note("snapshot"); r.capture("codex", new Date().toISOString());
   const pending = new CandidateStore({ memoryDir: r.memory });
   try { pending.put({ project: r.project, kind: "memory", text: "a candidate" } as never, "public"); } finally { pending.close(); }
-  writeFileSync(file, JSON.stringify({ "brief.session_tokens": 1024, "candidates.age_days": 20 }));
+  const deep = join(process.env.CODEX_HOME!, "sessions", "one", "two");
+  mkdirSync(deep, { recursive: true });
+  writeFileSync(join(deep, "local.jsonl"), JSON.stringify({ type: "session_meta", payload: { cwd: r.cwd } }) + "\n");
+  writeFileSync(file, JSON.stringify({ "brief.session_tokens": 1024, "candidates.age_days": 20, "ingest.max_depth": 1 }));
   const original = fs.openSync;
   let reads = 0;
   const spy = spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
@@ -67,6 +72,7 @@ test("doctor reads one settings snapshot across pending candidates, brief and ca
     expect(reads).toBe(1);
     expect(report.sections.candidates).toMatchObject({ count: 1, oldestExpiresInDays: 20 });
     expect(report.sections.brief.budget).toBe(1024);
+    expect(report.sections.capture.clis.codex.backlog).toEqual({ unreadBytes: 0, partial: true });
   } finally { spy.mockRestore(); }
 }, 30000);
 
@@ -118,6 +124,99 @@ test("doctor is read-only: a home that was never used stays absent, and the FIRS
   expect(report.sections.candidates).toMatchObject({ status: "ok", count: 1, unshown: 1 });     // doctor never stamps a candidate as shown
   expect(readdirSync(join(r.memory)).includes("readers") ? readdirSync(join(r.memory, "readers")) : []).toEqual([]);   // and takes no reader lease
   const check = new CandidateStore({ memoryDir: r.memory }); try { expect(check.list({ project: r.project, status: "pending" })).toHaveLength(1); } finally { check.close(); }
+});
+
+test("#1239 doctor estimates the unread Codex suffix from a read-only cursor snapshot", async () => {
+  const r = rig(), folder = join(process.env.CODEX_HOME!, "sessions");
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, "rollout-sensitive-name.jsonl"), timestamp = new Date().toISOString();
+  const header = JSON.stringify({ type: "session_meta", payload: { cwd: r.cwd }, timestamp }) + "\n";
+  const message = JSON.stringify({ type: "response_item", timestamp, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "public text" }] } }) + "\n";
+  const suffix = JSON.stringify({ type: "event_msg", payload: { type: "token_count" } }) + "\n";
+  writeFileSync(file, header + message + suffix);
+  const backlog = async () => (await doctor(r)).sections.capture.clis.codex.backlog;
+  expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(header + message + suffix), partial: false });
+  expect(existsSync(r.memory)).toBe(false);
+  const run = (maxBytes?: number) => ingestTranscript("codex", { base: r.memory, cwd: r.cwd, maxBytes });
+  expect(await run(Buffer.byteLength(header))).toMatchObject({ read: 1, remaining: true });
+  const pending = exact(r);
+  expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(message + suffix), partial: false });
+  expect(exact(r)).toEqual(pending);
+  expect(await run(Buffer.byteLength(message))).toMatchObject({ imported: 1, remaining: true });
+  writeFileSync(join(folder, "unknown.jsonl"), "unfinished");
+  const before = exact(r), native = tree(folder);
+  expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(suffix), partial: true });
+  const human = await doctor(r, ["doctor"]);
+  expect(human).toContain("codex project backlog");
+  expect(human).toContain("(partial)");
+  expect(human).not.toContain("sensitive-name");
+  expect(exact(r)).toEqual(before);
+  expect(tree(folder)).toEqual(native);
+  rmSync(join(folder, "unknown.jsonl"));
+  expect(await run()).toMatchObject({ read: 1, remaining: false });
+  expect(await backlog()).toEqual({ unreadBytes: 0, partial: false });
+});
+
+test("#1239 doctor still reads a pending Codex cursor after a work list creates the shard", async () => {
+  const r = rig(), folder = join(process.env.CODEX_HOME!, "sessions");
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, "rollout-pending.jsonl");
+  const header = JSON.stringify({ type: "session_meta", payload: { cwd: r.cwd }, timestamp: new Date().toISOString() }) + "\n";
+  writeFileSync(file, header);
+  expect(await ingestTranscript("codex", { base: r.memory, cwd: r.cwd })).toMatchObject({ read: 1, imported: 0 });
+  const work = new WorkListStore({ base: r.memory, project: r.project, policy: () => true });
+  try { await work.write("fixture", { status: "open" }); } finally { work.close(); }
+  const before = exact(r);
+  const backlog = async () => (await doctor(r)).sections.capture.clis.codex.backlog;
+  expect(await backlog()).toEqual({ unreadBytes: 0, partial: false });
+  const suffix = JSON.stringify({ type: "event_msg", payload: { type: "token_count" } }) + "\n";
+  fs.appendFileSync(file, suffix);
+  expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(suffix), partial: false });
+  expect(exact(r)).toEqual(before);
+
+  // As in moveCursor, a shard cursor supersedes the older pending copy.
+  const pending = join(r.memory, "ingest-pending"), saved = join(r.root, "saved");
+  renameSync(pending, saved);
+  expect(await ingestTranscript("codex", { base: r.memory, cwd: r.cwd })).toMatchObject({ read: 2, remaining: false });
+  fs.appendFileSync(file, suffix);
+  expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(suffix), partial: false });
+  renameSync(saved, pending);
+  const both = exact(r);
+  expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(suffix), partial: false });
+  expect(exact(r)).toEqual(both);
+
+  // An unreadable shard cursor cannot fall back to a stale copy or a header.
+  const name = createHash("sha256").update("codex\n" + file).digest("hex") + ".db";
+  const cursor = Object.keys(both).find(key => key.endsWith("/ingest/" + name))!;
+  writeFileSync(join(r.memory, cursor), "invalid fixture cursor");
+  const corrupt = exact(r);
+  expect(await backlog()).toEqual({ unreadBytes: 0, partial: true });
+  expect(exact(r)).toEqual(corrupt);
+  renameSync(pending, saved);
+  expect(await backlog()).toEqual({ unreadBytes: 0, partial: true });
+});
+
+test("#1239 doctor marks a shard with missing machine identity partial without counting the header again", async () => {
+  const r = rig(), folder = join(process.env.CODEX_HOME!, "sessions"), timestamp = new Date().toISOString();
+  mkdirSync(folder, { recursive: true });
+  const header = JSON.stringify({ type: "session_meta", payload: { cwd: r.cwd }, timestamp });
+  const message = JSON.stringify({ type: "response_item", timestamp, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "fixture" }] } });
+  writeFileSync(join(folder, "rollout-machine.jsonl"), header + "\n" + message + "\n");
+  expect(await ingestTranscript("codex", { base: r.memory, cwd: r.cwd })).toMatchObject({ imported: 1 });
+  rmSync(join(r.memory, "machine.json"));
+  const before = exact(r);
+  expect((await doctor(r)).sections.capture.clis.codex.backlog).toEqual({ unreadBytes: 0, partial: true });
+  expect(exact(r)).toEqual(before);
+});
+
+test("#1239 doctor reports partial coverage at the file cap without creating cursors", async () => {
+  const r = rig(), folder = join(process.env.CODEX_HOME!, "sessions");
+  mkdirSync(folder, { recursive: true });
+  const header = JSON.stringify({ type: "session_meta", payload: { cwd: r.cwd } }) + "\n";
+  for (let i = 0; i < 129; i++) writeFileSync(join(folder, i + ".jsonl"), header);
+  const codex = (await doctor(r)).sections.capture.clis.codex;
+  expect(codex.backlog).toEqual({ unreadBytes: 128 * Buffer.byteLength(header), partial: true });
+  expect(existsSync(r.memory)).toBe(false);
 });
 
 test("#931 doctor counts recent hook measurements without identifying sessions or treating unknown lag as zero", async () => {
