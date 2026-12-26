@@ -174,7 +174,7 @@ test("#1239 doctor still reads a pending Codex cursor after a work list creates 
   expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(suffix), partial: false });
   expect(exact(r)).toEqual(before);
 
-  // With no lease, doctor cannot decide which copy is authoritative.
+  // As in moveCursor, a shard cursor supersedes the older pending copy.
   const pending = join(r.memory, "ingest-pending"), saved = join(r.root, "saved");
   renameSync(pending, saved);
   expect(await ingestTranscript("codex", { base: r.memory, cwd: r.cwd })).toMatchObject({ read: 2, remaining: false });
@@ -182,17 +182,18 @@ test("#1239 doctor still reads a pending Codex cursor after a work list creates 
   expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(suffix), partial: false });
   renameSync(saved, pending);
   const both = exact(r);
-  expect(await backlog()).toEqual({ unreadBytes: 0, partial: true });
+  expect(await backlog()).toEqual({ unreadBytes: Buffer.byteLength(suffix), partial: false });
   expect(exact(r)).toEqual(both);
 
-  // A sole unreadable cursor cannot be treated as a new transcript either.
-  renameSync(pending, saved);
+  // An unreadable shard cursor cannot fall back to a stale copy or a header.
   const name = createHash("sha256").update("codex\n" + file).digest("hex") + ".db";
   const cursor = Object.keys(both).find(key => key.endsWith("/ingest/" + name))!;
   writeFileSync(join(r.memory, cursor), "invalid fixture cursor");
   const corrupt = exact(r);
   expect(await backlog()).toEqual({ unreadBytes: 0, partial: true });
   expect(exact(r)).toEqual(corrupt);
+  renameSync(pending, saved);
+  expect(await backlog()).toEqual({ unreadBytes: 0, partial: true });
 });
 
 test("#1239 doctor marks a shard with missing machine identity partial without counting the header again", async () => {

@@ -124,10 +124,8 @@ function codexUnread(file: string, directory: string | undefined, cwd: string, s
       const name = hash("codex\n" + file) + ".db";
       const target = directory && join(directory, name), staged = pending && join(pending, name);
       let cursor = target && lstatSync(target, { throwIfNoEntry: false }) ? target : undefined;
-      if (staged && lstatSync(staged, { throwIfNoEntry: false })) {
-        if (cursor) return; // Only ingest can reconcile two copies under its lease.
-        cursor = staged;
-      }
+      // moveCursor treats a pending copy as stale once the shard cursor exists.
+      if (!cursor && staged && lstatSync(staged, { throwIfNoEntry: false })) cursor = staged;
       if (cursor) {
         const saved = cursorHint(cursor, budget);
         if (!saved || saved.identity !== sourceIdentity(stat) || !Number.isSafeInteger(saved.offset) || saved.offset < 0 || saved.offset > stat.size) return;
