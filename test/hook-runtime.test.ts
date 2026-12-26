@@ -2,12 +2,12 @@ import { RECORD_INSTRUCTION } from "../src/hook-record.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
 import { expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
 import { compareManagedHost, attributeComparison, hostCallDiagnostics, hostComparisonDiagnostics, installedVerdict, qualificationLog, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, setupFailureDetail, speedWarnings } from "../scripts/check-hook-runtime.ts";
-import { captureRows, comparableRow, compareCalls, descriptorFixture, fixturePathDelta, fixtureStopPhase, homePaths, hookProgress, reapProof, runArm, snapshotReadError, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { comparableMetric, deadlineInventory, recoverDeadline, captureRows, comparableRow, compareCalls, descriptorFixture, fixturePathDelta, fixtureStopPhase, homePaths, hookProgress, reapProof, runArm, snapshotReadError, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { observeQualificationWorker } from "../src/setup-hook-runtime.ts";
@@ -758,3 +758,134 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
     expect(await compareManagedHost(name, candidate, miss, async () => other)).toBe("failed");
   });
 }
+
+// #1146: retain each backlog publication, the killed call and each recovery call
+// under the same HOME a child actually receives. Never depend on runner load.
+async function deadlineFixture() {
+  const f = hookFixture(), prior = process.env.HOME;
+  try {
+    await f.seed();
+    process.env.HOME = f.env.HOME;
+    const options = { base: f.base, cwd: f.cwd };
+    for (let i = 0; i < 4; i++) {
+      expect(await stageHookCapture("PostToolUse", { session_id: "aot-deadline", tool_name: "Read",
+        tool_response: `aot backlog ${i}` }, options)).toBeDefined();
+    }
+    const input = { session_id: "aot-deadline", tool_name: "Bash", prompt: "" };
+    const stop = (await stageHookCapture("Stop", input, options))!;
+    return { ...f, input, options, stop };
+  } catch (error) { f.close(); throw error; }
+  finally { if (prior === undefined) delete process.env.HOME; else process.env.HOME = prior; }
+}
+
+const deadlineArm = (mode: string) => ({
+  name: "jit", env: {}, argv: [process.execPath, "--smol", "-e", `
+    import { hookMain } from ${JSON.stringify(join(import.meta.dir, "../src/hooks.ts"))};
+    await hookMain(["PostToolUse"], performance.now(), { deadlineMs: ${mode === "normal" ? 2000 : 1} });
+    if (${mode === "exit"}) process.exit(1);
+    if (${mode === "unknown" || mode === "reap"}) {
+      const file = process.env.AMEM_HOME + "/metrics.jsonl";
+      const lines = (await Bun.file(file).text()).trim().split("\\n");
+      const row = JSON.parse(lines.pop());
+      if (${mode === "unknown"}) { delete row.drainStopReason; row.wallMs = 500; }
+      else row.abandonedChildren = 1;
+      await Bun.write(file, [...lines, JSON.stringify(row), ""].join("\\n"));
+    }
+  `],
+});
+
+test("#1146 three recorded no-progress deadlines can finish with exactly one disclosed library replay", async () => {
+  const f = await deadlineFixture();
+  try {
+    const report = await recoverDeadline(f, "Stop", deadlineArm("starved"));
+    expect(report.recoverySteps.map(s => [s.call, s.saved, s.pending, s.deadline])).toEqual([
+      [1, 0, 6, true], [2, 0, 7, true], [3, 0, 8, true], ["library", 8, 0, false],
+    ]);
+    expect(report).toMatchObject({ libraryDrain: true, hookSaved: 0, recoveredRows: 9, spoolAfterRecovery: 0 });
+    expect(report.recoveryLimit).toContain("installed hook");
+  } finally { f.close(); }
+}, 30000);
+
+test("#1146 an ordinary hook can drain the backlog without a library replay", async () => {
+  const f = await deadlineFixture();
+  try {
+    expect(await recoverDeadline(f, "Stop", deadlineArm("normal"))).toMatchObject({
+      libraryDrain: false, hookSaved: 6, recoveredRows: 7, recoveryCalls: 1, spoolAfterRecovery: 0,
+    });
+    expect(comparableMetric({ drained: 1 })).toBe('[["drained",1]]');
+    expect(comparableMetric({ drainStopReason: "deadline" })).toContain("drainStopReason");
+  } finally { f.close(); }
+}, 30000);
+
+for (const [mode, reason] of [["missing", "missing capture (cause unclear)"], ["duplicate", "duplicated capture"],
+  ["unknown", "no progress without recorded deadline"], ["exit", "unclean recovery exit"], ["reap", "unproved recovery reap"]] as const) {
+  test(`#1146 recovery refuses ${mode} and reports no fixture content`, async () => {
+    const f = await deadlineFixture();
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      if (mode === "missing") rmSync(join(f.base, "hook-spool", f.stop.name));
+      if (mode === "duplicate") {
+        const prior = process.env.HOME;
+        try {
+          process.env.HOME = f.env.HOME;
+          expect(await stageHookCapture("Stop", f.input, f.options)).toBeDefined();
+        } finally { if (prior === undefined) delete process.env.HOME; else process.env.HOME = prior; }
+      }
+      await expect(recoverDeadline(f, "Stop", deadlineArm(mode))).rejects.toThrow(reason);
+      const line = String(log.mock.calls.at(-1)?.[0]);
+      expect(JSON.parse(line)).toMatchObject({ kind: "deadline-recovery-failure", reason });
+      expect(line).not.toContain(f.root);
+      expect(line).not.toMatch(/aot-deadline|aot backlog|echo 99/);
+    } finally { log.mockRestore(); f.close(); }
+  }, 30000);
+}
+
+for (const matching of [true, false]) {
+  test(`#1146 unretired Stop publication overlaps a saved row only on the same receipt (${matching})`, async () => {
+    const f = await deadlineFixture();
+    try {
+      const capture = JSON.parse(readFileSync(join(f.base, "hook-spool", f.stop.name), "utf8")).capture;
+      const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+      try { store.append({ ...capture, project: f.project }, { receipt: matching ? f.stop.receipt : "b".repeat(64) }); }
+      finally { store.close(); }
+      expect(deadlineInventory(f, "Stop", 0)).toMatchObject({ complete: matching, saved: 1, acknowledged: 1, duplicates: matching ? 0 : 1 });
+    } finally { f.close(); }
+  });
+}
+
+for (const [metric, reason] of [
+  [{ dispatchMs: 1 }, "the killed call never staged its capture"],
+  [{ dispatchMs: 1, intakeMs: 2 }, "missing capture (cause unclear)"],
+  [{ dispatchMs: 1, intakeMs: 2, stageEndMs: 3 }, "published capture disappeared"],
+] as const) {
+  test(`#1146 refuses before recovery when ${reason}`, async () => {
+    const f = await deadlineFixture();
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      rmSync(join(f.base, "hook-spool", f.stop.name));
+      await expect(recoverDeadline(f, "Stop", deadlineArm("normal"), {
+        metric, exit: 0, signal: null, bound: false, workerStopped: false,
+      })).rejects.toThrow(reason);
+      const line = String(log.mock.calls.at(-1)?.[0]);
+      expect(JSON.parse(line)).toMatchObject({ reason, missingSlots: ["Stop"], recoveryCalls: 0,
+        killedCall: { started: true, intakeComplete: "intakeMs" in metric, stageComplete: "stageEndMs" in metric,
+          publication: "absent", exit: 0, signal: null } });
+      expect(line).not.toContain(f.root);
+      expect(line).not.toMatch(/aot-deadline|aot backlog|echo 99/);
+    } finally { log.mockRestore(); f.close(); }
+  });
+}
+
+test("#1146 the initial inventory locates active, reserve and claimed publications by slot", async () => {
+  const f = await deadlineFixture();
+  try {
+    const spool = join(f.base, "hook-spool"), reserve = join(spool, ".capacity");
+    const name = f.stop.name;
+    expect(deadlineInventory(f, "Stop", 0).publication).toBe("active");
+    mkdirSync(reserve, { recursive: true, mode: 0o700 });
+    renameSync(join(spool, name), join(reserve, name));
+    expect(deadlineInventory(f, "Stop", 0).publication).toBe("reserve");
+    renameSync(join(reserve, name), join(reserve, name + ".draining-" + "a".repeat(24)));
+    expect(deadlineInventory(f, "Stop", 0).publication).toBe("claimed");
+  } finally { f.close(); }
+});

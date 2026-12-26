@@ -335,7 +335,7 @@ function comparableAfterRecovery(ref: Call, native: Call, valid: boolean) {
       ref.captureUnreadable?.length)) differing.push("reference cache state");
   const output = "masked" in ref ? ref.masked : ref;
   if (output.stdout !== "" || output.stderr !== "") differing.push("reference output");
-  const metric = (s: string) => JSON.stringify(JSON.parse(s).filter(([key]: [string]) => key !== "drained" && key !== "rssSources"));
+  const metric = (s: string) => JSON.stringify(JSON.parse(s).filter(([key]: [string]) => key !== "drained" && key !== "drainStopReason" && key !== "rssSources"));
   if (!cleanMetric(ref.metric) || !cleanMetric(native.metric) || metric(ref.metric!) !== metric(native.metric!)) differing.push("metric");
   log("queued-recovery-comparison", { event: native.event, run: native.run, cache: "cache" in native ? native.cache : "seeded", differing });
   return differing.length === 0;
@@ -362,7 +362,7 @@ function pendingMatch(ref: Call, native: Call) {
   // A missing child on the compiled side or a drop on either side is never excused.
   if (!ref.metric || ref.metric === "none" || !native.metric) return false;
   const stable = (metric: string, source: boolean) => JSON.stringify(JSON.parse(metric).filter(([key]: [string]) =>
-    key !== "drained" && key !== "rssSources" && !(source && key === "abandonedChildren")));
+    key !== "drained" && key !== "drainStopReason" && key !== "rssSources" && !(source && key === "abandonedChildren")));
   return stable(ref.metric, true) === stable(native.metric, false);
 }
 

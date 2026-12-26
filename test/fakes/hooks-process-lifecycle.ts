@@ -74,8 +74,8 @@ const sessionDeadlineHooks = [
     "    const nativeRemaining = () => remaining() - 15; globalThis.__hookSessionNativeCallbacks.add(nativeRemaining);"],
 ];
 const sessionDeadlineNative = [
-  ['  if (!Number.isFinite(remaining) || remaining <= 1) throw new Error("native metadata deadline");',
-    '  if (!Number.isFinite(remaining) || remaining <= 1) { if (Number.isFinite(remaining)) globalThis.__hookSessionNativeSkip(remaining, timeRemaining); throw new Error("native metadata deadline"); }'],
+  ['  if (!Number.isFinite(remaining) || remaining <= 1) throw new Error("native metadata deadline", { cause: hookMetadataDeadline });',
+    '  if (!Number.isFinite(remaining) || remaining <= 1) { if (Number.isFinite(remaining)) globalThis.__hookSessionNativeSkip(remaining, timeRemaining); throw new Error("native metadata deadline", { cause: hookMetadataDeadline }); }'],
 ];
 /** Exact branch observation, not a second deadline read or a production hook port. */
 export function sessionNativeDeadlineSource(source: string, module: "hooks" | "native"): string {

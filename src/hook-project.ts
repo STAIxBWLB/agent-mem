@@ -8,7 +8,7 @@ import { hookCaptureScope } from "./hook-spool.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { memoryProjectKey, type ProjectGitRead } from "./memory/project.ts";
 import { memoryGitArgv, memoryGitEnv } from "./memory/platform.ts";
-import { hookNative, type HookNativeUsage } from "./hook-native.ts";
+import { hookNative, hookMetadataDeadline, type HookNativeUsage } from "./hook-native.ts";
 
 // Bump the derived cache schema if the shared native project-key mapping changes.
 const SCHEMA = "agent-mem.hook-project/v1", CACHE_BYTES = 4096;
@@ -50,7 +50,7 @@ interface ResolverOptions { cwd: string; base: string; scope?: string; timeRemai
 function prepareHookProject(options: ResolverOptions) {
   const checkDeadline = () => {
     const remaining = options.timeRemaining();
-    if (!Number.isFinite(remaining) || remaining <= 0) throw new Error("project deadline");
+    if (!Number.isFinite(remaining) || remaining <= 0) throw new Error("project deadline", { cause: hookMetadataDeadline });
   };
   checkDeadline();
   const cwd = realPath(options.cwd), base = canonicalPath(options.base), binary = hookGitBinary(options.env);

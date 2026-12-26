@@ -1,6 +1,7 @@
 import type { BriefOptions } from "./session-brief.ts";
 import type { CaptureStore } from "./memory/capture.ts";
 import { captureBriefNeedsRefresh, captureBriefRefreshRequired } from "./brief-cache.ts";
+import { hookMetadataDeadline } from "./hook-native.ts";
 import { acceptHookProjectReceipt } from "./hook-project.ts";
 import { writeSync } from "node:fs";
 import { hookRssReading, hookPeakRssKB } from "./hook-resources.ts";
@@ -41,7 +42,7 @@ export async function runWorker() {
     lastProgress = { ...lastProgress, ...transcript, ...(lastProgress?.stopReason === "unavailable" ? { stopReason: "unavailable" as const } : {}) };
     try { writeSync(1, JSON.stringify({ transcript: lastProgress }) + "\n"); } catch { rssTelemetryValid = false; }
   };
-  const drain = (value: { startMs?: number; drained: number }) => { try { writeSync(1, JSON.stringify({ drain: value }) + "\n"); } catch { rssTelemetryValid = false; } };
+  const drain = (value: { startMs?: number; drained: number } | { stopReason: "deadline" | "failed" }) => { try { writeSync(1, JSON.stringify({ drain: value }) + "\n"); } catch { rssTelemetryValid = false; } };
   frame([0]);
   const stop: () => never = () => {
     if (!rssTelemetryValid) frame([4]);
@@ -73,8 +74,19 @@ export async function runWorker() {
     if (!Number.isFinite(deadlineAt) || first.ownedGroup !== true) stop();
     owned = true;
     const end = deadlineAt as number;
-    if (now() >= end) { if (scan) progress({ stopReason: "deadline" }); stop(); }
-    setTimeout(() => { if (scan) progress({ stopReason: "deadline" }); stop(); }, end - now()).unref();
+    let failed = false, cutoff = false;
+    const expire = () => {
+      if (scan) progress({ stopReason: "deadline" });
+      else if (!failed) drain({ stopReason: "deadline" });
+      stop();
+    };
+    if (now() >= end) expire();
+    setTimeout(expire, end - now()).unref();
+    const short = (remaining: number) => {
+      if (remaining >= 8) return false;
+      cutoff = true;
+      return true;
+    };
 
     // Read the native receipt while scan setup runs. Publication callbacks await it only when replay can proceed.
     const drainLine = scan ? next() : Promise.resolve(line);
@@ -85,7 +97,10 @@ export async function runWorker() {
       if (options.ownedGroup !== true || options.deadlineAt !== end || !(HOOK_EVENTS as readonly string[]).includes(options.event) || options.event === "SessionStart") return undefined;
       const expectedScope = hookCaptureScope(options.cwd, options.base!);
       let project: string | undefined;
-    try { project = resolveAlias(options.base!, acceptHookProjectReceipt(options.identity, { cwd: options.cwd, base: options.base!, scope: expectedScope, timeRemaining: () => end - now() })); } catch { /* A bound scan may still stage without a project. */ }
+      try { project = resolveAlias(options.base!, acceptHookProjectReceipt(options.identity, { cwd: options.cwd, base: options.base!, scope: expectedScope, timeRemaining: () => end - now() })); } catch (error) {
+        if (error instanceof Error && error.cause === hookMetadataDeadline) cutoff = true;
+        else failed = true;
+      }
       return { options, expectedScope, project };
     })();
     let receiptReady = false;
@@ -94,10 +109,10 @@ export async function runWorker() {
     let drainedCount = 0, captured = false, drainStarted = false;
     let storeBinding: string | undefined, preparedThrough = 0;
     const replayFor = async (context: NonNullable<Awaited<typeof ready>>, cwd: string, project: string, expectedScope: string, until: number, session?: string) => {
-      if (!budget.files || !budget.bytes || Math.min(end, until) - now() < 8) return false;
+      if (!budget.files || !budget.bytes || short(Math.min(end, until) - now())) return false;
       const { CaptureStore } = await captureModule;
       const { options } = context, base = options.base!, remaining = () => Math.min(end, until) - now();
-      if (remaining() < 8) return false;
+      if (short(remaining())) return false;
       const binding = JSON.stringify([base, cwd, project]);
       if (store && storeBinding !== binding) {
         store.close(); store = undefined; preparedThrough = 0;
@@ -110,13 +125,17 @@ export async function runWorker() {
       // #385 route A: attribute this session's non-project rows. ponytail: a non-project cwd's own hook still drains its own rows
       // under that directory's fallback key (memory@..., tmp@...), which files them in a junk project; known limit, upgrade: defer them to route A.
       let committed = false;
-      const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session }, (input, _receipt, appendOptions) => {
+      const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session,
+        onDrainDeadline: () => { cutoff = true; } }, (input, _receipt, appendOptions) => {
         store ??= new CaptureStore({ memoryDir: base, project, busyTimeoutMs: 0, cwd });
         const appended = store!.append(input, appendOptions);
+        if ("spooled" in appended) failed = true;
         committed ||= "id" in appended;
         drain({ drained: ++drainedCount }); // DB commit or durable capture-spool acknowledgement, as in the existing contract.
         return appended;
       });
+      if (drained.blocked) failed = true;
+      if (failed && !scan) drain({ stopReason: "failed" });
       try {
         if (store && captureBriefNeedsRefresh(store, preparedThrough, committed && remaining() >= 8)) {
           const { buildCaptureBriefCache } = await import("./brief-capture.ts");
@@ -149,9 +168,9 @@ export async function runWorker() {
       // Scanning must not wait on native metadata or cold store imports between summary lines.
       // The final replay may await them; publication/backpressure callbacks only use ready resources.
       if (!waitForReady && (!receiptReady || !captureReady)) return false;
-      if (!budget.files || !budget.bytes || until - now() < 8) return false;
+      if (!budget.files || !budget.bytes || short(until - now())) return false;
       const context = await ready;
-      if (!context?.project || context.expectedScope === undefined || Math.min(end, until) - now() < 8) return false;
+      if (!context?.project || context.expectedScope === undefined || short(Math.min(end, until) - now())) return false;
       const { options, expectedScope, project } = context;
       const session = typeof options.session === "string" && /^[a-f0-9]{16}$/.test(options.session) ? options.session : undefined;
       return replayFor(context, realPath(options.cwd), project, expectedScope, until, session);
@@ -193,7 +212,9 @@ export async function runWorker() {
       context = await ready;
       await replay(end); // Newly staged summaries get their final commit opportunity in this hook too.
     } finally { store?.close(); }
-    if (!context?.project || hookCaptureScope(context.options.cwd, context.options.base!) !== context.expectedScope) stop();
+    if (context?.project && hookCaptureScope(context.options.cwd, context.options.base!) !== context.expectedScope) stop();
+    if (!scan && cutoff && !failed) drain({ stopReason: "deadline" });
+    if (!context?.project) stop();
     await emit({ context: "", captured, valid: true });
   } catch { if (owned) stop(); process.exitCode = 1; }
 }

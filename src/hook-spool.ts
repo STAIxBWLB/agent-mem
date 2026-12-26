@@ -907,7 +907,7 @@ export function hookCapturePending(base: string, name: string): boolean {
 }
 
 /** `session` (a captureSessionKey) lets a repository cwd's hook attribute that session's non-project rows to its project (#385 route A). */
-export async function drainHookCaptures(options: Options & { project: string; expectedScope?: string; current?: string; timeRemaining?: () => number; replayBudget?: HookReplayBudget; session?: string },
+export async function drainHookCaptures(options: Options & { project: string; expectedScope?: string; current?: string; timeRemaining?: () => number; replayBudget?: HookReplayBudget; session?: string; onDrainDeadline?: () => void },
   append: (input: CaptureInput, receipt: string, options: ReturnType<typeof hookAppendOptions>) => CaptureAppend): Promise<{ captured: string[]; blocked: number }> {
   const budget = options.replayBudget ?? hookReplayBudget();
   if (!Number.isSafeInteger(budget.files) || budget.files < 0 || budget.files > HOOK_REPLAY_MAX_FILES
@@ -947,7 +947,11 @@ export async function drainHookCaptures(options: Options & { project: string; ex
   const identity = (row: typeof rows[number]) => `${namePattern.exec(row.name)![1]}:${row.dev}:${row.ino}`;
   let remaining = budget.bytes, blocked = 0;
   for (const row of [...own.filter(row => !budget.seen.has(identity(row))).slice(0, budget.files), ...foreign.filter(row => !budget.seen.has(identity(row)))]) {
-    if (options.timeRemaining && options.timeRemaining() < 8 || row.size <= RECORD_BYTES && row.size > remaining) break;
+    if (options.timeRemaining && options.timeRemaining() < 8) {
+      if (!blocked) options.onDrainDeadline?.();
+      break;
+    }
+    if (row.size <= RECORD_BYTES && row.size > remaining) break;
     const match = namePattern.exec(row.name)!, name = match[1]!;
     // A foreign row is charged a replay slot only once it is proven attributable below (#385).
     if (!row.foreign) { budget.files--; budget.seen.add(identity(row)); }
