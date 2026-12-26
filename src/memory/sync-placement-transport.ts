@@ -14,6 +14,7 @@ import { generationSyncLock, generationSyncLockWithContention } from "./generati
 import { placementAdvertisement, placementStorageCacheScope, placementVisibility } from "./sync-placement-advertisement.ts";
 import { generationSyncGit, generationSyncGitBytes, remoteVisibility, type SyncFailureCause, type SyncOptions, type SyncResult } from "./sync.ts";
 import { MUTATION_BUSY_TIMEOUT_MS, acquireImportFence, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
+import { acquirePlacementLocks } from "./sync-placement-locks.ts";
 import { isLocalKey, localKeyOptInMessage, PlacementRealmRefusal, resolveShardProfile } from "./shard.ts";
 import { memoryPolicySnapshot } from "./policy.ts";
 import { outboundPolicyEvaluator, rowScreenIdentity } from "./sync-screen.ts";
@@ -255,7 +256,10 @@ export async function prepareRemotePlacementRealm(homeInput: string, project: st
 class PlacementTransport {
   readonly store: MemoryStore; readonly opts: SyncOptions; readonly phase?: Phase; readonly testOnlyError?: (error:unknown)=>void; readonly home: string; readonly root: string; readonly cache: string;
   readonly releases: (() => void)[] = []; readonly temporary: string[] = []; readonly refs: string[] = [];
-  releaseCurated?: () => void;
+  readonly releaseCurated: (() => void)[] = [];
+  private lockBudget = MUTATION_BUSY_TIMEOUT_MS;
+  private readonly localDirs = new Map<string, { dev: number; ino: number }>();
+  private localLocks: MutationHandle[] = [];
   targets: Target[] = []; homeMutation?: MutationHandle; rootMutation?: MutationHandle; cacheIdentity?: {dev:number;ino:number}; cacheConfigIdentity?: string; epochHash = ""; journal!: PlacementJournalRead; capture?: Awaited<ReturnType<typeof captureSyncPlacementContextAsync>>;
   machineId = ""; url = ""; revision = ""; accepted = false; factual = false; attempted = false; lastPolicyCheckUnixMs?: number; lastPolicyHash?: string; policyCheckSource?: "live"|"durable-intent"; attemptHash?: string;
   evaluator?: ReturnType<typeof outboundPolicyEvaluator>; applications?: ShardSyncApplications; current?: Materialized; recovered = false;
@@ -391,7 +395,59 @@ class PlacementTransport {
     const final=lstatSync(this.cache); if(final.isSymbolicLink()||!final.isDirectory()||final.dev!==initial.dev||final.ino!==initial.ino)refuse();
     this.cacheIdentity={dev:final.dev,ino:final.ino};await this.bindCacheConfig();return true;
   }
+  /** One wait budget per publication. Git, source capture and proof time are outside it. */
+  private async lock(dirs: string[], assertCurrent: () => void): Promise<MutationHandle[]> {
+    const start = performance.now(), phase = this.phaseNow;
+    const held = await acquirePlacementLocks(dirs, this.home, this.lockBudget, this.opts.signal, () => this.enter("lock-wait"), assertCurrent);
+    if (!held) {
+      // An already dispatched push can never turn into a busy skip.
+      if (this.attempted || this.opts.signal?.aborted && this.phaseNow !== "lock-wait") refuse("lock");
+      placementLockBusy();
+    }
+    this.releases.push(...held);
+    if (this.phaseNow === "lock-wait") {
+      this.lockBudget = Math.max(0, this.lockBudget - Math.ceil(performance.now() - start));
+      this.enter(phase);
+    }
+    assertCurrent();
+    return held;
+  }
+  private async lockLocal(): Promise<void> {
+    const dirs = [...this.localDirs.keys()];
+    this.localLocks = await this.lock(dirs, () => this.assertLocalDirs());
+    for (const [i, dir] of dirs.entries()) {
+      const handle = this.localLocks[i]!;
+      if (dir === this.home) this.homeMutation = handle;
+      for (const target of this.targets) if (target.store.dir === dir) target.mutation = handle;
+    }
+    this.metadata();
+    if (readSelector(this.home).revision !== this.revision || !this.rebind && purgePublicationRefusal(this.home)) refuse("source-selection");
+  }
+  private assertLocalDirs(): void {
+    for (const [dir, prior] of this.localDirs) {
+      const now = lstatSync(dir);
+      if (!now.isDirectory() || now.isSymbolicLink() || prior.dev !== now.dev || prior.ino !== now.ino) refuse("source-selection");
+    }
+  }
+  private assertFrontier(): void {
+    const current = readPlacementJournal(this.home, this.epochHash);
+    if (current.headHash !== this.journal.headHash || current.sequence !== this.journal.sequence ||
+      current.pending !== this.journal.pending || current.activation.seal !== this.journal.activation.seal ||
+      current.publicationReservation?.attemptHash !== this.journal.publicationReservation?.attemptHash) refuse("source-selection");
+    this.journal = current;
+  }
+  private unlockLocal(): void {
+    // The final cleanup retains idempotent releases in case a rollback throws. No derived batch
+    // or application coordinator from the previous lease can authorize a subsequent import.
+    this.homeMutation = undefined;
+    this.applications = undefined;
+    for (const target of this.targets) { target.mutation = undefined; target.batch = undefined; }
+    for (const release of this.localLocks.reverse()) release();
+    this.localLocks = [];
+  }
   async initialize(): Promise<void> {
+    this.lockBudget = this.opts.placementLockWaitMs ?? MUTATION_BUSY_TIMEOUT_MS;
+    if (!Number.isSafeInteger(this.lockBudget) || this.lockBudget < 0 || this.lockBudget > MUTATION_BUSY_TIMEOUT_MS) refuse("lock");
     const markers = readPlacementRuntimeMarkers(this.home), active = readActivePlacementBinding(this.home, markers.profile, markers.shards);
     if (!active || this.store.profile.publicationFormat !== PLACEMENT_FORMAT || this.store.profile.placementHead !== active.profile.placementHead) refuse("epoch");
     this.rebind = successorBindingForHome(this.home, this.store.profile);
@@ -411,9 +467,14 @@ class PlacementTransport {
         git: args => this.required(args), blob: (object, path) => this.blob(object, path), object: (oid,type) => this.rawHistoryObject(oid,type) }); this.targets.push(target);
     }
     if (new Set(this.targets.map(target => this.refFor(target.realm))).size !== this.targets.length) refuse("source-selection");
+    for (const dir of [...new Set([this.home, ...this.targets.map(target => target.store.dir)])].sort()) {
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) refuse("source-selection");
+      this.localDirs.set(dir, { dev: stat.dev, ino: stat.ino });
+    }
     const local = this.targets.find(target => target.realm.scope === "project" && isLocalKey(target.realm.key));
     if (local?.realm.scope === "project" && this.opts.remote === undefined) throw new LocalKeyOptInRefusal(localKeyOptInMessage(local.realm.key));
-    if (existsSync(this.root)) placementCacheRootStamp(this.home);
+    const initialRoot = existsSync(this.root) ? placementCacheRootStamp(this.home) : undefined;
     const existing = existsSync(this.root) ? await this.independent() : false;
     if (!existing && !this.opts.remote) refuse("remote");
     this.url = this.opts.remote ?? await this.required(["remote", "get-url", "origin"]);
@@ -424,20 +485,19 @@ class PlacementTransport {
     // Reuse the same advertisement later in fetch; a cache-only notice check adds no network round trip.
     if (!this.rebind && existing && await this.required(["remote", "get-url", "origin"]) === this.url)
       await this.inspectPeerPurge(await this.advertisement());
-    if (!existsSync(this.root)) mkdirSync(this.root, { mode: 0o700 });
-    const transport = acquireMutation(this.root, this.home, undefined, MUTATION_BUSY_TIMEOUT_MS, placementLockBusy); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
+    this.assertLocalDirs();
+    if (initialRoot === undefined && !existsSync(this.root)) mkdirSync(this.root, { mode: 0o700 });
+    const rootStamp = initialRoot ?? placementCacheRootStamp(this.home);
+    this.rootMutation = (await this.lock([this.root], () => {
+      this.assertLocalDirs();
+      if (placementCacheRootStamp(this.home) !== rootStamp) refuse("source-selection");
+    }))[0]!;
+    assertMutationHandle(this.rootMutation, this.root);
     const sync = generationSyncLockWithContention(this.root, placementLockBusy); if (!sync) refuse("lock"); this.releases.push(sync); this.syncLockHeld=true;
-    for (const dir of [...new Set([this.home, ...this.targets.map(target => target.store.dir)])].sort()) {
-      const handle = acquireMutation(dir, this.home, undefined, MUTATION_BUSY_TIMEOUT_MS, placementLockBusy); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
-      for (const target of this.targets) if (target.store.dir === dir) target.mutation = handle;
-    }
-    // #868: from here this run holds the root, sync and store locks; report the remote phase now so a host status
-    // record exists for the whole time the locks are held (cache setup and attestation below included).
+    // The transport owns the private object cache and temporary refs. Local stores stay writable
+    // through the remote fetch and history audit. No source row has been selected yet.
     this.enter("remote-verification");
-    // #450: each explicitly selected realm tracks and republishes its own curated cache.
-    const curated = (this.selected ?? [this.store]).map(item => item.beginCuratedCacheUpdate());
-    this.releaseCurated = () => { for (const release of curated.reverse()) release(); };
-    this.journal = readPlacementJournal(this.home, this.epochHash); this.revision = readSelector(this.home).revision; this.attest();
+    this.journal = readPlacementJournal(this.home, this.epochHash);
     if (!existing) await this.required(["init", "--bare", "--template=", "--object-format=sha1", "-q", this.cache]);
     if (!await this.independent()) refuse();
     const previous = await this.git(["remote", "get-url", "origin"]);
@@ -448,6 +508,10 @@ class PlacementTransport {
     const reservation = this.journal.publicationReservation;
     const pending = reservation ? readPlacementPublication(this.home, this.epochHash, reservation.attemptHash) : undefined;
     if (!pending || pending.bundle.root.remoteHash === digest(this.url)) await this.fetch();
+    await this.lockLocal();
+    this.attest();
+    this.metadata();
+    this.assertFrontier();
   }
   async rawHistoryObject(object:string,type:"commit"|"tree"):Promise<Buffer>{
     // One process per object (#420): the typed SHA-1 below proves type, size and bytes, so no -t/-s preflight is needed.
@@ -655,12 +719,23 @@ class PlacementTransport {
       return head ? target.auditor.history(head) : undefined;
     }));
     const verified = this.nativeProofs();
+    const inputs = this.targets.map(target => ({ realm: target.realm, generation: target.generation, remote: target.remote,
+      local: target.local, fetched: target.fetched, localPrunes: target.localPrunes, pruned: new Set(target.store.prunePort().snapshot().pruned ?? []) }));
+    // Pure computation over a fresh snapshot can yield local authority. A native prune
+    // may consult publisher lineage under its original lock. Retained plans stay fenced.
+    const detached = !frozen && !this.applications && this.targets.every(target => !target.localPrunes.size && !target.pending.length);
+    if (detached) this.unlockLocal();
     const materialized = await materializePlacementRows({capture,projection,generation:this.journal.epoch.generation,ref: realm => this.refFor(realm),
-      targets:this.targets.map(target=>({realm:target.realm,generation:target.generation,remote:target.remote,local:target.local,fetched:target.fetched,
-        localPrunes:target.localPrunes,pruned:new Set(target.store.prunePort().snapshot().pruned??[])})),
+      targets:inputs,
       old,verifiedPrunes:verified,evaluate:value=>this.evaluate(value),createdUnixSeconds,...(frozen?{frozen}:{}),progress:{phase:(name,unit,total)=>this.enter(name,unit,total),advance:()=>this.progress?.advance()},
       readTree:(_index,head)=>this.required(["rev-parse",`${head}^{tree}`]),
-      publisherLineages:(index,rows)=>{const target=this.targets[index]!;assertPublisherBoundary(target.store.profile,target.mutation!);return publisherPruneLineages(target.store.profile,target.mutation!,rows);}});
+      publisherLineages:(index,rows)=>{
+        const target = this.targets[index]!;
+        if (!target.mutation) refuse("source-selection");
+        assertPublisherBoundary(target.store.profile, target.mutation);
+        return publisherPruneLineages(target.store.profile, target.mutation, rows);
+      }});
+    if (detached) { await this.lockLocal(); this.assertFrontier(); }
     // The row-evaluation scope closes with a complete proof before any verdict is planned or made durable.
     this.prove();
     for(const [index,target]of this.targets.entries())Object.assign(target,materialized.targets[index]!);
@@ -852,6 +927,9 @@ class PlacementTransport {
     const releaseImport=acquireImportFence(this.root);if(!releaseImport)refuse("lock");
     try{
       const applications=await this.applicationCoordinator();await applications.prepare();
+      // Only import can change a local curated view. No-op, failed and still-publishing
+      // attempts leave a verified startup cache intact. Track each successful deferral.
+      for (const item of this.selected ?? [this.store]) this.releaseCurated.push(item.beginCuratedCacheUpdate());
       for(const target of this.targets)for(const hold of target.holds)shardInstallHold(this.root,hold);
       await applications.install();
       for(const target of this.targets){
@@ -1001,14 +1079,32 @@ class PlacementTransport {
       this.attempted=participating.length>0;
       // #626: a push moves advertised refs, so no later publication of this run may reuse the advertisement read before it.
       if(this.attempted)placementAdvertisement(this.opts)?.delete(this.url);
-      const sent=participating.length?await generationSyncGit(this.root,this.args(["push","--atomic","--no-follow-tags","-q",...participating.map(({target,index})=>`--force-with-lease=${this.refFor(this.targets[index]!.realm)}:${target.expectedRemoteHead??""}`),"origin",...participating.map(({target,index})=>`${target.commit}:${this.refFor(this.targets[index]!.realm)}`)]),this.opts.signal):{code:0};
-      this.accepted=sent.code===0;await this.observe("cas-returned");
+      if (participating.length) {
+        // generationSyncGit spawns before its first await. Never open a gap between the
+        // final proof and dispatch, and always reap the child even if a rollback fails.
+        const push = generationSyncGit(this.root, this.args(["push", "--atomic", "--no-follow-tags", "-q",
+          ...participating.map(({target,index}) => `--force-with-lease=${this.refFor(this.targets[index]!.realm)}:${target.expectedRemoteHead??""}`),
+          "origin", ...participating.map(({target,index}) => `${target.commit}:${this.refFor(this.targets[index]!.realm)}`)]), this.opts.signal);
+        try { this.unlockLocal(); }
+        finally { this.accepted = (await push).code === 0; }
+        if (this.accepted) {
+          await this.lockLocal();
+          const journal = readPlacementJournal(this.home, this.epochHash);
+          if (journal.pending || journal.publicationReservation?.attemptHash !== material.bundle.root.seal ||
+            journal.activation.seal !== this.journal.activation.seal) refuse("source-selection");
+          const saved = readPlacementPublication(this.home, this.epochHash, material.bundle.root.seal);
+          if (saved.pending || saved.phase !== "publication-intent") refuse("source-selection");
+          // finish verifies the reserved journal prefix and re-reads local sources before import.
+          // A concurrent local append cannot join the sealed publication.
+        }
+      } else this.accepted = true;
+      await this.observe("cas-returned");
       if(!this.accepted)return this.result(false,"unknown","The placement publication outcome is unknown; retained receipts may have published. Recheck this exact attempt before retrying.");
       this.factual=true;return await this.finish(material);
     }catch(error){
       try { this.testOnlyError?.(error); } catch { /* Test observers never alter production results. */ }
       // This call has not entered publication, even when an older attempt is retained for recovery.
-      if (error instanceof PlacementLockBusy && !this.opts.signal?.aborted)
+      if (error instanceof PlacementLockBusy && !this.attempted && !this.opts.signal?.aborted)
         return { ok: true, pushed: false, entries: 0, skipped: "busy" };
       // #878: a busy lock met while the run was stopping still reads as stopped, but the resume hint must not move for it.
       if (error instanceof PlacementLockBusy) this.stoppedBusy = true;
@@ -1045,7 +1141,7 @@ class PlacementTransport {
         for(const file of this.temporary)try{this.metadata();rmSync(file,{force:true});}catch{}
       }
       for(const release of this.releases.reverse())try{release();}catch{}
-      this.releaseCurated?.();
+      for (const release of this.releaseCurated.reverse()) release();
     }
   }
 }

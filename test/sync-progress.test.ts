@@ -35,6 +35,21 @@ test("a re-entered phase gets a new attempt identity; terminal state is final; a
   expect(calls).toBe(4); expect(progress.snapshot()).toMatchObject({ state: "failed", cause: "unavailable" });
 });
 
+test("#1222 a lock wait remains readable to status readers with the original phase list", () => {
+  const dir = home(), operationId = "a".repeat(16), file = join(dir, SYNC_PROGRESS_DIR, operationId + ".json");
+  const progress = new SyncProgress({ sink: syncProgressSidecar(dir, { pid: process.pid }), operationId });
+  progress.phase("remote-verification");
+  progress.phase("lock-wait");
+  expect(progress.snapshot().phase).toBe("lock-wait");
+  expect(readSyncStatus(dir).operations[0]?.phase).toBe("lock-wait");
+  progress.skipBusy();
+  const stored = JSON.parse(readFileSync(file, "utf8"));
+  expect(stored).toMatchObject({ phase: "remote-verification", lockWait: true, skipped: "busy" });
+  expect(readSyncStatus(dir).operations[0]).toMatchObject({ phase: "lock-wait", skipped: "busy" });
+  writeFileSync(file, JSON.stringify({ ...stored, lockWait: "untrusted" }));
+  expect(readSyncStatus(dir)).toEqual({ operations: [], malformed: 1 });
+});
+
 test("sidecars keep one file per operation, and status reports a dead running owner as interrupted, never success", () => {
   const dir = home(), alive = { pid: process.pid }, dead = { pid: 2 ** 22 + 12345 };
   const a = new SyncProgress({ sink: syncProgressSidecar(dir, alive), intervalMs: 0, operationId: "1".repeat(16) });
