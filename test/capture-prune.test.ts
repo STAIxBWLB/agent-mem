@@ -1,6 +1,6 @@
 import * as platform from "../src/memory/platform.ts";
 import { captureMaintenanceText } from "../src/memory/capture-prune-text.ts";
-import { CAPTURE_OFFLOAD_WATERMARK } from "../src/memory/capture-internal.ts";
+import { CAPTURE_OFFLOAD_WATERMARK, TOOL_INDEX_SQL } from "../src/memory/capture-internal.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
@@ -459,7 +459,120 @@ test("#1117 compact alone migrates a historical table, rolls back interruption a
   expect(apply(f.base, compact).shards[0]).toHaveProperty("fileBytes");
   const reopened = f.open();
   try { expect(reopened.stats().rows).toBe(2); } finally { reopened.close(); }
-  const wrong = new Database(f.file);
-  wrong.run("DROP INDEX rows_tool_at"); wrong.run("CREATE INDEX rows_tool_at ON rows(at)"); wrong.close();
-  expect(() => previewCaptureMaintenance(f.base, compact)).toThrow("unavailable");
+});
+
+function replaceToolIndex(file: string, sql: string) {
+  const db = new Database(file);
+  try {
+    db.run("DROP INDEX rows_tool_at");
+    db.run(sql);
+  } finally { db.close(); }
+}
+
+test("#1205 compact refuses the whole selection before writing and still previews a healthy project", async () => {
+  const f = fixture();
+  const other = new CaptureStore({ memoryDir: f.base, project: "other-project", now: () => now });
+  for (const [store, project] of [[f.store, f.project], [other, "other-project"]] as const) {
+    store.append({ project, agent: "codex", event: "PostToolUse", excerpt: "fixture" });
+    store.close();
+  }
+  // Put the bad shard last so a premature apply would also touch the healthy shard.
+  const all = previewCaptureMaintenance(f.base, compact);
+  expect(all.shards).toHaveLength(2);
+  const healthy = all.shards[0]!.project, project = all.shards[1]!.project;
+  const single = previewCaptureMaintenance(f.base, { ...compact, project });
+  replaceToolIndex(project === f.project ? f.file : join(other.dir, "capture.db"), "CREATE INDEX rows_tool_at ON rows(at)");
+  const before = snapshots(f.base), previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  try {
+    for (const [scope, fingerprint] of [[["--project", project], single.fingerprint], [["--all"], all.fingerprint]] as const) {
+      for (const flags of [[], ["--confirm", "--fingerprint", fingerprint]]) {
+        const args = ["capture", "compact", ...scope, ...flags];
+        let exit = 0;
+        const context = { cwd: f.cwd, env: {}, onExitCode: (code: number) => { exit = code; } };
+        const text = await runCli(args, context);
+        expect(exit).toBe(1);
+        expect(snapshots(f.base)).toEqual(before);
+        expect(text).toContain(project);
+        expect(text).toContain("rows_tool_at");
+        expect(text).toMatch(/close.*back up.*remove.*preview/i);
+        expect(text).not.toContain("compacted");
+        expect(text).not.toContain(f.base);
+        exit = 0;
+        const json = await runCli([...args, "--json"], { ...context, env: { CLAUDECODE: "fixture" } });
+        expect(exit).toBe(1);
+        expect(JSON.parse(json)).toEqual({ reason: "tool_index_mismatch", project, message: text });
+        expect(snapshots(f.base)).toEqual(before);
+      }
+    }
+    const valid = JSON.parse(await runCli(["capture", "compact", "--project", healthy, "--json"], { cwd: f.cwd }));
+    expect(valid.shards).toMatchObject([{ project: healthy, buildToolIndex: false }]);
+    expect(snapshots(f.base)).toEqual(before);
+
+    fs.writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: [project] }), { mode: 0o600 });
+    const marked = { cwd: f.cwd, env: { CLAUDECODE: "fixture" } };
+    await expect(runCli(["capture", "compact", "--all", "--json"], marked)).rejects.toThrow("no partial result");
+  } finally {
+    if (previous === undefined) delete process.env.AMEM_HOME;
+    else process.env.AMEM_HOME = previous;
+  }
+});
+
+test("#1205 manual removal and a fresh confirmed compact restore the exact index and preserve the rows", () => {
+  const f = fixture();
+  f.store.append({ project: f.project, agent: "codex", event: "Record", excerpt: "keep this row" });
+  f.store.close();
+  replaceToolIndex(f.file, "CREATE INDEX rows_tool_at ON rows(id)");
+  const db = new Database(f.file);
+  const rows = db.query("SELECT * FROM rows ORDER BY id").all();
+  try { db.run("DROP INDEX rows_tool_at"); } finally { db.close(); }
+  expect(rows).toHaveLength(1);
+  const preview = previewCaptureMaintenance(f.base, compact);
+  expect(preview.shards[0]).toMatchObject({ buildToolIndex: true });
+  expect(confirmCaptureMaintenance(f.base, compact, preview.fingerprint).shards[0]).toHaveProperty("fileBytes");
+  const after = new Database(f.file, { readonly: true });
+  try {
+    expect(after.query("SELECT sql FROM sqlite_schema WHERE name='rows_tool_at'").get()).toEqual({ sql: TOOL_INDEX_SQL });
+    expect(after.query("SELECT * FROM rows ORDER BY id").all()).toEqual(rows);
+  } finally { after.close(); }
+});
+
+test.each(["CREATE TABLE rows_tool_at (n)", "CREATE VIEW rows_tool_at AS SELECT id FROM rows"])(
+  "#1205 a non-index collision stays unavailable without index removal advice (%s)", sql => {
+    const f = fixture();
+    f.store.close();
+    replaceToolIndex(f.file, sql);
+    const before = snapshots(f.base);
+    expect(() => previewCaptureMaintenance(f.base, compact)).toThrow("unavailable");
+    expect(snapshots(f.base)).toEqual(before);
+  });
+
+test("#1205 a project cannot inject a second line into the refusal", () => {
+  const text = captureMaintenanceText({ project: "fixture\nproject", reason: "tool_index_mismatch" });
+  expect(text).toContain("fixture project");
+  expect(text).not.toContain("\n");
+});
+
+test("#1205 the locked recheck reports the project once and never claims compaction", () => {
+  const f = fixture();
+  f.store.close();
+  const preview = previewCaptureMaintenance(f.base, compact), before = fs.readFileSync(f.file);
+  const run = Database.prototype.run;
+  const spy = spyOn(Database.prototype, "run").mockImplementation(function (this: Database, sql: string, ...args: unknown[]) {
+    const result = Reflect.apply(run, this, [sql, ...args]);
+    if (sql === "BEGIN EXCLUSIVE") {
+      run.call(this, "DROP INDEX rows_tool_at");
+      run.call(this, "CREATE INDEX rows_tool_at ON rows(id)");
+    }
+    return result;
+  } as typeof run);
+  try {
+    const result = confirmCaptureMaintenance(f.base, compact, preview.fingerprint);
+    expect(result.shards).toEqual([{ project: f.project, reason: "tool_index_mismatch" }]);
+    const text = captureMaintenanceText(result);
+    expect(text.split(f.project)).toHaveLength(2);
+    expect(text).toContain("rows_tool_at");
+    expect(text).not.toContain("compacted");
+    expect(fs.readFileSync(f.file)).toEqual(before);
+  } finally { spy.mockRestore(); }
 });
