@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "documents": {
     "README.md": {
-      "verifiedAgainst": "d6ba1b60de2825db8245c1718a14f6e374ea443f",
+      "verifiedAgainst": "c3959dfaeb12cc45a73affe6ab326141182371b3",
       "paths": [
         "package.json",
         ".bun-version",
@@ -16,7 +16,7 @@
       ]
     },
     "docs/contracts.md": {
-      "verifiedAgainst": "d6ba1b60de2825db8245c1718a14f6e374ea443f",
+      "verifiedAgainst": "c3959dfaeb12cc45a73affe6ab326141182371b3",
       "paths": [
         "package.json",
         "bin/",
@@ -30,7 +30,7 @@
       ]
     },
     "docs/purge.md": {
-      "verifiedAgainst": "d6ba1b60de2825db8245c1718a14f6e374ea443f",
+      "verifiedAgainst": "c3959dfaeb12cc45a73affe6ab326141182371b3",
       "paths": [
         "src/memory/forget-nearby.ts",
         "src/memory/commands.ts",
@@ -114,7 +114,7 @@
       ]
     },
     "docs/setup.md": {
-      "verifiedAgainst": "d6ba1b60de2825db8245c1718a14f6e374ea443f",
+      "verifiedAgainst": "c3959dfaeb12cc45a73affe6ab326141182371b3",
       "paths": [
         "package.json",
         ".bun-version",
@@ -128,7 +128,7 @@
       ]
     },
     "docs/cli.md": {
-      "verifiedAgainst": "d6ba1b60de2825db8245c1718a14f6e374ea443f",
+      "verifiedAgainst": "c3959dfaeb12cc45a73affe6ab326141182371b3",
       "paths": [
         "package.json",
         ".bun-version",
@@ -142,7 +142,7 @@
       ]
     },
     "docs/sync.md": {
-      "verifiedAgainst": "d6ba1b60de2825db8245c1718a14f6e374ea443f",
+      "verifiedAgainst": "c3959dfaeb12cc45a73affe6ab326141182371b3",
       "paths": [
         "package.json",
         ".bun-version",
@@ -156,7 +156,7 @@
       ]
     },
     "docs/development.md": {
-      "verifiedAgainst": "d6ba1b60de2825db8245c1718a14f6e374ea443f",
+      "verifiedAgainst": "c3959dfaeb12cc45a73affe6ab326141182371b3",
       "paths": [
         "package.json",
         ".bun-version",
@@ -170,7 +170,7 @@
       ]
     },
     "docs/recall.md": {
-      "verifiedAgainst": "d6ba1b60de2825db8245c1718a14f6e374ea443f",
+      "verifiedAgainst": "c3959dfaeb12cc45a73affe6ab326141182371b3",
       "paths": [
         "package.json",
         ".bun-version",
