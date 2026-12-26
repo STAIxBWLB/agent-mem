@@ -75,13 +75,12 @@ export function captureBriefNeedsRefresh(store: CaptureStore, preparedThrough: n
   const shared = !required && lstatSync(sharedFile, { throwIfNoEntry: false });
   if (selected && shared) return false;
   if ((selected && !selected.isFile()) || (shared && !shared.isFile())) return false;
-  // Read-only hint before any snapshot or screening. The locked writer still rechecks and opens exclusively.
-  if (captureTempState(selectedFile + ".tmp") === "blocked" && captureTempState(sharedFile + ".tmp") === "blocked") {
-    if (required) throw new CaptureTempBlockedError();
-    return false;
-  }
   // Avoid creating empty caches for tool-only shards. The same bounded reads supply the eventual snapshot.
-  return !!(selected || shared || store.briefCommitId || store.readBriefSummaries(1).rows.length || store.readBriefRecords(1).rows.length);
+  if (!(selected || shared || store.briefCommitId || store.readBriefSummaries(1).rows.length || store.readBriefRecords(1).rows.length)) return false;
+  // Read-only hint before any snapshot or screening. The locked writer still rechecks and opens exclusively.
+  // Hook callers ignore this error unless a new commit needs the cache. Ingest reports it.
+  if (captureTempState(selectedFile + ".tmp") === "blocked" && captureTempState(sharedFile + ".tmp") === "blocked") throw new CaptureTempBlockedError();
+  return true;
 }
 
 function captureTempState(file: string): "absent" | "reclaimable" | "blocked" {
