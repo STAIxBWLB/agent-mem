@@ -651,6 +651,7 @@ interface RecoveryStep {
   call: number | "library";
   saved: number;
   pending: number;
+  capturePending: number;
   acknowledged: number;
   deadline: boolean;
 }
@@ -676,9 +677,14 @@ export function deadlineInventory(f: Fixture, event: string, calls: number) {
     excerpt: `echo ${i}\naot ${i}`, session: captureSessionKey(`aot-PostToolUse-${i}`) });
   const seedRows = database.filter(row => row.agent === "fixture" && row.event === "PostToolUse" && row.excerpt === "p3 public capture fixture").length;
   if (seedRows !== 1) throw Error("missing or duplicated seed");
+  const invocation = (row: WorkloadRow) => expected.findIndex(e =>
+    e.event === row.event && e.excerpt === row.excerpt && e.session === row.session) + 1;
   const proof = inspectWorkloadAccounting({ database, captureDir, base, cwd, project, scope, baselineRows: 1,
-    expected: expected.length, countedRetirements: 0, workload: new Map(expected.map((row, i) => [i + 1, row])),
-    invocation: row => expected.findIndex(e => e.event === row.event && e.excerpt === row.excerpt && e.session === row.session) + 1 });
+    expected: expected.length, countedRetirements: 0, workload: new Map(expected.map((row, i) => [i + 1, row])), invocation });
+  // A capture segment acknowledges a drain even when SQLite was busy. A
+  // segment awaiting retirement after commit must not earn a second credit.
+  const durable = new Set(database.map(invocation).filter(Boolean));
+  for (const row of proof.pendingRecords) if (row.location === "capture") durable.add(row.id);
   const spool = readHookSpoolStatus(base);
   const pending = spool.active.files + spool.reserve.files;
   const captureFiles = join(captureDir, "spool");
@@ -689,7 +695,36 @@ export function deadlineInventory(f: Fixture, event: string, calls: number) {
   const publication = proof.pendingRecords.find(row => row.id === 5)?.location ?? (inventory.stopRows ? "saved" : "absent");
   return { seedRows, rows: database.length, inventory, followups, pending, segments, saved: proof.databaseRows, missingSlots, publication,
     acknowledged: proof.acknowledgedPendingRows, missing: proof.unaccountedItems, duplicates: proof.duplicateItems,
-    complete: proof.accountingComplete && spool.complete, capturePending: proof.capturePendingRows };
+    complete: proof.accountingComplete && spool.complete, capturePending: proof.capturePendingRows, durable: durable.size };
+}
+
+// Collect metric, reap and storage evidence in the same bounded read. Only
+// the numeric inventory, fixed reasons and verified worker proofs leave it.
+export function recoverySnapshot(f: Fixture, event: string, calls: number, before?: number) {
+  const rows = readMetrics(f.base);
+  const metrics = before === undefined ? [] : rows.slice(before).filter(row => row.kind === "hook");
+  const metric = metrics[0], proof = metric?.abandonedChildren ? reapProof(metric) : undefined;
+  let error: string | undefined;
+  if (before !== undefined) {
+    if (!metric || metrics.length !== 1 || metric.captureDrops) error = "unproved capture";
+    else if (metric.abandonedChildren && (!proof || !workersGone(proof))) error = "unproved recovery reap";
+  }
+  return { state: deadlineInventory(f, event, calls), metricCount: rows.length,
+    deadline: metric?.drainStopReason === "deadline", proof, error };
+}
+
+// SQLite and filesystem reads are synchronous. Bound each snapshot by the
+// remaining recovery budget, including the initial and post-replay snapshots.
+export function boundedSnapshot(f: Fixture, event: string, calls: number, timeout: number, before?: number) {
+  const code = `import {recoverySnapshot} from ${JSON.stringify(import.meta.path)};
+    const {fixture,event,calls,before}=await Bun.stdin.json();
+    console.log(JSON.stringify(recoverySnapshot(fixture,event,calls,before)));`;
+  const fixture = { base: f.base, project: f.project, cwd: f.cwd, env: { HOME: f.env.HOME } };
+  const r = Bun.spawnSync([process.execPath, "--smol", "-e", code], { cwd: f.cwd,
+    env: { ...f.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, timeout, stdout: "pipe", stderr: "pipe",
+    stdin: Buffer.from(JSON.stringify({ fixture, event, calls, before })) });
+  if (r.exitCode !== 0 || r.signalCode || r.stderr.length) throw Error("recovery inventory failed or timed out");
+  return JSON.parse(r.stdout.toString()) as ReturnType<typeof recoverySnapshot>;
 }
 
 /** A last replay proves durability, never the ability of the next installed hook to drain under load.
@@ -737,9 +772,14 @@ export async function recoverDeadline(f: Fixture, event: "Stop" | "SessionEnd", 
     const ms = Math.min(10_000, Math.floor(end - performance.now()));
     return ms > 0 ? ms : fail("recovery timeout");
   };
-  const inspect = () => {
+  const inspect = (before?: number) => {
     reason = "inventory";
-    state = deadlineInventory(f, event, recoveryCalls);
+    state = undefined;
+    const snapshot = boundedSnapshot(f, event, recoveryCalls, remaining(), before);
+    remaining();
+    state = snapshot.state;
+    if (snapshot.error) fail(snapshot.error);
+    if (snapshot.proof) recoveryReaps.push(...snapshot.proof);
     publication ??= state.publication;
     if (state.missing) {
       if (state.missingSlots.includes(event)) {
@@ -752,40 +792,33 @@ export async function recoverDeadline(f: Fixture, event: "Stop" | "SessionEnd", 
     }
     if (state.duplicates) fail("duplicated capture");
     if (!state.complete) fail("incomplete inventory");
-    return state;
+    return snapshot;
   };
   try {
-    let current = inspect();
+    let snapshot = inspect();
+    let current = snapshot.state;
     while (current.pending && recoveryCalls < 3) {
-      const before = readMetrics(f.base).length;
       const result = Bun.spawnSync([...recovery.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env, ...recovery.env },
         stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: remaining() });
       recoveryCalls++;
       if (result.exitCode !== 0 || result.signalCode || result.stderr.length || result.stdout.length) fail("unclean recovery exit");
-      const metrics = readMetrics(f.base).slice(before).filter(row => row.kind === "hook");
-      const metric = metrics[0];
-      if (!metric || metrics.length !== 1 || metric.captureDrops) return fail("unproved capture");
-      if (metric.abandonedChildren) {
-        const proof = reapProof(metric);
-        if (!proof || !workersGone(proof)) return fail("unproved recovery reap");
-        recoveryReaps.push(...proof);
-      }
-      const previous = current.saved;
-      current = inspect();
-      const deadline = metric.drainStopReason === "deadline";
-      const { saved, pending, acknowledged } = current;
-      recoverySteps.push({ call: recoveryCalls, saved, pending, acknowledged, deadline });
-      if (saved < previous) fail("saved capture disappeared");
-      if (saved === previous && !deadline) fail("no progress without recorded deadline");
-      hookSaved += saved - previous;
+      const previous = current;
+      snapshot = inspect(snapshot.metricCount);
+      current = snapshot.state;
+      const { saved, pending, capturePending, acknowledged } = current;
+      recoverySteps.push({ call: recoveryCalls, saved, pending, capturePending, acknowledged, deadline: snapshot.deadline });
+      if (saved < previous.saved || current.durable < previous.durable) fail("saved capture disappeared");
+      if (saved === previous.saved && current.durable === previous.durable && !snapshot.deadline)
+        fail("no progress without recorded deadline");
+      hookSaved += saved - previous.saved;
     }
     if (current.pending || current.segments) {
       libraryDrain = true;
       reason = "library drain failed";
       libraryReplay(f, remaining());
-      current = inspect();
-      const { saved, pending, acknowledged } = current;
-      recoverySteps.push({ call: "library", saved, pending, acknowledged, deadline: false });
+      current = inspect().state;
+      const { saved, pending, capturePending, acknowledged } = current;
+      recoverySteps.push({ call: "library", saved, pending, capturePending, acknowledged, deadline: false });
     }
     remaining();
     if (current.pending || current.segments || current.saved !== 5 + recoveryCalls || current.rows !== 6 + recoveryCalls ||

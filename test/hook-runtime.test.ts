@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
 import { compareManagedHost, attributeComparison, hostCallDiagnostics, hostComparisonDiagnostics, installedVerdict, qualificationLog, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, setupFailureDetail, speedWarnings } from "../scripts/check-hook-runtime.ts";
-import { comparableMetric, deadlineInventory, recoverDeadline, captureRows, comparableRow, compareCalls, descriptorFixture, fixturePathDelta, fixtureStopPhase, homePaths, hookProgress, reapProof, runArm, snapshotReadError, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { boundedSnapshot, comparableMetric, deadlineInventory, recoverDeadline, captureRows, comparableRow, compareCalls, descriptorFixture, fixturePathDelta, fixtureStopPhase, homePaths, hookProgress, reapProof, runArm, snapshotReadError, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { observeQualificationWorker } from "../src/setup-hook-runtime.ts";
@@ -806,6 +806,40 @@ test("#1146 three recorded no-progress deadlines can finish with exactly one dis
   } finally { f.close(); }
 }, 30000);
 
+test("#1146 the remaining time bounds even a blocked initial inventory read", async () => {
+  const f = await deadlineFixture();
+  try {
+    const file = join(f.base, "metrics.jsonl");
+    rmSync(file, { force: true });
+    expect(Bun.spawnSync(["mkfifo", file]).exitCode).toBe(0);
+    expect(() => boundedSnapshot(f, "Stop", 0, 250)).toThrow("recovery inventory failed or timed out");
+  } finally { f.close(); }
+});
+
+test("#1146 a durable capture-spool acknowledgement is progress without a deadline", async () => {
+  const f = await deadlineFixture();
+  try {
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, readOnly: true });
+    const file = join(store.dir, "capture.db");
+    store.close();
+    // Hold the writer only for the ordinary call. The library replay must commit its segments.
+    const arm = { name: "jit", env: {}, argv: [process.execPath, "--smol", "-e", `
+      import { Database } from "bun:sqlite";
+      import { hookMain } from ${JSON.stringify(join(import.meta.dir, "../src/hooks.ts"))};
+      const lock = new Database(${JSON.stringify(file)});
+      lock.run("BEGIN IMMEDIATE");
+      try { await hookMain(["PostToolUse"], performance.now(), { deadlineMs: 2000 }); }
+      finally { lock.run("ROLLBACK"); lock.close(); }
+    `] };
+    const report = await recoverDeadline(f, "Stop", arm);
+    expect(report).toMatchObject({ hookSaved: 0, libraryDrain: true, recoveredRows: 7, spoolAfterRecovery: 0 });
+    expect(report.recoverySteps).toMatchObject([
+      { call: 1, saved: 0, pending: 0, capturePending: 6, deadline: false },
+      { call: "library", saved: 6, pending: 0, capturePending: 0 },
+    ]);
+  } finally { f.close(); }
+}, 30000);
+
 test("#1146 an ordinary hook can drain the backlog without a library replay", async () => {
   const f = await deadlineFixture();
   try {
@@ -848,7 +882,7 @@ for (const matching of [true, false]) {
       const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
       try { store.append({ ...capture, project: f.project }, { receipt: matching ? f.stop.receipt : "b".repeat(64) }); }
       finally { store.close(); }
-      expect(deadlineInventory(f, "Stop", 0)).toMatchObject({ complete: matching, saved: 1, acknowledged: 1, duplicates: matching ? 0 : 1 });
+      expect(deadlineInventory(f, "Stop", 0)).toMatchObject({ complete: matching, saved: 1, durable: 1, acknowledged: 1, duplicates: matching ? 0 : 1 });
     } finally { f.close(); }
   });
 }
