@@ -1400,8 +1400,21 @@ export class CaptureStore {
         let pending = search.pending;
         if (!pending?.ids.length || pending.store !== this || pending.match !== match || pending.after !== after
           || pending.version !== version || pending.changes !== changes) {
+          let floor = after;
+          if (window.since && !window.after) {
+            // Capture writes canonical UTC. Include the preceding calendar day for legacy offsets and use the
+            // same inclusive instant test as readWindowSql. Backdated appends mean only the minimum id is safe.
+            // An overfull index range falls back to the original exhaustive scan, never a truncated candidate set.
+            const range = this.db.query(`SELECT min(CASE WHEN julianday(at) >= julianday(?) THEN id END) AS first, count(*) AS n
+              FROM (SELECT id, at FROM rows INDEXED BY rows_at WHERE at >= date(?, '-1 day') LIMIT 8193)`)
+              .get(window.since, window.since) as { first: number | null; n: number };
+            if (range.n <= 8192) {
+              if (range.first === null) return { rows: [] };
+              floor = range.first - 1;
+            }
+          }
           const ids = this.db.query("SELECT rowid AS id FROM mcp_fts WHERE mcp_fts MATCH ? AND rowid > ? ORDER BY rowid LIMIT 8192")
-            .all(match, after) as { id: number }[];
+            .all(match, floor) as { id: number }[];
           pending = search.pending = { store: this, match, after, version, changes, ids: ids.map(row => row.id) };
           if (!ids.length) return { rows: [] };
         }
