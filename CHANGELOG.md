@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.68.3
+
 ### Fixed
 
 - The installed hook check repeats a SessionStart call once when the hook records that too little time was left to cache its project identity. The hook reports this as `projectCacheSkip` in `metrics.jsonl`. A missing cache file without that reason still fails, even when both arms lack it. So does a second skip, or a repeat that changes anything other than the cache file. Refs #1232.
