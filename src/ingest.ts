@@ -663,7 +663,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     let hasUnreadInput = false;
     for (const { file, id: sourceId } of ordered) {
       if (budget <= 0 || records >= maxRecords || attempted >= allowance) break;
-      if (attempted && ordered[0] === current) prepareBrief(attempted === 1);
+      if (attempted && current) prepareBrief(attempted === 1);
       attempted++;
       const errorsBefore = result.errors;
       let sourceRemaining = false;

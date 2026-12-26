@@ -144,18 +144,21 @@ test("#1224 busy publication retains the Record and reports a retry without repl
   expect(startup(f).split(valid)).toHaveLength(2);
 });
 
-test("#1224 the current Record stays cached at every backfill source while older Records commit", async () => {
+for (const pass of ["current-first", "backfill-first"]) test(`#1224 the current Record stays cached at every source of a ${pass} pass`, async () => {
   const { f, current, source, ingest } = discovered(4);
   for (let i = 0; i < 4; i++) source(i);
   const store = new CaptureStore({ memoryDir: f.base, project: f.project }); store.close();
   const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+  // One file per call hands the whole first pass to the current session, so the next pass owes its turn to backfill.
+  const before = pass === "backfill-first" ? 1 : 0;
+  if (before) expect(await ingest(1)).toMatchObject({ files: 1, errors: 0, records: { staged: 1 } });
   const seen: boolean[] = [], open = fs.openSync;
   const spy = spyOn(fs, "openSync").mockImplementation(((name: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
     if (typeof name === "string" && name.endsWith(".jsonl") && name.startsWith(f.env.CODEX_HOME!) && name !== current.file)
       seen.push(JSON.stringify(readBriefCache(binding, 2)?.rows ?? []).includes("source-3"));
     return open(name, flags, mode);
   }) as typeof fs.openSync);
-  try { expect(await ingest()).toMatchObject({ errors: 0, remaining: false, records: { staged: 4 } }); }
+  try { expect(await ingest()).toMatchObject({ errors: 0, remaining: false, records: { staged: 4 - before } }); }
   finally { spy.mockRestore(); }
   expect(seen.length).toBeGreaterThanOrEqual(3);
   expect(seen).not.toContain(false);
