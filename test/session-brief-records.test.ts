@@ -12,7 +12,7 @@ afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 function fixture() {
   const f = hookFixture(); cleanup.push(f.close);
   const store = new CaptureStore({ memoryDir: f.base, project: f.project }); let n = 0;
-  const append = (excerpt: string, event = "Record", extra: { paths?: string[]; subagent?: boolean; session?: string } = {}) => store.append({
+  const append = (excerpt: string, event = "Record", extra: { paths?: string[]; subagent?: boolean; session?: string; at?: string } = {}) => store.append({
     project: f.project, agent: "claude", event, excerpt, paths: ["src/a.ts"], at: new Date(Date.now() - 60_000 + n++).toISOString(), ...extra,
   });
   cleanup.push(() => store.close());
@@ -63,13 +63,14 @@ test("#1224 a lower ceiling leaves a fitting decision whole and reports a skippe
   expect(context).toContain("capture=partial");
 });
 
-for (const count of [1, 5]) test(`#1224 a newer decision found only in the compatibility cache leads ${count} cached Records`, () => {
+for (const count of [1, 5]) for (const tied of [false, true]) test(`#1224 a newer decision found only in the compatibility cache leads ${count} cached Records${tied ? " of the same instant" : ""}`, () => {
   const f = fixture();
   f.append(older.repeat(40), "Recap", { paths: [], session: sibling });
-  for (let n = 0; n < count; n++) f.append(`amem: decision | - | 이전결정 ${n}`, "Record", { paths: [], session: own });
+  const row = { paths: [], session: own, ...(tied ? { at: new Date().toISOString() } : {}) };
+  for (let n = 0; n < count; n++) f.append(`amem: decision | - | 이전결정 ${n}`, "Record", row);
   f.prepare();
   const selected = readFileSync(f.cache, "utf8");
-  f.append(decision, "Record", { paths: [], session: own });
+  f.append(decision, "Record", row);
   const context = startup(f, 850, () => writeFileSync(f.cache, selected));   // an older writer leaves the selected cache behind
   expect(lines(context)[0]!.excerpt).toBe(decision);
 });

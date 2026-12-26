@@ -221,7 +221,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     const line = pendingLine(pendingSummary(base, [project, ...aliases], (options.now ?? Date.now)(), undefined, undefined, snapshot?.timing));
     if (line !== undefined && Buffer.byteLength(line) + 1 <= remaining) { remaining -= Buffer.byteLength(line) + 1; candidateLine = line; }
     // Preload and screen before work can spend the deadline. Keep attribution private to the packing decision.
-    const preparedRecords: (PreparedCapture & Pick<CaptureRow, "at" | "session">)[] = [];
+    const preparedRecords: (PreparedCapture & Pick<CaptureRow, "at" | "id" | "session">)[] = [];
     const summaryCandidates: PreparedSummaryCandidate[] = [];
     const summaryIds = new Set<number>();
     const prepare = (shown: { data: unknown; partial: boolean }): PreparedCapture => {
@@ -320,11 +320,12 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           if (seen.has(rowKey)) continue;
           seen.add(rowKey);
           if (source.event === "Record") {
-            preparedRecords.push({ ...prepare(row), at: source.at, session: source.session });
+            preparedRecords.push({ ...prepare(row), at: source.at, id: source.id, session: source.session });
           } else addSummary(source, row);
         }
         // An older writer updates only the compatibility cache, so its newer Records follow the selected cache's rows.
-        preparedRecords.sort((a, b) => a.at < b.at ? 1 : a.at > b.at ? -1 : 0);
+        // Both caches copy ids from one store: restore its `at DESC, id DESC` order.
+        preparedRecords.sort((a, b) => a.at < b.at ? 1 : a.at > b.at ? -1 : b.id - a.id);
         if (preparedRecords.length > 5) { preparedRecords.length = 5; coverage.capture = "partial"; }
       }
     } else try {
