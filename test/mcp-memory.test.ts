@@ -86,6 +86,35 @@ test("#583: compound candidates reach the screened ranker and withheld rows neve
   } finally { mcp.close(); }
 });
 
+test("exactVersion is opt-in, screens full rows and keeps fallback and natural language order", async () => {
+  const f = fixture();
+  f.note("0 68 1");
+  f.note("release 0.68.10");
+  f.note("단기 메모리 검색");
+  f.note("0.68.1", f.project, ["path:hidden.ts"]);
+  f.store.close();
+  const capture = new CaptureStore({ home: f.root, project: f.project });
+  try {
+    capture.append({ project: f.project, agent: "test", event: "Record", excerpt: "amem: decision | - | version 0.68.10", session: "a".repeat(16) });
+    capture.append({ project: f.project, agent: "test", event: "Recap", excerpt: "published 0.68.1 " + "context ".repeat(40), session: "a".repeat(16) });
+  } finally { capture.close(); }
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.base, project: f.project, policy: { denyPaths: ["hidden.ts"] } });
+  try {
+    const { MCP_TOOLS } = await import("../src/mcp.ts");
+    expect(MCP_TOOLS.find(tool => tool.name === "amem_search")!.inputSchema.properties.exactVersion).toEqual({ type: "boolean" });
+    const search = async (query: string, extra = {}) => {
+      const result = await mcp.tools.amem_search({ query, ...extra }) as { hits: { source: string; capture?: { id: number }; view?: { id: string } }[] };
+      return result.hits.map(hit => hit.capture?.id ?? hit.view!.id);
+    };
+    expect(await search("0.68.1", { exactVersion: true, limit: 1 })).toEqual([2]);
+    expect(await search("0.68.1", { exactVersion: false })).toEqual(await search("0.68.1"));
+    for (const query of ["0.68.99", "release 0.68.1", "단기메모리", "메모리는", "0.68", "1.2.3.4"]) {
+      expect(await search(query, { exactVersion: true })).toEqual(await search(query));
+    }
+    await expect(mcp.tools.amem_search({ query: "0.68.1", exactVersion: "true" })).rejects.toThrow();
+  } finally { mcp.close(); }
+});
+
 test("policy removes rows before limits, prefixes and graph construction; scope cannot escape", async () => {
   const f = fixture();
   const safe = f.note("public choice"); const denied = f.note("hidden choice", f.project, ["path:hidden.ts"]); f.note("public sibling", "project-b"); f.store.close();
@@ -219,6 +248,37 @@ function seedRows(capture: CaptureStore, count: number, excerpt = "needle") {
     for (let i = 0; i < count; i++) insert.run(instant, capture.key, excerpt, Buffer.byteLength(excerpt));
   })();
 }
+
+test("recent since seeks past older matches and keeps the inclusive, out-of-order id set", () => {
+  const f = fixture(); f.store.close();
+  const capture = new CaptureStore({ home: f.root, project: f.project });
+  try {
+    const since = new Date(Date.now() - 60_000).toISOString(), earlier = new Date(Date.parse(since) - 1).toISOString();
+    seedRows(capture, 520);
+    const db = captureDb(capture);
+    db.query("UPDATE rows SET at=? WHERE id<=516 OR id=519").run(earlier);
+    db.query("UPDATE rows SET at=? WHERE id=518").run(since);
+    const request = { project: f.project, query: "needle", order: "id" as const, limit: 10, since };
+    const reference = capture.readPage(request);
+    expect(reference.rows.map(row => row.id)).toEqual([517, 518, 520]);
+    const scoped = capture.readPage(request, {});
+    expect(scoped).toEqual(reference);
+    expect(capture.readPage({ ...request, since: undefined }, {}).rows.map(row => row.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const future = new Date(Date.now() + 60_000).toISOString();
+    expect(capture.readPage({ ...request, since: future }, {})).toEqual(capture.readPage({ ...request, since: future }));
+  } finally { capture.close(); }
+});
+
+test("an overfull time range falls back to all ids including an early id with the newest timestamp", () => {
+  const f = fixture(); f.store.close();
+  const capture = new CaptureStore({ home: f.root, project: f.project });
+  try {
+    seedRows(capture, 8194);
+    captureDb(capture).query("UPDATE rows SET at=? WHERE id=1").run(new Date(Date.now() + 60_000).toISOString());
+    const request = { project: f.project, query: "needle", order: "id" as const, since: new Date(Date.now() - 60_000).toISOString(), limit: 1 };
+    expect(capture.readPage(request, {}).rows.map(row => row.id)).toEqual([1]);
+  } finally { capture.close(); }
+}, 20_000);
 
 for (const external of [false, true]) test(`capture window resumes after a consumed slice on ${external ? "external" : "same-connection"} writes`, () => {
   const f = fixture(); f.store.close();

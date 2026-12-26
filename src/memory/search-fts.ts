@@ -217,6 +217,14 @@ export class SearchIndex {
   close(): void { if (this.db) closeWal(this.db); this.db?.close(); }
 }
 
+/** Only a whole dotted release opts into a second ordering key. Never interpolate query text into SQL or FTS. */
+function releasePattern(query: string): RegExp | undefined {
+  const version = /^v?((?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2})$/i.exec(query.trim())?.[1];
+  if (!version) return;
+  return new RegExp(String.raw`(?<![\p{L}\p{N}_]|[0-9]\.)v?${version.replaceAll(".", "[.]")}(?![\p{L}\p{N}_]|\.[0-9]|[-+][a-z0-9])`, "iu");
+}
+type ScreenedHit<T> = { value: T; score: number; scoreDetails?: ScoreFactors; exact?: boolean };
+
 /** Screened query-local corpus in SQLite-owned TEMP storage, removed even when the process exits. */
 export class ScreenedSearchIndex<T> {
   readonly available = fts5Available();
@@ -224,13 +232,21 @@ export class ScreenedSearchIndex<T> {
   private closed = false;
   private batches = 0;
 
-  constructor(private readonly weights: RankingWeights = DEFAULT_RANKING_WEIGHTS) {
+  private readonly release?: RegExp;
+  private readonly literalColumn: string;
+  private readonly literalOrder: string;
+
+  constructor(private readonly weights: RankingWeights = DEFAULT_RANKING_WEIGHTS, exactVersion?: string) {
+    this.release = exactVersion === undefined ? undefined : releasePattern(exactVersion);
+    this.literalColumn = this.release ? ", ref IN (SELECT ref FROM release_hits) AS literal" : "";
+    this.literalOrder = this.release ? "literal DESC, " : "";
     let db: Database | undefined;
     try {
       db = new Database(":memory:");
       // SQLite owns the anonymous TEMP files; no named plaintext cache survives a killed MCP child.
       if ((db.query("SELECT sqlite_compileoption_used('TEMP_STORE=3') AS memoryOnly").get() as { memoryOnly: number }).memoryOnly) throw Error("disk-backed search unavailable");
       db.run("PRAGMA temp_store = FILE");
+      if (this.release) db.run("CREATE TEMP TABLE release_hits (ref TEXT PRIMARY KEY) WITHOUT ROWID");
       db.run(this.available
         ? "CREATE VIRTUAL TABLE temp.docs USING fts5(body, hangul, ref UNINDEXED, tier UNINDEXED, at UNINDEXED, payload UNINDEXED, expires UNINDEXED, event UNINDEXED, session UNINDEXED)"
         : "CREATE TEMP TABLE docs (body TEXT, hangul TEXT, ref TEXT, tier TEXT, at TEXT, payload TEXT, expires REAL, event TEXT, session TEXT)");
@@ -244,9 +260,11 @@ export class ScreenedSearchIndex<T> {
 
   append(rows: readonly { body: string; ref: string; tier: string; at: string; value: T; expiresAt?: string | null; event?: string; session?: string }[]): void {
     const insert = this.db.query("INSERT INTO docs (body, hangul, ref, tier, at, payload, expires, event, session) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    const literal = this.release && this.db.query("INSERT OR IGNORE INTO release_hits (ref) VALUES (?)");
     if (!this.batches) this.db.run("BEGIN");
     for (const row of rows) {
       const deadline = row.expiresAt == null ? null : Date.parse(row.expiresAt);
+      if (this.release?.test(row.body)) literal!.run(row.ref);
       // Invalid deadlines fail closed; this sentinel predates every representable Date.
       insert.run(row.body, this.available && row.tier !== "capture" ? hangulShadow(row.body) : "", row.ref, row.tier, row.at, JSON.stringify(row.value), deadline !== null && !Number.isFinite(deadline) ? Number.MIN_SAFE_INTEGER : deadline, row.event ?? null, row.session ?? null);
     }
@@ -262,7 +280,7 @@ export class ScreenedSearchIndex<T> {
     this.batches = 0;
   }
 
-  best(query: string, limit: number, now: number, useFts = this.available, explain = false): { value: T; score: number; scoreDetails?: ScoreFactors }[] {
+  best(query: string, limit: number, now: number, useFts = this.available, explain = false): ScreenedHit<T>[] {
     const { match, rank } = curatedMatch(query);
     if (useFts && !match) return [];
     const score = rankedScoreSql(useFts ? rank : "-1.0", this.weights);
@@ -270,18 +288,19 @@ export class ScreenedSearchIndex<T> {
     const where = "WHERE (expires IS NULL OR expires > ?)" + (useFts ? " AND docs MATCH ?" : "");
     const factors = explain ? rankedScoreSqlDetails(useFts ? rank : "-1.0", useFts, this.weights) : undefined;
     const columns = factors ? `, ${factors.rawBm25Rank} AS rawBm25Rank, ${factors.tierFactor} AS tierFactor, ${factors.recencyFactor} AS recencyFactor` : "";
-    const statement = this.db.query(`SELECT payload, ${score} AS score${columns} FROM docs ${where} ORDER BY score DESC, ref LIMIT ?`);
+    const statement = this.db.query(`SELECT payload, ${score} AS score${columns}${this.literalColumn} FROM docs ${where} ORDER BY ${this.literalOrder}score DESC, ref LIMIT ?`);
     const rows = (explain ? statement.all(instant, instant, now, ...(useFts ? [match] : []), limit)
-      : statement.all(instant, now, ...(useFts ? [match] : []), limit)) as { payload: string; score: number; rawBm25Rank?: number | null; tierFactor?: number | null; recencyFactor?: number | null }[];
+      : statement.all(instant, now, ...(useFts ? [match] : []), limit)) as { payload: string; score: number; literal?: number; rawBm25Rank?: number | null; tierFactor?: number | null; recencyFactor?: number | null }[];
     return rows.map(row => {
-      const hit: { value: T; score: number; scoreDetails?: ScoreFactors } = { value: JSON.parse(row.payload) as T, score: row.score };
+      const hit: ScreenedHit<T> = { value: JSON.parse(row.payload) as T, score: row.score };
+      if (row.literal) hit.exact = true;
       if (explain) hit.scoreDetails = { rawBm25Rank: row.rawBm25Rank ?? null, tierFactor: row.tierFactor ?? null, recencyFactor: row.recencyFactor ?? null, finalScore: row.score, matchMode: useFts ? "fts5" : "substring" };
       return hit;
     });
   }
 
   /** Weighted capture-only fill after the caller fixes the legacy noncapture slots. The caller has already screened every row before append. */
-  bestCaptureGroups(query: string, limit: number, now: number, useFts = this.available, explain = false): { value: T; score: number; scoreDetails?: ScoreFactors }[] {
+  bestCaptureGroups(query: string, limit: number, now: number, useFts = this.available, explain = false): ScreenedHit<T>[] {
     const { match, rank } = curatedMatch(query, false);
     if (!Number.isSafeInteger(limit) || limit < 1 || useFts && !match) return [];
     const instant = new Date(now).toISOString(), score = rankedScoreSql(useFts ? rank : "-1.0", this.weights);
@@ -289,16 +308,17 @@ export class ScreenedSearchIndex<T> {
     const factors = explain ? rankedScoreSqlDetails(useFts ? rank : "-1.0", useFts, this.weights) : undefined;
     const columns = factors ? `, ${factors.rawBm25Rank} AS rawBm25Rank, ${factors.tierFactor} AS tierFactor, ${factors.recencyFactor} AS recencyFactor` : "";
     const where = "WHERE tier = 'capture' AND (expires IS NULL OR expires > ?)" + (useFts ? " AND docs MATCH ?" : "");
-    const selected: { value: T; score: number; scoreDetails?: ScoreFactors }[] = [], groups = new Set<string>();
+    const selected: ScreenedHit<T>[] = [], groups = new Set<string>();
     // Sort once in SQLite-owned TEMP storage, then stream past duplicate sessions without growing JS pages or re-sorting OFFSET windows.
-    const statement = this.db.query(`SELECT payload, ref, event, session, ${score} AS score${columns} FROM docs ${where} ORDER BY score * ${weight} DESC, ref`);
+    const statement = this.db.query(`SELECT payload, ref, event, session, ${score} AS score${columns}${this.literalColumn} FROM docs ${where} ORDER BY ${this.literalOrder}score * ${weight} DESC, ref`);
     const orderedArgs = [instant, ...(explain ? [instant] : []), now, ...(useFts ? [match] : [])];
-    for (const row of statement.iterate(...orderedArgs) as Iterable<{ payload: string; ref: string; event: string | null; session: string | null; score: number; rawBm25Rank?: number | null; tierFactor?: number | null; recencyFactor?: number | null }>) {
+    for (const row of statement.iterate(...orderedArgs) as Iterable<{ payload: string; ref: string; event: string | null; session: string | null; score: number; literal?: number; rawBm25Rank?: number | null; tierFactor?: number | null; recencyFactor?: number | null }>) {
       const session = typeof row.session === "string" && /^[a-f0-9]{16}$/.test(row.session) ? row.session : undefined;
       const group = session ? `session:${session}` : `row:${row.ref}`;
       if (groups.has(group)) continue;
       groups.add(group);
-      const hit: { value: T; score: number; scoreDetails?: ScoreFactors } = { value: JSON.parse(row.payload) as T, score: row.score };
+      const hit: ScreenedHit<T> = { value: JSON.parse(row.payload) as T, score: row.score };
+      if (row.literal) hit.exact = true;
       if (explain) hit.scoreDetails = { rawBm25Rank: row.rawBm25Rank ?? null, tierFactor: row.tierFactor ?? null, recencyFactor: row.recencyFactor ?? null, finalScore: row.score, matchMode: useFts ? "fts5" : "substring" };
       selected.push(hit);
       if (selected.length === limit) break;
@@ -386,6 +406,8 @@ export interface ReadWindow {
   limit: number;
   since?: string;
   anchor?: string;
+  /** Break equal-time ties inside the page, before its LIMIT can exclude the requested row. */
+  anchorId?: string;
   prefix?: string;
   id?: string;
   /** One note kind only: the brief's preference slot must not page past newer notes of other kinds to find its rows. */
@@ -399,7 +421,16 @@ export interface ReadRef { id: string; at: string; position: number }
 export function readWindowSql(window: ReadWindow, id: "id" | "ref", identity: "text" | "integer" = "text") {
   if (!Number.isSafeInteger(window.limit) || window.limit < 1 || window.limit > 256) throw new Error("invalid read page limit");
   const bind: (string | number)[] = [];
-  const position = window.order === "id" ? (identity === "integer" ? id : "0") : window.anchor ? (bind.push(window.anchor), "abs(julianday(at) - julianday(?))") : "-julianday(at)";
+  let position = "-julianday(at)";
+  if (window.order === "id") position = identity === "integer" ? id : "0";
+  else if (window.anchor) {
+    position = "abs(julianday(at) - julianday(?))";
+    if (window.anchorId) {
+      position = `CASE WHEN ${id} = ? THEN -1 ELSE ${position} END`;
+      bind.push(window.anchorId);
+    }
+    bind.push(window.anchor);
+  }
   const columns = `CAST(${id} AS TEXT) AS candidate_id, at, ${position} AS candidate_position`;
   const where = ["project IN (SELECT value FROM json_each(?))"]; bind.push(JSON.stringify(window.projects ?? [window.project]));
   if (window.since) { where.push("julianday(at) >= julianday(?)"); bind.push(window.since); }

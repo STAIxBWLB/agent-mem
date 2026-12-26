@@ -85,7 +85,7 @@ const textOf = (args: Record<string, unknown>, key: string, optional = false): s
   return typeof value === "string" && value.trim() && !value.includes("\0") ? value : unavailable();
 };
 const sinceOf = (args: Record<string, unknown>): string | undefined => { const since = textOf(args, "since", true); if (since !== undefined && !Number.isFinite(Date.parse(since))) unavailable(); return since === undefined ? undefined : new Date(since).toISOString(); };
-interface TimelineEntry { at: string; ref: string; value: unknown; memoryId?: string; capture?: CaptureRow; key?: string }
+interface TimelineEntry { at: string; ref: string; value: unknown; memoryId?: string; capture?: CaptureRow; key?: string; pinned?: boolean }
 const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
 /** #544: one pass over rows already read and screened (screened-out rows were never returned, so they neither count nor break a run).
  * A run is consecutive tool-event capture rows in time order with one agent and one non-empty session; any other entry breaks it.
@@ -101,7 +101,7 @@ function collapseToolRuns(entries: readonly TimelineEntry[], distance: (at: stri
       const top = [...tools].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 3).map(([tool, count]) => ({ tool, count }));
       const first = rows[0]!, last = rows[rows.length - 1]!;
       const key = run.reduce((best, entry) => distance(entry.at) < distance(best) ? entry.at : best, run[0]!.at);
-      out.push({ at: last.at, key, ref: `capture-run:${first.id}`, value: { source: "capture-run", evidence: false,
+      out.push({ at: last.at, key, ref: `capture-run:${first.id}`, pinned: run.some(entry => entry.pinned), value: { source: "capture-run", evidence: false,
         run: { agent: first.agent, session: first.session!, from: first.at, to: last.at, count: rows.length, events, tools: top, first: `capture:${first.id}`, last: `capture:${last.id}` } } });
     }
     run = [];
@@ -398,13 +398,15 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       for await (const row of permittedRows(read, options, matches)) { result.push(row); if (result.length === cap) break; }
       return result;
     };
-    const anchorAt = async (id: string, activeStore?: MemoryStore): Promise<string | undefined> => {
+    const timelineAnchor = async (id: string, activeStore?: MemoryStore): Promise<{ at: string; ref: string; captureId?: string; memoryId?: string } | undefined> => {
       if (/^capture:[1-9][0-9]*$/.test(id)) {
-        return (await readPermitted(capturePage, { id: id.slice(8) }, 1))[0]?.at;
+        const row = (await readPermitted(capturePage, { id: id.slice(8) }, 1))[0];
+        return row && { at: row.at, ref: id, captureId: id.slice(8) };
       }
       if (!activeStore) return undefined;
       const rows = await readPermitted(window => activeStore.readPage(window), { prefix: id.replace(/^mem:/, "") }, 2, view => recallViewIsLive(view, activeStore.readNow()));
-      return rows.length === 1 ? rows[0]!.at : undefined;
+      const row = rows.length === 1 ? rows[0] : undefined;
+      return row && { at: row.at, ref: row.id, memoryId: row.id };
     };
     const correctionTarget = (id: string): View => {
       guard();
@@ -485,14 +487,15 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         } finally { index.close(); }
       },
       async amem_search(args) {
-        bound(args, ["query", "limit", "since", "includeCapture", "explain", "ungrouped"]); const query = textOf(args, "query")!, setting = machineSettings(base), limit = limitOf(args, setting), since = sinceOf(args);
+        bound(args, ["query", "limit", "since", "includeCapture", "explain", "ungrouped", "exactVersion"]); const query = textOf(args, "query")!, setting = machineSettings(base), limit = limitOf(args, setting), since = sinceOf(args);
+        if (args.exactVersion !== undefined && typeof args.exactVersion !== "boolean") unavailable();
         if (args.includeCapture !== undefined && typeof args.includeCapture !== "boolean") unavailable();
         if (args.ungrouped !== undefined && typeof args.ungrouped !== "boolean") unavailable();
         if (args.explain !== undefined && typeof args.explain !== "boolean") unavailable();
         if (!await currentPolicy().screen({ query })) unavailable();
         // ponytail: scan all matches into private disposable disk state, keeping one body page in JS.
         // Work scales with matches; a policy-bound cache is the upgrade if this reaches the unchanged watchdog.
-        const index = new ScreenedSearchIndex<SearchValue>(rankingWeights(setting));
+        const index = new ScreenedSearchIndex<SearchValue>(rankingWeights(setting), args.exactVersion ? query : undefined);
         const releaseIndex = () => index.close(); closers.push(releaseIndex);
         try {
           const words = query.toLowerCase().split(/\s+/).filter(Boolean), activeStore = readStore(true);
@@ -532,10 +535,13 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           let captureIndex = 0;
           // Keep every baseline noncapture slot and position. Only its capture slots receive weighted,
           // one-per-session rows from the separately screened TEMP corpus; exhausted slots are omitted.
-          const selected = baseline.flatMap(hit => {
+          const filled = baseline.flatMap(hit => {
             if (hit.value.source !== "capture") return [hit];
             const replacement = weightedCapture[captureIndex++]; return replacement ? [replacement] : [];
-          }).map(({ value, score, scoreDetails }) => {
+          });
+          // A duplicate session can leave a fallback capture in a literal slot. Keep all exact hits ahead of it.
+          if (args.exactVersion) filled.sort((a, b) => Number(!!b.exact) - Number(!!a.exact));
+          const selected = filled.map(({ value, score, scoreDetails }) => {
             const hit = { ...value, score };
             return scoreDetails ? { ...hit, scoreDetails: { source: value.source, ...scoreDetails } } : hit;
           });
@@ -563,26 +569,28 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         if (args.expand !== undefined && typeof args.expand !== "boolean") unavailable();
         guard();
         const activeStore = readStore(true);
-        const now = activeStore?.readNow() ?? Date.now();
-        const anchor = id && (activeStore || /^capture:[1-9][0-9]*$/.test(id)) ? await anchorAt(id, activeStore) : undefined;
+        const focus = id ? await timelineAnchor(id, activeStore) : undefined, anchor = focus?.at;
         if (id && !anchor) { guard(); return placementRefusal ? { ...curatedNotice, entries: [] } : []; }
-        const rows = activeStore ? await readPermitted(window => activeStore.readPage(window), { since, anchor }, limit, view => recallViewIsLive(view, now)) : [];
-        const recalls = await readPermitted(capturePage, { since, anchor }, limit);
+        const rows = activeStore ? await readPermitted(window => activeStore.readPage(window), { since, anchor, anchorId: focus?.memoryId }, limit, view => recallViewIsLive(view, activeStore.readNow())) : [];
+        const recalls = await readPermitted(capturePage, { since, anchor, anchorId: focus?.captureId }, limit);
         const repoNotes = placementRefusal ? (await repoRows()).filter(row => !since || Date.parse(row.at) >= Date.parse(since)) : [];
         const entries: TimelineEntry[] = [...rows.map(row => ({ at: row.at, ref: row.id, value: row as unknown, memoryId: row.id })),
           ...recalls.map(row => ({ at: row.at, ref: `capture:${row.id}`, value: { source: "capture", evidence: false, capture: row } as unknown, capture: row })),
           ...repoNotes.map(row => ({ at: row.at, ref: `repo:${row.id}`, value: { source: "repo", evidence: false, view: row } }))];
+        // Pin only the row that survived the neighborhood read's since, lifecycle and policy filters.
+        const now = activeStore?.readNow() ?? Date.now();
         const currentEntries = entries.filter(row => !row.memoryId || recallViewIsLive(row.value as View, now));
+        const requested = focus && currentEntries.find(row => row.ref === focus.ref);
+        if (requested) requested.pinned = true;
         const distance = (at: string): number => anchor ? Math.abs(Date.parse(at) - Date.parse(anchor)) : -Date.parse(at);
-        const order = (a: TimelineEntry, b: TimelineEntry): number => (distance(a.key ?? a.at) - distance(b.key ?? b.at)) || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0);
+        const pinnedFirst = (a: TimelineEntry, b: TimelineEntry) => Number(!!b.pinned) - Number(!!a.pinned);
+        const order = (a: TimelineEntry, b: TimelineEntry): number => pinnedFirst(a, b) || (distance(a.key ?? a.at) - distance(b.key ?? b.at)) || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0);
         let selected: TimelineEntry[];
         if (args.expand === true) selected = currentEntries.sort(order).slice(0, limit); // #544: today's raw algorithm and shapes.
         else {
           // #544: collapse only reduces entries and never reads again, so a collapsed result may hold fewer than `limit`.
           const collapsed = collapseToolRuns(currentEntries, distance);
-          const curated = collapsed.filter(row => row.memoryId).sort(order).slice(0, limit);
-          const rest = collapsed.filter(row => !row.memoryId).sort(order).slice(0, limit - curated.length);
-          selected = [...curated, ...rest].sort(order);
+          selected = collapsed.sort((a, b) => pinnedFirst(a, b) || Number(!!b.memoryId) - Number(!!a.memoryId) || order(a, b)).slice(0, limit).sort(order);
         }
         const probe = stale();
         const values = selected.map(row => row.memoryId ? decorate(row.value as View, probe) : row.value);
