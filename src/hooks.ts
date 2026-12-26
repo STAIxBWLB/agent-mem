@@ -75,6 +75,7 @@ function recapDecision(host: SessionStartHost, agent?: HookAgent, base?: string,
     get reason() { return reason; },
     source: undefined as string | undefined,
     requested: undefined as "startup" | "compact" | undefined,
+    projectCacheSkip: undefined as "deadline" | undefined,
     bind(input: unknown) {
       const source = this.source = metricInputString(input, "source");
       if (!eligible || (source !== "startup" && source !== "compact")) return skip("off");
@@ -88,7 +89,8 @@ type RecapDecision = ReturnType<typeof recapDecision>;
 
 function recapMetric(decision: RecapDecision | undefined, shown?: number) {
   if (!decision) return {};
-  return shown ? { recapShown: shown } : { recapShown: 0, recapSkip: decision.reason ?? "unavailable",
+  const { projectCacheSkip } = decision;
+  return shown ? { recapShown: shown, projectCacheSkip } : { recapShown: 0, recapSkip: decision.reason ?? "unavailable", projectCacheSkip,
     ...(shown === undefined && { sessionStartOmission: decision.omission ?? "unavailable" }) };
 }
 
@@ -519,7 +521,8 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
       throw reason;
     };
     const metadata = await Promise.allSettled([
-      resolveSessionProject({ cwd, base, scope, timeRemaining: nativeRemaining, publishCache: normalized.briefOptions.transcript?.source !== "compact" }, projectUsage).catch(rejectNative),
+      resolveSessionProject({ cwd, base, scope, timeRemaining: nativeRemaining, publishCache: normalized.briefOptions.transcript?.source !== "compact",
+        onCacheSkip: () => { decision.projectCacheSkip = "deadline"; } }, projectUsage).catch(rejectNative),
       hookProcessSignature(nativeRemaining, signatureUsage).catch(rejectNative),
       import("./session-brief.ts"),
     ] as const);

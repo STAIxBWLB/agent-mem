@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryStore as LegacyMemoryStore } from "@staix/agent-mem-v1";
 import { MemoryStore, fts5Available, CaptureStore, type NoteInput } from "../src/index.ts";
-import { searchFileName, setFts5AvailableForTest, type SearchIndex } from "../src/memory/search-fts.ts";
+import { searchFileName, setFts5AvailableForTest, ScreenedSearchIndex, type SearchIndex } from "../src/memory/search-fts.ts";
 
 
 const project = "proj";
@@ -22,6 +22,23 @@ function store(dir: string, now?: () => number): MemoryStore {
   return s;
 }
 const note = (text: string, over: Partial<NoteInput> = {}): NoteInput => ({ op: "note", project, scope: "project", tier: "long", kind: "finding", peer: "kimi", source: "hub", text, about: [], ...over });
+
+test("explicit release precision orders a whole version before fragments, overlapping numbers and prereleases", () => {
+  if (!fts5Available()) return;
+  const at = new Date().toISOString();
+  const bodies = ["0 68 1", "0.68.10", "10.68.1", "0.68.1.0", "3.0.68.1", "0.68.1-rc.1", "0.68.1+build", "foo0.68.1", "0.68.1beta",
+    "Published v0.68.1. " + "background ".repeat(60)];
+  for (const query of ["0.68.1", "v0.68.1"]) {
+    const index = new ScreenedSearchIndex<number>(undefined, query);
+    try {
+      index.append(bodies.map((body, value) => ({ body, ref: String(value), tier: "capture", at, value })));
+      index.finish();
+      expect(index.best(query, 1, Date.now())[0]?.value).toBe(bodies.length - 1);
+      expect(index.bestCaptureGroups(query, 1, Date.now())[0]?.value).toBe(bodies.length - 1);
+      expect(index.best(query, 100, Date.now())).toHaveLength(bodies.length);
+    } finally { index.close(); }
+  }
+});
 
 test("a multi-word natural query matches what the substring filter misses", () => {
   if (!fts5Available()) return; // platform without FTS5: the fallback test below covers this platform

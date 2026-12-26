@@ -224,12 +224,58 @@ test("#930 an expiring budget abandons the victim scan without changing the reso
     if (String(args[0]).startsWith(dir + "/")) reads++;
     return actual(...args);
   });
+  let skips = 0;
   try {
-    expect(resolveHookProject({ ...binding(f), maintainCache: true, timeRemaining: () => reads >= 8 ? 4 : 3000 })).toBe(f.project);
+    expect(resolveHookProject({ ...binding(f), maintainCache: true, timeRemaining: () => reads >= 8 ? 4 : 3000, onCacheSkip: () => { skips++; } })).toBe(f.project);
     expect(reads).toBe(8);
+    expect(skips).toBe(1);
     expect(existsSync(target)).toBe(false);
     expect(readdirSync(dir)).toHaveLength(128);
   } finally { open.mockRestore(); }
+});
+
+test("#1232 only the 5 ms publication limit reports a cache skip", () => {
+  const f = fixture(), target = filled(f, 0).target;
+  let skips = 0;
+  const resolveWith = (change: object) => {
+    skips = 0;
+    expect(resolveHookProject({ ...binding(f), onCacheSkip: () => { skips++; }, ...change })).toBe(f.project);
+    return { skips, cached: existsSync(target) };
+  };
+  expect(resolveWith({ timeRemaining: () => 5 })).toEqual({ skips: 1, cached: false });
+  // Time runs out after the temporary file is reserved. The hook removes it and publishes nothing.
+  const actual = fs.openSync;
+  let reserved = false;
+  const open = spyOn(fs, "openSync").mockImplementation((...args) => {
+    if (args[1] === "wx") reserved = true;
+    return actual(...args);
+  });
+  try { expect(resolveWith({ timeRemaining: () => reserved ? 5 : 3000 })).toEqual({ skips: 1, cached: false }); }
+  finally { open.mockRestore(); }
+  expect(reserved).toBe(true);
+  expect(readdirSync(join(f.base, "hook-project"))).toEqual([]);
+  // Publication is off, so there is nothing to skip.
+  expect(resolveWith({ timeRemaining: () => 5, publishCache: false })).toEqual({ skips: 0, cached: false });
+  expect(resolveWith({ timeRemaining: () => 5.1 })).toEqual({ skips: 0, cached: true });
+  // A valid cache entry needs no publication, however late the call is.
+  expect(resolveWith({ timeRemaining: () => 5 })).toEqual({ skips: 0, cached: true });
+});
+
+test("#1232 capacity, a linked slot and a file error never count as a cache skip", () => {
+  const onCacheSkip = () => { throw Error("unexpected skip"); };
+  const refused = (f: ReturnType<typeof fixture>, target: string) => {
+    let skips = 0;
+    expect(resolveHookProject({ ...binding(f), onCacheSkip: () => { skips++; } })).toBe(f.project);
+    expect(skips).toBe(0);
+    expect(fs.lstatSync(target, { throwIfNoEntry: false })?.isFile() ?? false).toBe(false);
+  };
+  const full = fixture(); refused(full, filled(full).target);
+  const linked = fixture(), slot = filled(linked, 1); symlinkSync(slot.rows[0]!.file, slot.target); refused(linked, slot.target);
+  const broken = fixture(), { target } = filled(broken, 0);
+  const rename = spyOn(fs, "renameSync").mockImplementation(() => { throw Object.assign(Error("EIO"), { code: "EIO" }); });
+  try { refused(broken, target); } finally { rename.mockRestore(); }
+  // A failing observer cannot invalidate a resolved identity either.
+  expect(resolveHookProject({ ...binding(broken), timeRemaining: () => 5, onCacheSkip })).toBe(broken.project);
 });
 
 test("#930 a publisher replacing the selected victim during inspection wins", () => {

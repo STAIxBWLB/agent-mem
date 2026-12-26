@@ -1,10 +1,12 @@
-import { afterEach, expect, mock, test } from "bun:test";
-import { utimesSync, writeFileSync } from "node:fs";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import { appendFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PLACEMENT_CHECKPOINT_DIR, PLACEMENT_CHECKPOINT_INTENT } from "../src/memory/sync-placement-checkpoint-format.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { REALM_EXTENSION_LOG } from "../src/memory/sync-placement-realm-extension-storage.ts";
 import * as history from "../src/memory/sync-placement-writer-history.ts";
-import { closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
+import { closeInventoryFixtures, digest, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
 // #874 (B): a sealed-profile read that straddles a renewal phase change retries a bounded number of times, only on `changed`.
 const real = { ...history };
@@ -24,17 +26,19 @@ mock.module("../src/memory/sync-placement-writer-history.ts", () => ({
 // module instance the source under test loads, so its instanceof check sees the scripted `changed` (#1065).
 const { SharedWriterRevisionError } = await import("../src/memory/sync-placement-writer-revision-format.ts");
 const { applyRealmAdmission } = await import("../src/memory/sync-placement-realm-admission.ts");
-const { resolveShardProfile } = await import("../src/memory/shard.ts");
+const storage = await import("../src/memory/sync-placement-journal-storage.ts");
+const { createPlacementRecord } = await import("../src/memory/sync-placement-journal-format.ts");
+const { resolveShardProfile, resolveStrictShardProfile } = await import("../src/memory/shard.ts");
 const { PROFILE_CHANGED_ATTEMPTS } = await import("../src/memory/sync-placement-realm-effective.ts");
 
 afterEach(() => { script = []; calls = 0; closeInventoryFixtures(); });
 
 async function admitted() {
-  const { home, projects } = await inventoryFixture(1, undefined, true);
+  const { home, projects, epochHash } = await inventoryFixture(1, undefined, true);
   writeFileSync(join(home, "formats.json"), canonicalJSON([{ surface: "home", minReader: "0.22.0", since: "2026-11-06" }]) + "\n", { mode: 0o600 });
   const project = "example.test/placement/later";
   expect(await applyRealmAdmission(home, project, { mode: "apply" })).toMatchObject({ state: "admitted" });
-  return { home, project: projects[0]! };
+  return { home, project: projects[0]!, epochHash, dir: join(home, "sync-placement", "epochs", epochHash) };
 }
 
 test("#874: a profile read retries `changed` up to the bound and then succeeds", async () => {
@@ -64,4 +68,90 @@ test("#874: `changed` past the bound, and every other cause on the first read, f
     expect(() => resolveShardProfile(home, { project })).toThrow(/realm extension metadata is invalid/);
     expect(calls, code).toBe(1);
   }
+}, 60_000);
+
+// Advance actual on-disk evidence between the two inventory scans, even when the
+// binding itself first opens active.json. No sleeps or injected journal errors.
+function race(home: string, change: (attempt: number) => void) {
+  storage.releasePlacementStorageCaches();
+  const open = fs.openSync, fence = join(home, "sync-placement", "active.json");
+  const decodes = () => storage.placementAnchorDecodes.cold + storage.placementStorageDecodes.snapshot;
+  let last = decodes(), attempts = 0;
+  const spy = spyOn(fs, "openSync").mockImplementation(((name: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+    if (name === fence && last !== decodes()) {
+      last = decodes();
+      change(++attempts);
+    }
+    return open(name, flags, mode);
+  }) as typeof fs.openSync);
+  return { attempts: () => attempts, restore: () => spy.mockRestore() };
+}
+
+test("#1223: only the sealed profile tolerates a publication slot changing during journal verification", async () => {
+  const { home, project, epochHash, dir } = await admitted();
+  const expected = resolveShardProfile(home, { project });
+  const file = join(dir, `publication-${"c".repeat(64)}-receipt.json`);
+  for (const kind of ["create", "write", "strict", "full"] as const) {
+    const read = race(home, attempt => appendFileSync(file, kind === "create" ? "" : String(attempt), { mode: 0o600 }));
+    try {
+      if (kind === "strict") expect(() => resolveStrictShardProfile(home, { project })).toThrow();
+      else if (kind === "full") expect(() => storage.readPlacementJournal(home, epochHash)).toThrow(/changed/);
+      else expect(resolveShardProfile(home, { project })).toEqual(expected);
+      expect(read.attempts()).toBe(1);
+    } finally { read.restore(); }
+  }
+}, 60_000);
+
+test("#1223: a journal append retries the sealed read, continuous appends exhaust the existing bound", async () => {
+  const { home, project, epochHash, dir } = await admitted();
+  const expected = resolveShardProfile(home, { project });
+  const initial = storage.readPlacementJournal(home, epochHash);
+  let previous = initial.headHash, sequence = initial.sequence;
+  const append = () => {
+    const rowHash = digest(`row ${++sequence}`);
+    const row = createPlacementRecord(epochHash, sequence, previous, {
+      kind: "hold", reason: "person-local", sourcePlacement: "synced", requestId: digest(`request ${sequence}`),
+      effectHash: digest(`effect ${sequence}`), key: { realm: { scope: "user" }, id: rowHash.slice(0, 32), rowHash },
+    });
+    appendFileSync(join(dir, "records-00000.jsonl"), canonicalJSON(row) + "\n", { mode: 0o600 });
+    previous = row.seal;
+  };
+  for (const continuous of [false, true]) {
+    const read = race(home, attempt => { if (continuous || attempt === 1) append(); });
+    try {
+      if (continuous) expect(() => resolveShardProfile(home, { project })).toThrow(/realm extension metadata is invalid/);
+      else expect(resolveShardProfile(home, { project })).toEqual(expected);
+      expect(read.attempts()).toBe(continuous ? PROFILE_CHANGED_ATTEMPTS : 2);
+    } finally { read.restore(); }
+    expect(storage.readPlacementJournal(home, epochHash).sequence).toBe(sequence);
+  }
+}, 60_000);
+
+test("#1223: identity changes and foreign files do not take the journal retry", async () => {
+  const { home, project, dir, epochHash } = await admitted();
+  const checkpoint = join(home, PLACEMENT_CHECKPOINT_DIR, epochHash);
+  fs.mkdirSync(checkpoint, { recursive: true, mode: 0o700 });
+  const intent = join(checkpoint, PLACEMENT_CHECKPOINT_INTENT);
+  writeFileSync(intent, "{", { mode: 0o600 });
+  expect(() => resolveShardProfile(home, { project })).toThrow();
+  fs.unlinkSync(intent);
+  for (const file of [join(dir, "epoch.json"), join(dir, "activation.json"), join(home, "sync-placement", "active.json")]) {
+    const read = race(home, attempt => utimesSync(file, attempt, attempt));
+    try {
+      expect(() => resolveShardProfile(home, { project })).toThrow();
+      expect(read.attempts()).toBe(1);
+    } finally { read.restore(); }
+  }
+  const slot = join(dir, `publication-${"d".repeat(64)}-artifact.json`);
+  writeFileSync(slot, "", { mode: 0o600 });
+  const missing = race(home, () => fs.unlinkSync(slot));
+  try {
+    expect(() => resolveShardProfile(home, { project })).toThrow();
+    expect(missing.attempts()).toBe(1);
+  } finally { missing.restore(); }
+  const read = race(home, () => writeFileSync(join(dir, "publication-foreign.json"), "", { mode: 0o600 }));
+  try {
+    expect(() => resolveShardProfile(home, { project })).toThrow();
+    expect(read.attempts()).toBe(1);
+  } finally { read.restore(); }
 }, 60_000);

@@ -81,12 +81,12 @@ function renewalIntentObjects(home:string):{count:number;token:unknown[]} {
   }
   return{count:token.length,token};
 }
-function inventory(p: Paths): { files: Map<string, BigIntStats>; token: string; renewalObjects:number } {
+function inventory(p: Paths) {
   if (!placementInventoryProbe.enabled) return inventoryScan(p);
   const started = performance.now();
   try { return inventoryScan(p); } finally { const ms = performance.now() - started; placementInventoryProbe.scans++; placementInventoryProbe.totalMs += ms; if (ms > placementInventoryProbe.maxMs) placementInventoryProbe.maxMs = ms; }
 }
-function inventoryScan(p: Paths): { files: Map<string, BigIntStats>; token: string; renewalObjects:number } {
+function inventoryScan(p: Paths) {
   const parents: unknown[] = [];
   for (const dir of [p.home, p.root, p.epochs, p.epochDir, ...(p.window.window ? [p.dir] : [])]) { const stat = state(dir, true); parents.push([dir, stat ? [String(stat.dev), String(stat.ino)] : null]); }
   if (state(p.root, true)) for (const name of names(p.root, 2)) {
@@ -109,8 +109,13 @@ function inventoryScan(p: Paths): { files: Map<string, BigIntStats>; token: stri
   const renewal=renewalIntentObjects(p.home);
   if (files.size + 1 + renewal.count > PLACEMENT_JOURNAL_MAX_OBJECTS) fail("bound");
   const fence = state(join(p.root, "active.json"));
-  return { files, renewalObjects:renewal.count, token: canonicalJSON({ parents, renewal:renewal.token, window: placementWindowToken(p.home, p.hash), metadata, files: [...files].map(([name, stat]) => [name, String(stat.dev), String(stat.ino), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)]),
-    fence: fence ? [String(fence.dev), String(fence.ino), String(fence.size), String(fence.mtimeNs), String(fence.ctimeNs)] : null }) };
+  const evidence = { parents, renewal: renewal.token, window: placementWindowToken(p.home, p.hash), metadata,
+    fence: fence ? [String(fence.dev), String(fence.ino), String(fence.size), String(fence.mtimeNs), String(fence.ctimeNs)] : null };
+  const stamps = [...files].map(([name, stat]) => [name, String(stat.dev), String(stat.ino), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)] as const);
+  // Compare narrower evidence only after a real race. Cache keys and strict reads always use the full token.
+  const profileToken = (includeRows: boolean) => canonicalJSON({ ...evidence, files: stamps.filter(([name]) =>
+    !publicationName(name) && (includeRows || (name !== "append-intent.json" && !name.startsWith("records-")))) });
+  return { files, renewalObjects: renewal.count, token: canonicalJSON({ ...evidence, files: stamps }), profileToken };
 }
 function readOwned(file: string, maximum: number): Buffer | undefined {
   const before = state(file); if (!before) return undefined;
@@ -211,8 +216,8 @@ function epochMetadataStamp(p: Paths): string {
   const stat = state(join(p.epochDir, "epoch.json")); if (!stat) fail("changed"); return stamp(stat);
 }
 function snapshot(p: Paths): Snapshot;
-function snapshot(p: Paths, mode: "anchors"): PlacementWriterJournalAnchors;
-function snapshot(p: Paths, mode: "full" | "anchors" = "full"): Snapshot | PlacementWriterJournalAnchors {
+function snapshot(p: Paths, mode: "anchors", onProfileRowChange?: () => void): PlacementWriterJournalAnchors;
+function snapshot(p: Paths, mode: "full" | "anchors" = "full", onProfileRowChange?: () => void): Snapshot | PlacementWriterJournalAnchors {
   // #288: a started checkpoint owns the window until resume or abandon; no journal reader treats it as settled.
   if (p.window.pending) fail("checkpoint-pending");
   const before = inventory(p), token = canonicalJSON([p.dir, before.token]);
@@ -234,7 +239,28 @@ function snapshot(p: Paths, mode: "full" | "anchors" = "full"): Snapshot | Place
   if (placementEpochHash(epoch) !== p.hash) return fail("conflict");
   const plan = decode(readOwned(join(p.epochDir, "activation.json"), PLACEMENT_JOURNAL_ROOT_MAX_BYTES), value => activation(epoch, p.hash, value));
   if (p.window.manifests.some(manifest => manifest.activationHash !== plan.seal)) fail("conflict");
-  const pendingBytes = readOwned(join(p.dir, "append-intent.json"), PLACEMENT_BATCH_INTENT_MAX_BYTES);
+  // #1223: only sealed profile lookups can tolerate concurrent publication. The inventory
+  // has already checked every member's name, ownership, type, size and the total object cap.
+  const verifyMovement = (after: ReturnType<typeof inventory>) => {
+    if (after.token === before.token) return;
+    if (!onProfileRowChange || after.profileToken(false) !== before.profileToken(false)) return fail("changed");
+    for (const [name, old] of before.files) if (name.startsWith("records-") || publicationName(name)) {
+      const next = after.files.get(name);
+      if (!next || next.dev !== old.dev || next.ino !== old.ino || next.size < old.size) return fail("changed");
+      if (name.startsWith("records-") && next.size === old.size && !same(old, next)) return fail("changed");
+    }
+    if (after.profileToken(true) === before.profileToken(true)) return;
+    onProfileRowChange();
+    fail("changed");
+  };
+  const readRowFile = (name: string, bound: number) => {
+    try { return readOwned(join(p.dir, name), bound); }
+    catch (error) {
+      if (onProfileRowChange && knownError(error) && error.code === "changed") verifyMovement(inventory(p));
+      throw error;
+    }
+  };
+  const pendingBytes = readRowFile("append-intent.json", PLACEMENT_BATCH_INTENT_MAX_BYTES);
   const intentPending = pendingBytes !== undefined && (!pendingBytes.length || pendingBytes.at(-1) !== 10);
   let pending: Intent | undefined, batch: PlacementBatchIntent | undefined;
   if (pendingBytes && !intentPending) {
@@ -263,7 +289,7 @@ function snapshot(p: Paths, mode: "full" | "anchors" = "full"): Snapshot | Place
     if (!seals && !batch && index > 0 && index === chunkNames.length - 1) prefix = { key: prefixKey(index), count: index, records: records.map(freeze), chunks: [...chunks], projection: projection.clone() };
     // Chunk names stay global across windows: the live window continues after the archived chunks (#288).
     if (name !== `records-${String(base + index).padStart(5, "0")}.jsonl`) fail();
-    const bytes = readOwned(join(p.dir, name), PLACEMENT_JOURNAL_CHUNK_MAX_BYTES)!;
+    const bytes = readRowFile(name, PLACEMENT_JOURNAL_CHUNK_MAX_BYTES)!;
     const batchChunk = batch?.chunks.find(chunk => chunk.name === name);
     if (batchChunk) {
       if (batchPartial || bytes.length < batchChunk.prefixBytes || digest(bytes.subarray(0, batchChunk.prefixBytes)) !== batchChunk.prefixHash) fail();
@@ -323,7 +349,7 @@ function snapshot(p: Paths, mode: "full" | "anchors" = "full"): Snapshot | Place
   // by inventing publication history. Only a completely empty, intent-free epoch can have a recoverable fence prefix.
   if ((projection.sequence > 0 || pendingBytes !== undefined) && (!activeFence || fencePending || activeFence.epochHash !== p.hash
     || activeFence.homeHash !== epoch.homeHash || activeFence.generation !== epoch.generation)) fail();
-  if (inventory(p).token !== before.token) fail("changed");
+  verifyMovement(inventory(p));
   const metadata = { epoch, activation: plan, headHash: projection.headHash, sequence: projection.sequence };
   if (seals) return rememberAnchors(token, metadata, seals);
   if (prefix) journalPrefix = prefix;
@@ -360,9 +386,9 @@ export function placementWriterJournalToken(home:string,epochHash:string):string
     return canonicalJSON(rows);
   });
 }
-export function readPlacementWriterJournalAnchors(home: string, epochHash: string): PlacementWriterJournalAnchors {
+export function readPlacementWriterJournalAnchors(home: string, epochHash: string, onProfileRowChange?: () => void): PlacementWriterJournalAnchors {
   return protectedIO(() => {
-    const read = snapshot(paths(home, epochHash), "anchors");
+    const read = snapshot(paths(home, epochHash), "anchors", onProfileRowChange);
     return { ...read, epoch: structuredClone(read.epoch), activation: structuredClone(read.activation) };
   });
 }

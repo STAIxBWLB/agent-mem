@@ -81,9 +81,15 @@ export function readHookProjectCacheStatus(base: string) {
     complete: complete && unchangedCacheEntry(dir, stat) };
 }
 
-export function publish(dir: string, file: string, text: string, maintain: boolean, timeRemaining: () => number): void {
+/** #1232: true only when time alone stopped publication. Every other refusal returns false or throws. */
+export function publish(dir: string, file: string, text: string, maintain: boolean, timeRemaining: () => number): boolean {
   // Leave the worker time for handoff even when every slot needs inspection.
-  const hasTime = () => timeRemaining() > 5;
+  let late = false;
+  store(dir, file, text, maintain, () => !(late ||= !(timeRemaining() > 5)));
+  return late;
+}
+
+function store(dir: string, file: string, text: string, maintain: boolean, hasTime: () => boolean): void {
   if (!hasTime()) return;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stat = lstatSync(dir);

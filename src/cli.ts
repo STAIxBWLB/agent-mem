@@ -732,8 +732,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind, result as IngestReceipt, outputStyle(context, parsed.options), reportWidth(context));
     }
     const { ingestTranscript } = await import("./ingest.ts");
+    const thread = kind === "codex" ? await codexThread(context) : undefined;
     const result = await ingestTranscript(kind as IngestKind, {
       cwd: context.cwd ?? process.cwd(), base: memoryHome(context.env ?? process.env),
+      ...(thread ? { thread } : {}),
       ...(typeof parsed.options["--since"] === "string" ? { since: parsed.options["--since"] as string } : {}),
     });
     return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind as IngestKind, result, outputStyle(context, parsed.options), reportWidth(context),
@@ -2815,6 +2817,7 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     source_unavailable: "check that this client's native transcript root is available, then ingest again",
     source_bound: "review the native source size and supported discovery bounds before retrying",
     cursor_busy: "wait for the active ingest writer, then ingest again",
+    brief_unavailable: "retry ingest to prepare the startup brief from stored capture; if it repeats, look for an unsafe brief-capture*.json.tmp in the project's machine directory",
     scope_changed: "run ingest again from the same repository after its scope is stable",
     schema_or_time: "check the native transcript format and timestamps; unreadable records were skipped",
     unsupported_version: "check the reported writer version against the supported ingest contract before retrying",
@@ -2857,6 +2860,37 @@ export function formatCliError(error: unknown, usage = false, argv: readonly str
 
 /** A completed write means rendered output, never evidence of host delivery or citation. */
 export async function writeCliOutput(text: string, output: Writable = process.stdout): Promise<void> { await writeConfirmed(output, text); }
+/**
+ * The ending Codex thread. A SessionEnd hook names it only in its stdin JSON; CODEX_THREAD_ID there can be a parent shell's.
+ * Setup's hook command takes no flag for this, because Codex ties hook trust to the exact command text.
+ * Other callers may leave a silent pipe open, so the read stops after 200 ms and the variable is used.
+ */
+async function codexThread(context: CliContext): Promise<string | undefined> {
+  const fallback = (context.env ?? process.env).CODEX_THREAD_ID;
+  let text = "";
+  try {
+    if (context.stdin) text = context.stdin();
+    else {
+      const stat = fstatSync(0);
+      if (!stat.isFIFO() && !stat.isSocket()) return fallback;
+      const reader = Bun.stdin.stream().getReader(), decoder = new TextDecoder();
+      const { promise: late, resolve } = Promise.withResolvers<undefined>();
+      const timer = setTimeout(() => resolve(undefined), 200);
+      try {
+        for (;;) {
+          const next = await Promise.race([reader.read(), late]);
+          if (!next || text.length > 64 * 1024) return fallback;
+          if (next.done) break;
+          text += decoder.decode(next.value, { stream: true });
+        }
+      } finally { clearTimeout(timer); await reader.cancel().catch(() => {}); }
+    }
+    const input = JSON.parse(text) as { hook_event_name?: unknown; session_id?: unknown } | null;
+    if (input?.hook_event_name === "SessionEnd") return typeof input.session_id === "string" ? input.session_id : undefined;
+  } catch { /* No hook payload: the hint only orders work. */ }
+  return fallback;
+}
+
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   let personStop: string | undefined;
   try {

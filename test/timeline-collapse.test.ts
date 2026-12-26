@@ -112,3 +112,57 @@ test("an id/since/limit caller receives only current shapes plus the documented 
     expect(anchored[0]!.id).toBe(f.ids[0]!);
   } finally { mcp.close(); }
 });
+
+test("a screened Recap keeps its slot ahead of five curated notes, including a tied capture at limit one", async () => {
+  const notes = Array.from({ length: 5 }, (_, minute) => ({ minute, text: `decision ${minute}` }));
+  const f = fixture([{ minute: 6, event: "Stop" }, { minute: 6, event: "Recap", excerpt: "resume here" }], notes);
+  const mcp = open(f);
+  try {
+    for (const limit of [1, 5]) {
+      const items = await mcp.tools.amem_timeline({ id: "capture:2", limit }) as Item[];
+      expect(items).toHaveLength(limit);
+      expect(items[0]).toMatchObject({ source: "capture", evidence: false, capture: { id: 2, event: "Recap", excerpt: "resume here" } });
+      expect(items.slice(1).map(item => item.id)).toEqual([...f.ids].reverse().slice(0, limit - 1));
+    }
+    const raw = await mcp.tools.amem_timeline({ id: "capture:2", limit: 2, expand: true }) as Item[];
+    expect(raw.map(item => item.capture?.id)).toEqual([2, 1]);
+    const unanchored = await mcp.tools.amem_timeline({ limit: 5 }) as Item[];
+    expect(unanchored.map(item => item.id)).toEqual([...f.ids].reverse());
+  } finally { mcp.close(); }
+});
+
+test("a requested tool inside a run reserves its content-free summary", async () => {
+  const f = fixture(tools(S1, 5, 3), [1, 2, 3].map(minute => ({ minute, text: `decision ${minute}` })));
+  const mcp = open(f);
+  try {
+    const rows = await mcp.tools.amem_timeline({ id: "capture:2", limit: 3 }) as Item[];
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toMatchObject({ source: "capture-run", evidence: false, run: { first: "capture:1", last: "capture:3", count: 3 } });
+    expect(JSON.stringify(rows)).not.toContain("excerpt");
+    expect(rows.slice(1).map(row => row.id)).toEqual([...f.ids].reverse().slice(0, 2));
+  } finally { mcp.close(); }
+});
+
+test("missing, private and out-of-window anchors never bypass the timeline screen", async () => {
+  const f = fixture([{ minute: 1, event: "Recap", excerpt: "early" },
+    { minute: 2, event: "Recap", paths: ["hidden/x.ts"], excerpt: "withheld" },
+    { minute: 3, event: "Recap", excerpt: "visible" }]);
+  const mcp = open(f, { denyPaths: ["hidden"] });
+  try {
+    for (const expand of [false, true]) {
+      for (const id of ["capture:2", "capture:999"]) expect(await mcp.tools.amem_timeline({ id, expand })).toEqual([]);
+      const rows = await mcp.tools.amem_timeline({ id: "capture:1", since: at(2), expand }) as Item[];
+      expect(rows.map(row => row.capture?.excerpt)).toEqual(["visible"]);
+    }
+  } finally { mcp.close(); }
+});
+
+test("an expired Recap cannot be pinned before physical eviction", async () => {
+  const minute = Math.floor((Date.now() - t0) / 60_000) - 90 * 24 * 60;
+  const f = fixture([{ minute, event: "Recap", excerpt: "expired" }], [{ minute: 2, text: "unrelated decision" }]);
+  keepFixtureCapture(f.base, 45);
+  const mcp = open(f);
+  try {
+    expect(await mcp.tools.amem_timeline({ id: "capture:1", limit: 1 })).toEqual([]);
+  } finally { mcp.close(); }
+});

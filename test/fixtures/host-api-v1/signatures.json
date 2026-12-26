@@ -6173,6 +6173,11 @@
             "calls": [],
             "constructors": []
           },
+          "anchorId": {
+            "type": "string | undefined",
+            "calls": [],
+            "constructors": []
+          },
           "prefix": {
             "type": "string | undefined",
             "calls": [],

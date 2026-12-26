@@ -12,12 +12,13 @@ export interface NormalizedSessionStartInput { briefOptions: BriefOptions; sourc
 interface SessionProjectOptions {
   cwd: string; base: string; scope?: string; timeRemaining: () => number;
   publishCache?: boolean;
+  onCacheSkip?: () => void;
 }
 
 /** Only a noncompact SessionStart opts into publishing a verified miss. Always apply current aliases to the raw key. */
 export async function resolveSessionProject(options: SessionProjectOptions, usage: HookNativeUsage) {
   const { cwd, base, scope, timeRemaining } = options;
-  const raw = await resolveHookProjectAsync({ cwd, base, scope, timeRemaining, prefetch: true, publishCache: options.publishCache === true }, usage);
+  const raw = await resolveHookProjectAsync({ cwd, base, scope, timeRemaining, prefetch: true, publishCache: options.publishCache === true, onCacheSkip: options.onCacheSkip }, usage);
   return { raw, project: resolveAlias(base, raw) };
 }
 
