@@ -1,12 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { acquireMutation, MUTATION_BUSY_TIMEOUT_MS, type MutationHandle } from "./mutation.ts";
+import { acquireMutation, mutationBusyTimeout, type MutationHandle } from "./mutation.ts";
+import { assertNoPendingPurge } from "./purge-intent.ts";
 
 /** #1222: only a confirmed SQLITE_BUSY retries. Never sleep with part of the requested set. */
 export async function acquirePlacementLocks(dirs: readonly string[], home: string, waitMs: number,
   signal?: AbortSignal, onWait?: () => void, assertCurrent?: () => void): Promise<MutationHandle[] | undefined> {
-  if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > MUTATION_BUSY_TIMEOUT_MS)
-    throw new Error(/* refusal-by-design: operator-knowledge the embedding caller must supply a bounded integer wait */ "invalid mutation busy timeout");
-  const deadline = performance.now() + waitMs, busy = Symbol("placement lock busy");
+  const deadline = performance.now() + mutationBusyTimeout(waitMs), busy = Symbol("placement lock busy");
   while (!signal?.aborted) {
     // A directory may have been replaced during the pause. Check before opening any new database.
     assertCurrent?.();
@@ -33,5 +32,7 @@ export async function acquirePlacementLocks(dirs: readonly string[], home: strin
     catch (error) { if (!signal?.aborted) throw error; }
     if (performance.now() >= deadline) break;
   }
+  // The final pause can exhaust the budget before another probe checks admission.
+  if (!signal?.aborted) { assertCurrent?.(); assertNoPendingPurge(home); }
   return undefined;
 }

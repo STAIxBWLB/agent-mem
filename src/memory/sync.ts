@@ -287,7 +287,7 @@ function lock(dir: string, onContention: () => never): (() => void) | undefined 
 }
 
 export interface SyncOptions {
-  /** Total placement mutation wait in ms per publication, excluding network and computation. Default 3000, zero probes once. */
+  /** Total pre-dispatch placement mutation wait in ms per publication, excluding network and computation. Default 3000, zero probes once. */
   placementLockWaitMs?: number;
   /** Skip on a home-wide success this many milliseconds ago. Absent or zero disables the check. */
   ifRecentOkWithinMs?: number;

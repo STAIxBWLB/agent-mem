@@ -39,15 +39,27 @@ test("#1222 a lock wait remains readable to status readers with the original pha
   const dir = home(), operationId = "a".repeat(16), file = join(dir, SYNC_PROGRESS_DIR, operationId + ".json");
   const progress = new SyncProgress({ sink: syncProgressSidecar(dir, { pid: process.pid }), operationId });
   progress.phase("remote-verification");
-  progress.phase("lock-wait");
-  expect(progress.snapshot().phase).toBe("lock-wait");
-  expect(readSyncStatus(dir).operations[0]?.phase).toBe("lock-wait");
+  progress.lockWait(true);
+  expect(progress.snapshot()).toMatchObject({ phase: "remote-verification", lockWait: true });
+  expect(renderSyncStatus(readSyncStatus(dir))).toContain("lock wait");
   progress.skipBusy();
   const stored = JSON.parse(readFileSync(file, "utf8"));
   expect(stored).toMatchObject({ phase: "remote-verification", lockWait: true, skipped: "busy" });
-  expect(readSyncStatus(dir).operations[0]).toMatchObject({ phase: "lock-wait", skipped: "busy" });
+  expect(readSyncStatus(dir).operations[0]).toMatchObject({ phase: "remote-verification", lockWait: true, skipped: "busy" });
   writeFileSync(file, JSON.stringify({ ...stored, lockWait: "untrusted" }));
   expect(readSyncStatus(dir)).toEqual({ operations: [], malformed: 1 });
+});
+
+test("#1222 a lock wait preserves the enclosing attempt, elapsed time and last real unit", () => {
+  const { clock, now, mono } = clocks(), seen: SyncProgressSnapshot[] = [];
+  const progress = new SyncProgress({ sink: event => seen.push(event), now, mono });
+  progress.phase("dependency-decisions", "rows", 4); progress.advance(3);
+  const lastWork = clock.wall;
+  clock.wall += 20; clock.mono += 20; progress.lockWait(true);
+  expect(seen.at(-1)).toMatchObject({ lockWait: true, completed: 3, lastWorkProgressUnixMs: lastWork });
+  clock.wall += 50; clock.mono += 50; progress.lockWait(false);
+  expect(seen.at(-1)).not.toHaveProperty("lockWait");
+  expect(seen.at(-1)).toMatchObject({ phase: "dependency-decisions", attempt: 1, phaseElapsedMs: 70, completed: 3, total: 4, lastWorkProgressUnixMs: lastWork });
 });
 
 test("sidecars keep one file per operation, and status reports a dead running owner as interrupted, never success", () => {
@@ -176,12 +188,12 @@ test("#806: failed status names a category and both CLI versions accept a busy s
   const failed = new SyncProgress({ sink: syncProgressSidecar(dir) });
   failed.finish("failed", "unavailable");
   const skip = new SyncProgress({ sink: syncProgressSidecar(dir) });
-  skip.skipBusy();
+  skip.lockWait(true); skip.skipBusy();
   const current = readSyncStatus(dir);
   expect(current.malformed).toBe(0);
   expect(current.operations).toContainEqual(expect.objectContaining({ operationId: failed.operationId, state: "failed", category: "other" }));
   const skipped = current.operations.find(row => row.operationId === skip.operationId);
-  expect(skipped).toMatchObject({ state: "cancelled", skipped: "busy" });
+  expect(skipped).toMatchObject({ state: "cancelled", lockWait: true, skipped: "busy" });
   expect(skipped?.cause).toBeUndefined();
   expect(renderSyncStatus(current)).toContain("skipped (busy)");
 

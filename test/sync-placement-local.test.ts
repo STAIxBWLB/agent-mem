@@ -69,7 +69,7 @@ for (const kind of ["transport", "shard"] as const) {
     let changed = false;
     try {
       const progress = new SyncProgress({ sink: event => {
-        if (changed || event.phase !== "lock-wait") return;
+        if (changed || !event.lockWait) return;
         renameSync(dir, moved);
         changed = true;
         mkdirSync(dir, { mode: 0o700 });
@@ -127,7 +127,9 @@ test("#1229 a fetch and an in-flight push admit short writes but keep the transp
 }, 120_000);
 
 test("#1229 a lost local lock after remote acceptance preserves an unknown attempt and never pushes twice", async () => {
-  const f = await inventoryFixture(1), remote = bareRemote(), store = f.entry(), opts = { ...f.opts(remote), placementLockWaitMs: 0 };
+  const f = await inventoryFixture(1), remote = bareRemote(), store = f.entry();
+  let waited = false;
+  const progress = new SyncProgress({ sink: event => { if (event.lockWait) waited = true; } });
   let held: MutationHandle | undefined, pushes = 0;
   const git = sync.generationSyncGit;
   const spy = spyOn(sync, "generationSyncGit").mockImplementation(async (...args) => {
@@ -137,7 +139,8 @@ test("#1229 a lost local lock after remote acceptance preserves an unknown attem
     return result;
   });
   try {
-    const failed = await sync.syncMemory(store, opts);
+    const failed = await sync.syncMemory(store, { ...f.opts(remote), progress });
+    expect(waited).toBeFalse();
     expect(held).toBeDefined();
     expect(failed.skipped).toBeUndefined();
     expect(failed).toMatchObject({ ok: false, placementPublication: { outcome: "unknown" } });
@@ -145,7 +148,7 @@ test("#1229 a lost local lock after remote acceptance preserves an unknown attem
     expect(failed.placementPublication?.attemptHash).toBe(hash);
     expect(readPlacementPublication(f.home, f.epochHash, hash).phase).toBe("publication-intent");
     held!(); held = undefined;
-    expect((await sync.syncMemory(store, opts)).ok).toBe(true);
+    expect((await sync.syncMemory(store, f.opts(remote))).ok).toBe(true);
     expect(readPlacementPublication(f.home, f.epochHash, hash).phase).toBe("completed");
     expect(readPlacementJournal(f.home, f.epochHash).publicationReservation).toBeUndefined();
     expect(pushes).toBe(1);

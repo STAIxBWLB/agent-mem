@@ -1,13 +1,14 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireMutation, assertMutationHandle, type MutationHandle } from "../src/memory/mutation.ts";
+import * as locks from "../src/memory/sync-placement-locks.ts";
 import { acquirePlacementLocks } from "../src/memory/sync-placement-locks.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
 import { SYNC_STATE_FILE } from "../src/memory/sync-cadence.ts";
-import { SyncProgress } from "../src/memory/sync-progress.ts";
+import { readSyncStatus, SyncProgress } from "../src/memory/sync-progress.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { createPlacementInspectionFixture } from "./fakes/sync-placement-inspection.ts";
 
@@ -67,7 +68,7 @@ test("#1222 AC1/2: placement root, home and target contention keep 50 ms host ti
         holder.lock(); await holder.see("held");
         // Exclude fixture, Git, attestation and child startup from the measured lock wait.
         const progress = new SyncProgress({ sink: snapshot => {
-          if (snapshot.phase !== "lock-wait" || timer) return;
+          if (!snapshot.lockWait || timer) return;
           start = performance.now();
           timer = setInterval(() => ticks++, 50);
         } });
@@ -89,7 +90,7 @@ test("#1222 AC1/2: placement root, home and target contention keep 50 ms host ti
       holder.lock(); await holder.see("held");
       let released = false;
       const progress = new SyncProgress({ sink: snapshot => {
-        if (snapshot.phase === "lock-wait" && !released) { released = true; holder.release(); }
+        if (snapshot.lockWait && !released) { released = true; holder.release(); }
       } });
       const result = await syncMemory(f.store, { ...f.opts(), placementLockWaitMs: 2000, progress });
       expect(released).toBeTrue();
@@ -99,6 +100,30 @@ test("#1222 AC1/2: placement root, home and target contention keep 50 ms host ti
   } finally { f.close(); }
 }, 120_000);
 
+test("#1222 the host can see a root wait without a callback and the local locks get the remaining budget", async () => {
+  const f = await createPlacementInspectionFixture(), root = join(f.home, "shard-sync-placement");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const held = acquireMutation(root, f.home, undefined, 0)!;
+  const probe = spyOn(locks, "acquirePlacementLocks");
+  let observed = false;
+  const timer = setInterval(() => {
+    const op = readSyncStatus(f.home).operations[0];
+    if (op?.state === "running" && op.phase === "writer-verification" && op.lockWait) {
+      observed = true; held(); clearInterval(timer);
+    }
+  }, 25);
+  try {
+    const result = await syncMemory(f.store, f.opts());
+    expect(observed).toBeTrue();
+    expect(result).toMatchObject({ ok: true, pushed: true });
+    const budgets = probe.mock.calls.map(args => args[2]);
+    expect(budgets[0]).toBe(3000);
+    expect(budgets[1]).toBeLessThan(3000);
+    expect(budgets.at(-1)).toBe(0);
+    expect(readSyncStatus(f.home).operations[0]).not.toHaveProperty("lockWait");
+  } finally { clearInterval(timer); probe.mockRestore(); held(); f.close(); }
+}, 60_000);
+
 test("#1222 AC2/4: an abort or a new purge intent during transport admission cannot publish or report a busy skip", async () => {
   const f = await createPlacementInspectionFixture(), purge = join(f.home, PURGE_INTENT_FILE);
   try {
@@ -107,7 +132,7 @@ test("#1222 AC2/4: an abort or a new purge intent during transport admission can
       const controller = new AbortController();
       let waiting = false;
       const progress = new SyncProgress({ sink: snapshot => {
-        if (snapshot.phase !== "lock-wait" || waiting) return;
+        if (!snapshot.lockWait || waiting) return;
         waiting = true;
         if (mode === "abort") controller.abort();
         else writeFileSync(purge, "{}");
@@ -179,6 +204,14 @@ for (const mode of ["abort", "purge", "replaced directory"] as const) {
     } finally { clearTimeout(timer); held(); f.close(); }
   });
 }
+
+test("#1222 AC4: a purge visible on the last busy probe takes precedence over timeout", async () => {
+  const f = pair(), held = acquireMutation(f.last, f.home, undefined, 0)!;
+  try {
+    const purge = () => writeFileSync(join(f.home, PURGE_INTENT_FILE), "{}");
+    await expect(acquirePlacementLocks(f.dirs, f.home, 0, undefined, purge)).rejects.toThrow(PURGE_PENDING);
+  } finally { held(); f.close(); }
+});
 
 test("#1222 AC2: a broken second SQLite lock is an error and releases the first lock", async () => {
   const f = pair();

@@ -8,9 +8,14 @@ import { realPath } from "./platform.ts";
 export const MUTATION_BUSY_TIMEOUT_MS = 3000;
 // ponytail: older hubs (before consuming this agent-mem), raw/legacy log writers and any segment editor
 // that bypasses this lock are not serialized. Require every writer to take it, or make segment appends API-only.
+/** Placement and synchronous mutation share the same fixed ceiling, independent of store settings. */
+export function mutationBusyTimeout(busyTimeoutMs = MUTATION_BUSY_TIMEOUT_MS): number {
+  if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > MUTATION_BUSY_TIMEOUT_MS) throw new Error("invalid mutation busy timeout");
+  return busyTimeoutMs;
+}
 /** An empty, machine-local SQLite file used only for crash-safe writer exclusion, never for memory data. */
 export function mutationDatabase(dir: string, busyTimeoutMs = MUTATION_BUSY_TIMEOUT_MS): Database {
-  if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > MUTATION_BUSY_TIMEOUT_MS) throw new Error("invalid mutation busy timeout");
+  mutationBusyTimeout(busyTimeoutMs);
   const file = join(dir, "mutation-lock.db"), db = new Database(file, { create: true });
   chmodSync(file, 0o600);
   db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);

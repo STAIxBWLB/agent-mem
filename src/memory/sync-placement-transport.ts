@@ -13,7 +13,7 @@ import { canonicalJSON, hashJSON, readSelector } from "./generation.ts";
 import { generationSyncLock, generationSyncLockWithContention } from "./generation-sync.ts";
 import { placementAdvertisement, placementStorageCacheScope, placementVisibility } from "./sync-placement-advertisement.ts";
 import { generationSyncGit, generationSyncGitBytes, remoteVisibility, type SyncFailureCause, type SyncOptions, type SyncResult } from "./sync.ts";
-import { MUTATION_BUSY_TIMEOUT_MS, acquireImportFence, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
+import { acquireImportFence, acquireMutation, assertMutationHandle, mutationBusyTimeout, type MutationHandle } from "./mutation.ts";
 import { acquirePlacementLocks } from "./sync-placement-locks.ts";
 import { isLocalKey, localKeyOptInMessage, PlacementRealmRefusal, resolveShardProfile } from "./shard.ts";
 import { memoryPolicySnapshot } from "./policy.ts";
@@ -257,7 +257,7 @@ class PlacementTransport {
   readonly store: MemoryStore; readonly opts: SyncOptions; readonly phase?: Phase; readonly testOnlyError?: (error:unknown)=>void; readonly home: string; readonly root: string; readonly cache: string;
   readonly releases: (() => void)[] = []; readonly temporary: string[] = []; readonly refs: string[] = [];
   readonly releaseCurated: (() => void)[] = [];
-  private lockBudget = MUTATION_BUSY_TIMEOUT_MS;
+  private lockBudget = 0;
   private readonly localDirs = new Map<string, { dev: number; ino: number }>();
   private localLocks: MutationHandle[] = [];
   targets: Target[] = []; homeMutation?: MutationHandle; rootMutation?: MutationHandle; cacheIdentity?: {dev:number;ino:number}; cacheConfigIdentity?: string; epochHash = ""; journal!: PlacementJournalRead; capture?: Awaited<ReturnType<typeof captureSyncPlacementContextAsync>>;
@@ -397,17 +397,20 @@ class PlacementTransport {
   }
   /** One wait budget per publication. Git, source capture and proof time are outside it. */
   private async lock(dirs: string[], assertCurrent: () => void): Promise<MutationHandle[]> {
-    const start = performance.now(), phase = this.phaseNow;
-    const held = await acquirePlacementLocks(dirs, this.home, this.lockBudget, this.opts.signal, () => this.enter("lock-wait"), assertCurrent);
+    const start = performance.now();
+    let waited = false;
+    // After dispatch, probe once. Recovery owns any uncertain outcome.
+    const onWait = this.attempted ? undefined : () => { waited = true; this.progress?.lockWait?.(true); };
+    const held = await acquirePlacementLocks(dirs, this.home, this.attempted ? 0 : this.lockBudget, this.opts.signal, onWait, assertCurrent);
     if (!held) {
       // An already dispatched push can never turn into a busy skip.
-      if (this.attempted || this.opts.signal?.aborted && this.phaseNow !== "lock-wait") refuse("lock");
+      if (this.attempted || this.opts.signal?.aborted && !waited) refuse("lock");
       placementLockBusy();
     }
     this.releases.push(...held);
-    if (this.phaseNow === "lock-wait") {
+    if (waited) {
       this.lockBudget = Math.max(0, this.lockBudget - Math.ceil(performance.now() - start));
-      this.enter(phase);
+      this.progress?.lockWait?.(false);
     }
     assertCurrent();
     return held;
@@ -446,8 +449,8 @@ class PlacementTransport {
     this.localLocks = [];
   }
   async initialize(): Promise<void> {
-    this.lockBudget = this.opts.placementLockWaitMs ?? MUTATION_BUSY_TIMEOUT_MS;
-    if (!Number.isSafeInteger(this.lockBudget) || this.lockBudget < 0 || this.lockBudget > MUTATION_BUSY_TIMEOUT_MS) refuse("lock");
+    try { this.lockBudget = mutationBusyTimeout(this.opts.placementLockWaitMs); }
+    catch { refuse("lock"); }
     const markers = readPlacementRuntimeMarkers(this.home), active = readActivePlacementBinding(this.home, markers.profile, markers.shards);
     if (!active || this.store.profile.publicationFormat !== PLACEMENT_FORMAT || this.store.profile.placementHead !== active.profile.placementHead) refuse("epoch");
     this.rebind = successorBindingForHome(this.home, this.store.profile);

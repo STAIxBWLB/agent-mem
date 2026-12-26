@@ -140,9 +140,9 @@ After the remote read, sync takes the local mutation locks to capture a snapshot
 
 Sync releases the local locks again while awaiting a dispatched atomic push. A note written during that wait stays outside the sealed plan. Later syncs see it under the usual eligibility checks. Before import, sync reacquires the local locks and verifies the retained publication. The import fence still covers the entire view change. A no-op leaves a valid curated startup cache untouched.
 
-A caller can set `SyncOptions.placementLockWaitMs` to an integer from 0 through 3000. The default is 3000 ms per publication across its mutation lock waits. Zero tries each set once. The `lock-wait` phase yields to the host between SQLite probes. A live `sync.lock` owner still causes an immediate skip. This budget covers contention only. It does not limit the time spent checking sources, evaluating policy or talking to Git.
+A caller can set `SyncOptions.placementLockWaitMs` to an integer from 0 through 3000. The default is 3000 ms per publication across all pre-dispatch mutation lock waits. Zero tries each set once. The host can run timers and handle cancellation between SQLite probes. After dispatch, sync tries to reacquire the local locks once. A live `sync.lock` owner still causes an immediate skip. This budget covers contention only. It does not limit the time spent checking sources, evaluating policy or talking to Git.
 
-Older status readers still show the enclosing phase and any busy skip. The status file keeps that phase with an optional `lockWait: true` flag so current readers can display `lock-wait`. The progress record has no role in recovery.
+Progress and status show `lock wait` during contention. JSON keeps the enclosing phase and counts and adds `lockWait: true` so older readers still recognize the phase and any busy skip. The progress record has no role in recovery.
 
 If the remote may have accepted a push and local verification cannot finish, the result reports `unknown`. Keep the retained attempt intact. The next sync checks its exact remote history before starting new work. See [the placement protocol](contracts.md#local-writes-during-placement-sync-1229).
 
