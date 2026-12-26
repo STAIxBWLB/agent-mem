@@ -3,9 +3,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readHookSpoolStatus } from "./hook-spool.ts";
-import { CaptureStore } from "./memory/capture.ts";
+import { CaptureStore, type CaptureRow } from "./memory/capture.ts";
+import { openCaptureStoreIfPresent } from "./memory/capture-open.ts";
 import { memoryHome } from "./memory/home.ts";
-import { memoryGitSync, ownedUnwritableDirectory, realPath } from "./memory/platform.ts";
+import { memoryGitSync, ownedUnwritableDirectory, processGroupLiveness, processLiveness, processSignature, realPath } from "./memory/platform.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { fileStamp, fingerprint, hash, imageStamp, privateDir, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, RuntimeError, runtimeError, smallFile, supportedRuntime, type RuntimeReceipt } from "./hook-runtime.ts";
 
@@ -314,6 +315,75 @@ function ensurePrivate(dir: string, preview: boolean): void {
 
 const QUALIFY_TIMEOUT_MS = 5000;
 
+export interface ReapProof { pid: number; signature: string; groupKill: true }
+
+export function reapProof(metric: Record<string, unknown> | undefined): ReapProof[] | undefined {
+  const evidence: unknown = metric?.workerReapEvidence;
+  if (!Array.isArray(evidence) || !evidence.length || evidence.length !== metric?.abandonedChildren) return;
+  if (!evidence.every(item => item && Number.isSafeInteger(item.pid) && item.pid > 0 &&
+      typeof item.signature === "string" && /^[a-f0-9]{64}$/.test(item.signature) && item.groupKill === true)) return;
+  if (new Set(evidence.map(item => item.pid)).size !== evidence.length) return;
+  return evidence;
+}
+
+export const QUALIFICATION_EXIT_LIMIT_MS = 200;
+type CaptureState = "stored" | "pending" | "missing" | "unknown";
+const qualificationRow = (row: CaptureRow) =>
+  row.agent === "claude" && row.event === "PreToolUse" && row.excerpt === "echo 0\naot 0";
+
+// A missing database is normal in the fresh fixture. Check its sole native
+// publication too, without replaying it or opening a missing store for write.
+function qualificationCapture(base: string, cwd: string, project: string): CaptureState {
+  // A worker can finish draining between the two reads. Check the store last.
+  const { kinds } = readHookSpoolStatus(base);
+  const store = openCaptureStoreIfPresent({ memoryDir: base, cwd, project, readOnly: true, busyTimeoutMs: 0 });
+  try {
+    const rows = store?.readPage({ project, limit: 3 }).rows ?? [];
+    if (rows.some(qualificationRow)) return "stored";
+  } finally { store?.close(); }
+  if (!kinds.complete || kinds.summaries || kinds.native > 1) return "unknown";
+  return kinds.native ? "pending" : "missing";
+}
+
+// Measure detection from hook return. Require the detached group to disappear
+// too. A changed signature can mean PID reuse, so never infer exit from it.
+function qualificationExit({ pid, signature }: ReapProof, returnedAt: number): number | "not-exited" | "unknown" {
+  const deadline = returnedAt + QUALIFICATION_EXIT_LIMIT_MS;
+  let checked = false;
+  while (performance.now() < deadline) {
+    const live = processLiveness(pid), group = processGroupLiveness(pid);
+    const now = performance.now();
+    if (live === "gone" && group === "gone" && now <= deadline) return Math.ceil(now - returnedAt);
+    if (live !== "live" || group !== "live") return "unknown";
+    if (!checked) {
+      const current = processSignature(pid);
+      if (current && current !== signature) return "unknown";
+      checked = true;
+    }
+    Bun.sleepSync(Math.max(0, Math.min(5, deadline - performance.now())));
+  }
+  // Signal zero also succeeds for zombies. Require positive evidence of
+  // the same non-zombie process still running at the observation limit.
+  const state = Bun.spawnSync(["/bin/ps", "-p", String(pid), "-o", "stat="],
+    { stdin: "ignore", stderr: "ignore", stdout: "pipe", timeout: 100 });
+  return state.exitCode === 0 && /^[RSDITWU]/.test(state.stdout.toString().trim()) &&
+    processSignature(pid) === signature && processGroupLiveness(pid) === "live" ? "not-exited" : "unknown";
+}
+
+export function observeQualificationWorker(metric: Record<string, unknown>, returnedAt: number, readCapture: () => CaptureState) {
+  const evidence = metric.workerReapEvidence;
+  const raw = Array.isArray(evidence) && evidence.length === 1 ? evidence[0]?.pid : undefined;
+  const pid: number | null = Number.isSafeInteger(raw) && raw > 0 && raw <= 2147483647 ? raw : null;
+  const worker = reapProof(metric)?.[0], limitMs = QUALIFICATION_EXIT_LIMIT_MS;
+  let observed: ReturnType<typeof qualificationExit> = "unknown";
+  if (worker && pid !== null) try { observed = qualificationExit(worker, returnedAt); }
+  catch { /* Keep the capture observation even when the process cannot be checked. */ }
+  let capture: CaptureState = "unknown";
+  try { capture = readCapture(); } catch { /* An unreadable fixture is never a missing row. */ }
+  return { pid, exit: typeof observed === "number" ? "exited" : observed,
+    observedAfterHookReturnMs: typeof observed === "number" ? observed : null, limitMs, capture };
+}
+
 function qualificationPending(base: string): number {
   try {
     const spool = readHookSpoolStatus(base);
@@ -341,7 +411,7 @@ function drainQualification(base: string, cwd: string, project: string, env: Nod
 
 // The seeded case must preserve its seed. The empty home must also create its
 // own capture database. Each case has one hook invocation.
-function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded: boolean): void {
+function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded: boolean, diagnosticAttempt?: number): void {
   const cwd = join(scratch, seeded ? "project" : "empty"), base = join(scratch, seeded ? "memory" : "fresh");
   mkdirSync(cwd);
   if (memoryGitSync(["init", "-q", "--template=", cwd], { env, cwd, timeout: 3000 }).status !== 0) throw runtimeError("fixture init");
@@ -351,13 +421,17 @@ function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded:
     try { store.append({ project, agent: "fixture", event: "PostToolUse", excerpt: "p3 public capture fixture" }); }
     finally { store.close(); }
   }
-  const event = "PreToolUse", hookEnv = { ...env, AMEM_HOME: base, CLAUDECODE: "1" };
+  // Only the installed check opts in. The hook's asynchronous signature
+  // lookup after worker spawn can affect timing even on a successful run.
+  const event = "PreToolUse", hookEnv = { ...env, AMEM_HOME: base, CLAUDECODE: "1",
+    ...(diagnosticAttempt ? { AMEM_REAP_DIAGNOSTIC: "1" } : {}) };
   const deadline = performance.now() + QUALIFY_TIMEOUT_MS;
   const r = Bun.spawnSync([image, "hook", event], {
     cwd, env: hookEnv, timeout: QUALIFY_TIMEOUT_MS, stdout: "pipe", stderr: "pipe",
     stdin: Buffer.from(JSON.stringify({ session_id: "aot-PreToolUse-0", hook_event_name: event, source: "startup", cwd,
       prompt: "aot 0", tool_name: "Bash", tool_input: { command: "echo 0" }, tool_response: { stdout: "ok" } })),
   });
+  const returnedAt = diagnosticAttempt ? performance.now() : 0;
   if (r.exitCode !== 0 || r.signalCode || r.stdout.length || r.stderr.length) throw runtimeError("hook qualification process");
   let line: string;
   try { line = readFileSync(join(base, "metrics.jsonl"), "utf8").trim().split("\n").at(-1)!; }
@@ -368,7 +442,13 @@ function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded:
   if (metric?.hookRuntime !== "pair")
     throw new QualificationMetricError(seeded, metric?.hookRuntime === "parent" ? "parent" : metric?.hookRuntime === "fallback" ? "fallback" : "wrong runtime");
   if ((metric.captureDrops ?? 0) !== 0) throw new QualificationMetricError(seeded, "capture drop");
-  if ((metric.abandonedChildren ?? 0) !== 0) throw new QualificationMetricError(seeded, "abandoned worker");
+  if ((metric.abandonedChildren ?? 0) !== 0) {
+    if (diagnosticAttempt) try {
+      const observation = observeQualificationWorker(metric, returnedAt, () => qualificationCapture(base, cwd, project));
+      console.error(JSON.stringify({ kind: "qualification-worker", attempt: diagnosticAttempt, fixture: seeded ? "seeded" : "fresh", ...observation }));
+    } catch { /* A diagnostic failure cannot change the verdict. */ }
+    throw new QualificationMetricError(seeded, "abandoned worker");
+  }
   const pending = qualificationPending(base);
   if (pending > 1) throw runtimeError("hook qualification spool");
   if (pending === 1) drainQualification(base, cwd, project, hookEnv, Math.floor(deadline - performance.now()));
@@ -380,7 +460,7 @@ function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded:
       const rows = check.readPage({ project, limit: 3 }).rows;
       if (rows.length !== expected || check.stats().rows !== expected ||
           seeded && !rows.some(row => row.agent === "fixture" && row.event === "PostToolUse" && row.excerpt === "p3 public capture fixture") ||
-          !rows.some(row => row.agent === "claude" && row.event === event && row.excerpt === "echo 0\naot 0"))
+          !rows.some(qualificationRow))
         throw runtimeError("hook verification");
     } finally { check.close(); }
   } catch { throw runtimeError("hook verification"); }
@@ -402,7 +482,8 @@ function build(dir: string, root: string, owners: string[], attempt: QualifyAtte
   const scratch = mkdtempSync(join(dir, "build-")), scratches = [scratch], image = "hook-" + token(), file = join(dir, image);
   const isolated = (home: string) => ({ HOME: home, PATH: process.env.PATH, TMPDIR: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
   const verify = (home: string) => {
-    try { for (const seeded of [true, false]) attempt(file, home, isolated(home), seeded); }
+    const diagnosticAttempt = process.env.AMEM_QUALIFICATION_DIAGNOSTIC === "1" ? scratches.length : undefined;
+    try { for (const seeded of [true, false]) attempt(file, home, isolated(home), seeded, diagnosticAttempt); }
     catch (error) { throw error instanceof RuntimeError ? error : runtimeError("hook qualification process"); }
   };
   try {
