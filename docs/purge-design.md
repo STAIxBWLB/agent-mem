@@ -54,7 +54,7 @@ A completed purge by 0.67.0 or earlier can leave a summary in the selection 2 ca
 
 If an older purge is **pending**, finish it with the version that started it, before upgrading any declared install. A sealed matcher replacement is bound to its original writers and to a reader floor equal to the running version, so a newer amem refuses it until the final receipt exists. The refusal names insufficient floors or a changed writer set. The cut stays retained. If an install was already upgraded, restore that exact version at the same path. Then run its `amem purge --resume` and follow steps 1-3 before starting another session.
 
-Once the final receipt exists and only cleanup remains, 0.68.0 or later can also finish it. When it lists unverified files, follow the same precautions and clear **only those listed files**, then retry `amem purge --resume`. If the stage is already gone, the receipt lacks project locations, so the check can also flag rebuildable caches from other projects on this machine.
+Once the final receipt exists and only cleanup remains, 0.68.0 or later can also finish it. A refusal may list only some of the remaining files. Follow the same precautions, clear **only the files named in that refusal** and run `amem purge --resume` again. Repeat until the purge finishes. If the stage is already gone, the receipt lacks project locations, so the check can also flag rebuildable caches from other projects on this machine.
 
 ## 2. Options
 

@@ -949,17 +949,19 @@ async function finishPurgeRetirement(home: string, state: PurgeState, options: P
     if (!state.captureBriefCut && done.sidecarsRemoved) {
       // A legacy receipt has no locations. Prefer the sealed cut while it
       // exists. Without it only report possible leftovers, never unlink them.
+      // No extra names are proven. Pass an empty inventory to bound each refusal.
+      // Only CAPTURE_BRIEF is omitted by legacyBriefCheck, so a full batch always refuses.
       if (stat && lstatSync(join(root, REPLACEMENT_FILE), { throwIfNoEntry: false })) {
         const replacement = readPurgeReplacement(home);
         if (replacement.seal !== done.replacementSeal) return unavailable();
         for (const cut of replacement.sidecarCut ?? []) if (cut.store === "capture") {
-          legacyBriefCheck(cut.path, captureBriefInventory(home, cut.path));
+          legacyBriefCheck(cut.path, captureBriefInventory(home, cut.path, {}));
         }
       } else {
         const locations = sidecarLocations(home, binding.shards.machine.id);
         for (const source of locations.files) if (source.store === "capture") {
           const path = relative(home, source.file);
-          legacyBriefCheck(path, captureBriefInventory(home, path));
+          legacyBriefCheck(path, captureBriefInventory(home, path, {}));
         }
         locations.assertCurrent();
       }
