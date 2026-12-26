@@ -844,21 +844,25 @@ export class CaptureStore {
     this.heldIds = matchHeldRows(this.db, snapshot, this.now());
   }
 
-  private resolveHook(now: number, start: number, before: string | undefined, excess: number, budget: EvictionBudget): void {
+  private resolveHook(now: number, start: number, before: string | undefined, excess: number, budget: EvictionBudget, ageDue: boolean): void {
     this.snapshot = null;
     this.heldIds = null;
     try {
       const max = captureLimit(this.settings, "evictMaxMs");
       const bound = budget.batches * CAPTURE_EVICT_BATCH_ROWS;
-      const prefix = this.db.query<{ event: string; at: string; bytes: number }, [number]>(
-        "SELECT event, at, bytes FROM rows ORDER BY at, id LIMIT ?");
-      let needed = false, left = excess;
-      for (const row of prefix.iterate(bound)) {
-        if (left <= 0 && (!before || row.at >= before)) break;
-        if (row.event === "Record") { needed = true; break; }
-        left -= row.bytes;
+      // A forward age turn can reach Records beyond a blocked head. Under cap
+      // pressure trimming starts at the head and needs the full batch allowance.
+      if (!(this.offloadHold && ageDue && excess <= 0)) {
+        const prefix = this.db.query<{ event: string; at: string; bytes: number }, [number]>(
+          "SELECT event, at, bytes FROM rows ORDER BY at, id LIMIT ?");
+        let needed = false, left = excess;
+        for (const row of prefix.iterate(bound)) {
+          if (left <= 0 && (!before || row.at >= before)) break;
+          if (row.event === "Record") { needed = true; break; }
+          left -= row.bytes;
+        }
+        if (!needed) return;
       }
-      if (!needed) return;
       if (performance.now() >= start + max / 2) return;
       this.timing = candidateLifecycle(readSettingValues(this.base));
       this.snapshot = this.heldRecords(now, start + max / 2, this.timing, budget);
@@ -905,7 +909,8 @@ export class CaptureStore {
       if (result.failed) return { expired, trimmed: 0, failed: true };
     }
     if (!keep.budget.batches || (!aged && excess <= 0)) return { expired, trimmed: 0 };
-    if (!this.gcTiming && performance.now() - start < captureLimit(this.settings, "evictMaxMs")) this.resolveHook(now, start, cut?.authored, excess, keep.budget);
+    if (!this.gcTiming && performance.now() - start < captureLimit(this.settings, "evictMaxMs"))
+      this.resolveHook(now, start, cut?.authored, excess, keep.budget, !!aged);
     // A legacy shard can safely age rows past the longer window even when
     // the bounded tool probe cannot authorize trimming in-window rows.
     if (aged && cut && (excess <= 0 || !indexed)) {

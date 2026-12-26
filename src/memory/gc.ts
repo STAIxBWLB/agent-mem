@@ -132,7 +132,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
         const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore", [CAPTURE_PHYSICAL_SHARD]: true, [CAPTURE_SETTINGS]: settings, [CAPTURE_HOLDS]: candidateLifecycle(values) } as CaptureOptions);
         try {
           for (let call = 0; call < maxBatches; call++) {
-            // #1104 Design 6: the gc-only age pass (each class past its own window) first, then evict() (authored window, cap trim).
+            // The GC drain applies both age windows. EVICT_CAPTURE_KEEPING_COUNT only trims to the cap.
             // While the bounded age pass leaves expired rows, the cap trim waits: they free space before any in-window row goes.
             const drained = store[DRAIN_CAPTURE_TOOL_ROWS]();
             expired += drained.rows; batches++;   // counted before anything else can fail
