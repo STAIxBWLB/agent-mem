@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Hosts can use `profileRevision` to detect changes to a memory profile. Profile reads and shard opens reuse a verified placement checkpoint while its evidence stays unchanged. Refs #1220.
+
 ## 0.68.3
 
 ### Fixed

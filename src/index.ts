@@ -57,6 +57,7 @@ export type {
 } from "./memory/candidates.ts";
 export * from "./memory/ops-contract.ts";
 export * from "./memory/generation.ts";
+export { profileRevision } from "./memory/profile-revision.ts";
 export * from "./memory/migrate.ts";
 export { migrationText } from "./memory/migrate-text.ts";
 export * from "./memory/prune.ts";
