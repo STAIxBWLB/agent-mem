@@ -816,28 +816,89 @@ test("#1146 the remaining time bounds even a blocked initial inventory read", as
   } finally { f.close(); }
 });
 
+async function contendedRecovery(f: Awaited<ReturnType<typeof deadlineFixture>>, loseStop: boolean) {
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, readOnly: true });
+  const file = join(store.dir, "capture.db");
+  const spool = join(store.dir, "spool");
+  store.close();
+  // Hold the writer only for the ordinary call. The library replay must commit its segments.
+  const arm = { name: "jit", env: {}, argv: [process.execPath, "--smol", "-e", `
+    import { readFileSync, readdirSync, rmSync } from "node:fs";
+    import { join } from "node:path";
+    import { Database } from "bun:sqlite";
+    import { hookMain } from ${JSON.stringify(join(import.meta.dir, "../src/hooks.ts"))};
+    const lock = new Database(${JSON.stringify(file)});
+    lock.run("BEGIN IMMEDIATE");
+    try { await hookMain(["PostToolUse"], performance.now(), { deadlineMs: 2000 }); }
+    finally { lock.run("ROLLBACK"); lock.close(); }
+    if (${loseStop}) {
+      // Simulate losing just the synthetic Stop segment before the check
+      // sees it. The other five acknowledgements must not mask the loss.
+      const spool = ${JSON.stringify(spool)};
+      const stop = readdirSync(spool).find(name => name.startsWith("spool-") &&
+        JSON.parse(readFileSync(join(spool, name), "utf8")).event === "Stop");
+      if (!stop) throw Error("fixture did not spool Stop");
+      rmSync(join(spool, stop));
+    }
+  `] };
+  return recoverDeadline(f, "Stop", arm);
+}
+
 test("#1146 a durable capture-spool acknowledgement is progress without a deadline", async () => {
   const f = await deadlineFixture();
   try {
-    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, readOnly: true });
-    const file = join(store.dir, "capture.db");
-    store.close();
-    // Hold the writer only for the ordinary call. The library replay must commit its segments.
-    const arm = { name: "jit", env: {}, argv: [process.execPath, "--smol", "-e", `
-      import { Database } from "bun:sqlite";
-      import { hookMain } from ${JSON.stringify(join(import.meta.dir, "../src/hooks.ts"))};
-      const lock = new Database(${JSON.stringify(file)});
-      lock.run("BEGIN IMMEDIATE");
-      try { await hookMain(["PostToolUse"], performance.now(), { deadlineMs: 2000 }); }
-      finally { lock.run("ROLLBACK"); lock.close(); }
-    `] };
-    const report = await recoverDeadline(f, "Stop", arm);
+    const report = await contendedRecovery(f, false);
     expect(report).toMatchObject({ hookSaved: 0, libraryDrain: true, recoveredRows: 7, spoolAfterRecovery: 0 });
     expect(report.recoverySteps).toMatchObject([
       { call: 1, saved: 0, pending: 0, capturePending: 6, deadline: false },
       { call: "library", saved: 6, pending: 0, capturePending: 0 },
     ]);
   } finally { f.close(); }
+}, 30000);
+
+test("#1146 missing Stop during capture-spool handoff fails despite five durable acknowledgements", async () => {
+  const f = await deadlineFixture();
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await expect(contendedRecovery(f, true)).rejects.toThrow("published capture disappeared");
+    expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({
+      recoveryCalls: 1, libraryDrain: false, saved: 0, capturePending: 5, missingSlots: ["Stop"],
+      killedCall: { publication: "active" }, publication: "absent",
+    });
+  } finally { log.mockRestore(); f.close(); }
+}, 30000);
+
+test("#1146 saving another slot cannot mask a lost DB row with an unretired publication", async () => {
+  const f = await deadlineFixture();
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const capture = JSON.parse(readFileSync(join(f.base, "hook-spool", f.stop.name), "utf8")).capture;
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+    const file = join(store.dir, "capture.db");
+    try { store.append({ ...capture, project: f.project }, { receipt: f.stop.receipt }); }
+    finally { store.close(); }
+    // Keep the Stop file pending but replace its database slot with the new
+    // follow-up. The total number of committed rows stays unchanged.
+    const arm = { name: "jit", env: {}, argv: [process.execPath, "--smol", "-e", `
+      import { Database } from "bun:sqlite";
+      import { stageHookCapture } from ${JSON.stringify(join(import.meta.dir, "../src/hook-spool.ts"))};
+      import { CaptureStore } from ${JSON.stringify(join(import.meta.dir, "../src/memory/capture.ts"))};
+      const input = await Bun.stdin.json(), base = process.env.AMEM_HOME, cwd = process.cwd();
+      const project = ${JSON.stringify(f.project)};
+      const pending = await stageHookCapture("PostToolUse", input, { base, cwd });
+      const row = (await Bun.file(base + "/hook-spool/" + pending.name).json()).capture;
+      const store = new CaptureStore({ memoryDir: base, project, cwd });
+      try { store.append({ ...row, project }, { receipt: pending.receipt }); }
+      finally { store.close(); }
+      const db = new Database(${JSON.stringify(file)});
+      try { db.run("DELETE FROM rows WHERE event='Stop'"); } finally { db.close(); }
+      await Bun.write(base + "/metrics.jsonl", JSON.stringify({kind:"hook", drainStopReason:"deadline"}));
+    `] };
+    await expect(recoverDeadline(f, "Stop", arm)).rejects.toThrow("saved capture disappeared");
+    expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({
+      recoveryCalls: 1, saved: 1, missing: 0, duplicates: 0, followups: [1], publication: "active",
+    });
+  } finally { log.mockRestore(); f.close(); }
 }, 30000);
 
 test("#1146 an ordinary hook can drain the backlog without a library replay", async () => {

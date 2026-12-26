@@ -683,7 +683,8 @@ export function deadlineInventory(f: Fixture, event: string, calls: number) {
     expected: expected.length, countedRetirements: 0, workload: new Map(expected.map((row, i) => [i + 1, row])), invocation });
   // A capture segment acknowledges a drain even when SQLite was busy. A
   // segment awaiting retirement after commit must not earn a second credit.
-  const durable = new Set(database.map(invocation).filter(Boolean));
+  const savedSlots = database.map(invocation).filter(Boolean);
+  const durable = new Set(savedSlots);
   for (const row of proof.pendingRecords) if (row.location === "capture") durable.add(row.id);
   const spool = readHookSpoolStatus(base);
   const pending = spool.active.files + spool.reserve.files;
@@ -695,7 +696,8 @@ export function deadlineInventory(f: Fixture, event: string, calls: number) {
   const publication = proof.pendingRecords.find(row => row.id === 5)?.location ?? (inventory.stopRows ? "saved" : "absent");
   return { seedRows, rows: database.length, inventory, followups, pending, segments, saved: proof.databaseRows, missingSlots, publication,
     acknowledged: proof.acknowledgedPendingRows, missing: proof.unaccountedItems, duplicates: proof.duplicateItems,
-    complete: proof.accountingComplete && spool.complete, capturePending: proof.capturePendingRows, durable: durable.size };
+    complete: proof.accountingComplete && spool.complete, capturePending: proof.capturePendingRows,
+    savedSlots, durableSlots: [...durable], durable: durable.size };
 }
 
 // Collect metric, reap and storage evidence in the same bounded read. Only
@@ -807,8 +809,10 @@ export async function recoverDeadline(f: Fixture, event: "Stop" | "SessionEnd", 
       current = snapshot.state;
       const { saved, pending, capturePending, acknowledged } = current;
       recoverySteps.push({ call: recoveryCalls, saved, pending, capturePending, acknowledged, deadline: snapshot.deadline });
-      if (saved < previous.saved || current.durable < previous.durable) fail("saved capture disappeared");
-      if (saved === previous.saved && current.durable === previous.durable && !snapshot.deadline)
+      // A new acknowledgement must not hide another slot going backwards.
+      if (previous.savedSlots.some(id => !current.savedSlots.includes(id)) ||
+          previous.durableSlots.some(id => !current.durableSlots.includes(id))) fail("saved capture disappeared");
+      if (current.durable === previous.durable && !snapshot.deadline)
         fail("no progress without recorded deadline");
       hookSaved += saved - previous.saved;
     }
