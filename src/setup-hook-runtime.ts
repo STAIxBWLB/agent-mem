@@ -364,8 +364,9 @@ function qualificationExit({ pid, signature }: ReapProof, returnedAt: number): n
   }
   // Signal zero also succeeds for zombies. Require positive evidence of
   // the same non-zombie process still running at the observation limit.
+  // Allow a slow ps to finish without extending the exit observation window.
   const state = Bun.spawnSync(["/bin/ps", "-p", String(pid), "-o", "stat="],
-    { stdin: "ignore", stderr: "ignore", stdout: "pipe", timeout: 100 });
+    { stdin: "ignore", stderr: "ignore", stdout: "pipe", timeout: 1000 });
   return state.exitCode === 0 && /^[RSDITWU]/.test(state.stdout.toString().trim()) &&
     processSignature(pid) === signature && processGroupLiveness(pid) === "live" ? "not-exited" : "unknown";
 }

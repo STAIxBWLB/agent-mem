@@ -652,14 +652,21 @@ export function qualificationLog(stderr: string) {
   });
 }
 
+// Keep the isolated setup error, excluding even malformed diagnostic lines
+// before truncation so they cannot leak fields or crowd out the error.
+export function setupFailureDetail(stderr: string): string {
+  return stderr.split("\n").filter(line => !line.includes("qualification-worker")).join("\n").slice(0, 400);
+}
+
 function setup(root: string, home: string, flag?: string): string {
   const child = Bun.spawnSync([...command(root), "setup", "hook-runtime", ...(flag ? [flag] : []), "--json"], {
     cwd: home, env: { HOME: home, AMEM_HOME: join(home, "memory"), PATH: process.env.PATH, TMPDIR: tmpdir(), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
       ...(flag === "--apply" ? { AMEM_QUALIFICATION_DIAGNOSTIC: "1" } : {}) },
     stdin: "ignore", stderr: "pipe", stdout: "pipe", timeout: 140_000,
   });
-  for (const row of qualificationLog(child.stderr.toString())) log("qualification-worker", row);
-  strictEqual(child.exitCode, 0, "setup hook-runtime failed");
+  const stderr = child.stderr.toString();
+  for (const row of qualificationLog(stderr)) log("qualification-worker", row);
+  strictEqual(child.exitCode, 0, "setup hook-runtime failed: " + setupFailureDetail(stderr));
   const { hookRuntime: result, hookRuntimeStatus } = JSON.parse(child.stdout.toString());
   log("setup", { action: flag ?? "preview", result, hookRuntimeStatus });
   return hookRuntimeStatus;

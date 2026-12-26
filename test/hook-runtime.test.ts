@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
-import { compareManagedHost, attributeComparison, hostCallDiagnostics, hostComparisonDiagnostics, installedVerdict, qualificationLog, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, speedWarnings } from "../scripts/check-hook-runtime.ts";
+import { compareManagedHost, attributeComparison, hostCallDiagnostics, hostComparisonDiagnostics, installedVerdict, qualificationLog, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, setupFailureDetail, speedWarnings } from "../scripts/check-hook-runtime.ts";
 import { captureRows, comparableRow, compareCalls, descriptorFixture, fixturePathDelta, fixtureStopPhase, homePaths, hookProgress, reapProof, runArm, snapshotReadError, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
@@ -410,6 +410,12 @@ test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact fin
   }
 });
 
+test("#1235 setup failure keeps 400 characters of unrelated stderr after removing diagnostic lines", () => {
+  const reason = "amem: setup failed\n" + "x".repeat(420);
+  const diagnostic = JSON.stringify({ kind: "qualification-worker", private: "fixture" });
+  expect(setupFailureDetail([diagnostic, diagnostic.slice(0, -1), reason].join("\n"))).toBe(reason.slice(0, 400));
+});
+
 test("#1235 an observed exit, a still-live worker and ambiguous identities give distinct evidence", async () => {
   const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdout: "ignore", stderr: "ignore" });
   try {
@@ -425,13 +431,14 @@ test("#1235 an observed exit, a still-live worker and ambiguous identities give 
       expect(observeQualificationWorker(metric(signature), performance.now() - 200, () => { throw Error("unreadable"); }))
         .toMatchObject({ pid, exit: "unknown", capture: "unknown" });
       expect(zombie).toHaveBeenCalledTimes(1);
+      expect(zombie).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ timeout: 1000 }));
     } finally { zombie.mockRestore(); }
-    const returnedAt = performance.now();
-    await Bun.sleep(20);
     child.kill(); await child.exited;
+    // Model a 20 ms gap after hook return independently of runner scheduling.
+    const returnedAt = performance.now() - 20;
     const late = observeQualificationWorker(metric(signature), returnedAt, () => "stored");
     expect(late).toMatchObject({ pid, exit: "exited", capture: "stored" });
-    expect(late.observedAfterHookReturnMs).toBeGreaterThanOrEqual(15);
+    expect(late.observedAfterHookReturnMs).toBeGreaterThanOrEqual(20);
     expect(late.observedAfterHookReturnMs).toBeLessThanOrEqual(200);
     const log = { kind: "qualification-worker", attempt: 1, fixture: "seeded", ...late };
     const report = qualificationLog(["private error", JSON.stringify({ ...log, capture: "/private" }),
