@@ -44,7 +44,7 @@ export function readHookProjectBinding(file: string): { value: Binding; stat: St
 // oldest binding. Use an indexed lookup before growing this bounded scan. Hits skip the publisher.
 const cachePublisher = lazyModule(() => require("./hook-project-cache.ts") as typeof import("./hook-project-cache.ts"));
 
-interface ResolverOptions { cwd: string; base: string; scope?: string; timeRemaining: () => number; maintainCache?: boolean; publishCache?: boolean; gitRead?: ProjectGitRead; assertComplete?: () => void; env?: NodeJS.ProcessEnv }
+interface ResolverOptions { cwd: string; base: string; scope?: string; timeRemaining: () => number; maintainCache?: boolean; publishCache?: boolean; onCacheSkip?: () => void; gitRead?: ProjectGitRead; assertComplete?: () => void; env?: NodeJS.ProcessEnv }
 
 /** Prepare filesystem/cache binding once; suspended native reads replay only the shared resolver. */
 function prepareHookProject(options: ResolverOptions) {
@@ -114,10 +114,9 @@ function prepareHookProject(options: ResolverOptions) {
       if (options.publishCache !== false && scope !== undefined && validity && cacheableLocal(cwd, project)) {
         checkDeadline();
         const text = JSON.stringify({ schema: SCHEMA, cwd, scope, validity, binary: binary.revision, project });
-        if (Buffer.byteLength(text) <= CACHE_BYTES && options.timeRemaining() > 5) {
-          try { cachePublisher().publish(dir, file, text, options.maintainCache === true, options.timeRemaining); }
-          catch { /* An unavailable cache cannot invalidate a resolved identity. */ }
-        }
+        if (Buffer.byteLength(text) <= CACHE_BYTES) try {
+          if (options.timeRemaining() <= 5 || cachePublisher().publish(dir, file, text, options.maintainCache === true, options.timeRemaining)) options.onCacheSkip?.();
+        } catch { /* An unavailable cache cannot invalidate a resolved identity. */ }
       }
       checkDeadline();
     },
@@ -155,7 +154,7 @@ function cacheableLocal(cwd: string, project: string): boolean {
 
 /** Replay the shared synchronous resolver only after every requested native read is known.
  * A suspended/partially resolved pass can never publish a cache entry or return a guessed key. */
-export async function resolveHookProjectAsync(options: { cwd: string; base: string; scope?: string; timeRemaining: () => number; maintainCache?: boolean; publishCache?: boolean; prefetch?: boolean; onResolved?: (receipt: HookProjectReceipt | undefined) => void }, usage: HookNativeUsage): Promise<string> {
+export async function resolveHookProjectAsync(options: { cwd: string; base: string; scope?: string; timeRemaining: () => number; maintainCache?: boolean; publishCache?: boolean; onCacheSkip?: () => void; prefetch?: boolean; onResolved?: (receipt: HookProjectReceipt | undefined) => void }, usage: HookNativeUsage): Promise<string> {
   const reads = new Map<string, ReturnType<ProjectGitRead>>();
   const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", AMEM_HOME: options.base };
   const prepared = prepareHookProject({ ...options, env });

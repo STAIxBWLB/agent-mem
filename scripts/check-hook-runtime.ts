@@ -15,7 +15,7 @@ import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { captureRowsInFixture, compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
 import { captureRows, compareCalls, deadlineVerdict, descriptorFixture, equivalenceEvents, fixturePathDelta, fixtureStopPhase, homePaths, maskVolatile, observeDeadline, reapFixtureEnv, reapProof, workersGone, type ReapProof } from "./measure-hook-aot.ts";
 import { hookFixture, workMarker } from "../test/fakes/hooks-fixture.ts";
-import { callOutcome, comparableRow, omissionDiagnostic, runArm, snapshotReadError, type Arm, type CallResult } from "./measure-hook-aot.ts";
+import { cacheSkipDiagnostic, callOutcome, comparableRow, omissionDiagnostic, runArm, snapshotReadError, type Arm, type CallResult } from "./measure-hook-aot.ts";
 
 /** Use the original #1068 input and a separate seeded store on every attempt. */
 export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResult[]> {
@@ -401,8 +401,14 @@ export function seededDifference(event: string, run: number, reference: CallResu
     verdict.equal = false;
     verdict.incomplete.push("SessionStart deadline after replacement");
   }
+  // #1232: the one repeat is spent. Equal arms can both lack the cache file, so no other exception applies.
+  const skipped = event === "SessionStart" && Boolean(reference.projectCacheSkip || candidate.projectCacheSkip);
+  if (skipped) {
+    verdict.equal = false;
+    verdict.incomplete.push("SessionStart project cache skip after replacement");
+  }
   const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
-  if ((side !== "equal" && difference({ ...verdict, run, pathDelta: fixturePathDelta(reference.home, candidate.home) }, side, reason, excepted)) ||
+  if (((skipped || side !== "equal") && difference({ ...verdict, run, pathDelta: fixturePathDelta(reference.home, candidate.home) }, side, reason, excepted && !skipped)) ||
       (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) return "seeded " + event + " " + run;
 }
 
@@ -444,7 +450,7 @@ function cleanHost(row: HostObservation, arm: SessionArm, gemini: boolean): bool
     && (arm !== "compiled" || typeof metric.rssMB === "number" && metric.rssMB > 0 && metric.rssMB < R2_RSS_CEILING_MB);
 }
 
-function deadlineOnly(row: SessionObservation, arm: SessionArm, gemini = false): "empty" | "partial" | undefined {
+function deadlineOnly(row: SessionObservation, arm: SessionArm, gemini = false): "empty" | "partial" | "cache-skip" | undefined {
   if (!Number.isFinite(row.wallMs) || row.wallMs < 0) return;
   const runtime = arm === "compiled" ? "parent" : undefined;
   if ("view" in row) {
@@ -458,7 +464,11 @@ function deadlineOnly(row: SessionObservation, arm: SessionArm, gemini = false):
   const omission = "view" in row ? (gemini ? row.beforeAgentOmission : row.metric.sessionStartOmission) : row.sessionStartOmission;
   if (!stdout) return omission === "deadline" ? "empty" : undefined;
   const event = "view" in row ? (gemini ? "BeforeAgent" : "SessionStart") : undefined;
-  return omission === undefined && partialDeadline(stdout, event) ? "partial" : undefined;
+  if (omission !== undefined) return;
+  if (partialDeadline(stdout, event)) return "partial";
+  // #1232: the brief is complete, but the hook recorded that no time was left to cache its project.
+  // BeforeAgent writes no metric, so it can never record one.
+  return !gemini && ("view" in row ? row.metric : row).projectCacheSkip === "deadline" ? "cache-skip" : undefined;
 }
 
 // Keep the original observation. Never replace a replacement.
@@ -473,9 +483,13 @@ export function sessionStartCell(cell: string, gemini = false) {
     const timing = (row: SessionObservation) => ({
       wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
     });
-    log(gemini ? "before-agent-replacement" : "session-start-replacement", { cell, arm, reason: "deadline", form,
+    const stdout = (row: SessionObservation) => "view" in row ? row.view.stdout : row.masked.stdout;
+    const outputChanged = form === "cache-skip" && stdout(next) !== stdout(first);
+    log(gemini ? "before-agent-replacement" : "session-start-replacement", { cell, arm,
+      reason: form === "cache-skip" ? "project-cache-skip" : "deadline", form, ...(outputChanged && { outputChanged }),
       original: timing(first), replacement: timing(next), counts });
-    return next;
+    // A cache skip never explains different output. The original still records its skip, so it fails.
+    return outputChanged ? first : next;
   };
 }
 
@@ -628,7 +642,7 @@ export function hostComparisonDiagnostics(candidate: HostSnapshot, reference: Ho
 
 export function hostCallDiagnostics(event: string, metric: Record<string, unknown> | undefined, wallMs: number, stdout: Uint8Array) {
   return { mode: metric ? metric.hookRuntime ?? "jit" : "no-metric", ms: metric?.wallMs, wallMs,
-    ...omissionDiagnostic(event, metric, stdout.byteLength),
+    ...omissionDiagnostic(event, metric, stdout.byteLength), ...cacheSkipDiagnostic(event, metric),
     stdoutBytes: stdout.byteLength, stopPhase: fixtureStopPhase(event, Buffer.from(stdout).toString(), metric) };
 }
 
@@ -680,7 +694,7 @@ function expectedHostStdout(name: string): string {
 
 function completeHost(row: ManagedCall, arm: SessionArm, gemini: boolean, expected: string): boolean {
   return cleanHost(row, arm, gemini) && !row.beforeAgentOmission && row.metric.sessionStartOmission === undefined &&
-    row.view.stdout === expected;
+    row.metric.projectCacheSkip === undefined && row.view.stdout === expected;
 }
 
 // #1209, Path check for part 2: a JIT deadline can precede project cache
@@ -724,7 +738,9 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
   const valid = completeHost(candidate, "compiled", gemini, expected);
   if (valid) {
     warnSlowCall("compiled host " + name, candidate.wallMs, notices);
-    if (deadlineOnly(jit, "jit", gemini) && deadlineOnly(reference, "jit", gemini)) {
+    // A JIT call that only skipped its cache printed a whole brief. It never excuses the comparison.
+    const omitted = (row: ManagedCall) => ["empty", "partial"].includes(deadlineOnly(row, "jit", gemini) ?? "");
+    if (omitted(jit) && omitted(reference)) {
       const checks = [deadlinePaths(candidate, jit), deadlinePaths(candidate, reference)];
       const pathDeltas = checks.map(check => check.delta);
       if (!checks.every(check => check.valid)) {

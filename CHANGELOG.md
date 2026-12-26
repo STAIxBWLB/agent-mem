@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- The installed hook check repeats a SessionStart call once when the hook records that too little time was left to cache its project identity. The hook reports this as `projectCacheSkip` in `metrics.jsonl`. A missing cache file without that reason, a second skip or a changed output still fails. Refs #1232.
+
 ## 0.68.2
 
 ### Added

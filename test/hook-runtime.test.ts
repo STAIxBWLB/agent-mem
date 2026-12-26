@@ -562,6 +562,33 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
     } finally { logs.mockRestore(); }
   });
 
+  test(`#1232 ${name} ${event} ${gemini ? "never excuses" : "repeats once"} a recorded project cache skip`, async () => {
+    const paths = ["hook-project", "hook-project/<hex64>.json", "roots.jsonl"];
+    const good = (arm: "compiled" | "jit") => { const row = call(arm); return { ...row, view: { ...row.view, paths } }; };
+    const skipped = (arm: "compiled" | "jit") => {
+      const row = call(arm);
+      return { ...row, view: { ...row.view, paths: ["hook-project", "roots.jsonl"] }, metric: { ...row.metric, projectCacheSkip: "deadline" } };
+    };
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      expect(await compareManagedHost(name, good("compiled"), good("jit"), noRetry, [])).toBe("compared");
+      for (const arm of ["compiled", "jit"] as const) {
+        const pair = (row: ReturnType<typeof good>) => arm === "compiled" ? [row, good("jit")] as const : [good("compiled"), row] as const;
+        if (gemini) { expect(await compareManagedHost(name, ...pair(skipped(arm)), noRetry, [])).toBe("failed"); continue; }
+        const calls: string[] = [];
+        expect(await compareManagedHost(name, ...pair(skipped(arm)), async side => { calls.push(side); return good(side); }, [])).toBe("compared");
+        expect(calls).toEqual([arm]);
+        // A second skip is a failure, never an uncompared host.
+        expect(await compareManagedHost(name, ...pair(skipped(arm)), async side => skipped(side), [])).toBe("failed");
+        const silent = skipped(arm);
+        expect(await compareManagedHost(name, ...pair({ ...silent, metric: { ...silent.metric, projectCacheSkip: undefined } }) as ReturnType<typeof pair>, noRetry, [])).toBe("failed");
+      }
+      if (!gemini) for (const [first, next] of [[skipped("jit"), call("jit", "empty")], [call("jit", "empty"), skipped("jit")]] as const)
+        expect(await compareManagedHost(name, good("compiled"), first, async () => next, [])).toBe("failed");
+      if (!gemini) expect(await compareManagedHost(name, skipped("compiled"), skipped("jit"), async side => skipped(side), [])).toBe("failed");
+    } finally { logs.mockRestore(); }
+  });
+
   test(`#1209 ${name} ${event} checks both deadline path inventories and logs only allowed compiled additions`, async () => {
     const candidate = call("compiled"), first = call("jit", "empty"), second = call("jit", "partial");
     const withPaths = (row: typeof candidate, ...paths: string[]) => ({ ...row, view: { ...row.view, paths } });
