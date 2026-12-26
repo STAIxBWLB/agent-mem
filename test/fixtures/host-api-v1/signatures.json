@@ -2380,6 +2380,11 @@
           "calls": [],
           "constructors": []
         },
+        "placementLockWaitMs": {
+          "type": "number | undefined",
+          "calls": [],
+          "constructors": []
+        },
         "policyVersion": {
           "type": "(() => string) | undefined",
           "calls": [],
@@ -10633,6 +10638,11 @@
         "calls": [],
         "constructors": [],
         "members": {
+          "placementLockWaitMs": {
+            "type": "number | undefined",
+            "calls": [],
+            "constructors": []
+          },
           "ifRecentOkWithinMs": {
             "type": "number | undefined",
             "calls": [],
@@ -10767,6 +10777,11 @@
           },
           "cause": {
             "type": "\"unavailable\" | \"bound\" | \"cancelled\" | \"unknown-outcome\" | undefined",
+            "calls": [],
+            "constructors": []
+          },
+          "lockWait": {
+            "type": "true | undefined",
             "calls": [],
             "constructors": []
           },

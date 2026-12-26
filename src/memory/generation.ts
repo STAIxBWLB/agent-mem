@@ -4,12 +4,14 @@ import { assertNoPublicPruneIntent, readPublicPruneView, waitForPublicPruneWrite
 import { createHash, randomBytes } from "node:crypto";
 import { types } from "node:util";
 import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { readerAdmissionDatabase } from "./mutation.ts";
+import { lazyModule } from "./lazy-module.ts";
 import { dirname, join } from "node:path";
 import { canonicalPath, processLiveness, processSignature, realPath } from "./platform.ts";
 import { shardDir, userShardDir } from "./shard.ts";
 import { readPublicPruneInputSetChain } from "./public-prune-input-chain.ts";
 import { PROFILE_LOCK_CONTENDED_MESSAGE, isPlacementMutation, profileLockRecoveryError, safeProfileLockMessage, type PlacementMutationSurface } from "./profile-lock-diagnostic.ts";
+
+const mutation = lazyModule(() => require("./mutation.ts") as typeof import("./mutation.ts"));
 
 export interface BoundProfile {
   kind: "shared-v1" | "generation";
@@ -205,7 +207,7 @@ export async function withProfileLock<T>(memoryDir: string, work: () => T | Prom
   for (;;) {
     if (options.signal?.aborted) throw new Error(PROFILE_LOCK_CONTENDED_MESSAGE);
     let acquired = false;
-    const fence = readerAdmissionDatabase(memoryDir);
+    const fence = mutation().readerAdmissionDatabase(memoryDir);
     let fenced = false;
     try {
       // Serialize the complete stale-owner probe/unlink/recreate sequence, then release before waiting on a live owner.

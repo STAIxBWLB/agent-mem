@@ -27,7 +27,7 @@ export function hookEagerClosure(repoRoot: string, entry = HOOK_CLOSURE_ENTRY): 
 }
 
 /** Modules that src/memory loads through lazyModule; a static import of any of them on the hook path is a regression. */
-export const LAZY_HOOK_MODULES = ["src/memory/sync-placement-active.ts", "src/memory/sync-placement-realm-effective.ts", "src/memory/search-fts.ts"];
+export const LAZY_HOOK_MODULES = ["src/memory/mutation.ts", "src/memory/sync-placement-active.ts", "src/memory/sync-placement-realm-effective.ts", "src/memory/search-fts.ts"];
 
 export type HookClosureAllow = { maxKB: number; maxModules: number; modules: string[] };
 

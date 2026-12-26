@@ -207,14 +207,14 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
   // #868: a host caller without a progress callback gets one content-free status record, created only after every
   // pre-work refusal above has passed, so `amem sync --status` shows the running holder. The transport has passive
   // refusals of its own during writer verification (a symlinked cache root), so the sink stays silent until the run
-  // leaves writer verification or ends as a busy skip; once it writes, it keeps writing (latched). A refused run
+  // leaves writer verification, waits on a lock or ends as a busy skip. Once it writes, it stays armed. A passive refusal
   // therefore leaves the home unchanged. Elapsed time counts from this reporter's creation, after the activation,
   // inventory and reservation reads above, and includes lock contention and every publication.
   if (!opts.progress) {
     try {
       const sidecar = syncProgressSidecar(home); let armed = false;
       opts.progress = new SyncProgress({ sink: snapshot => {
-        if (!armed && snapshot.phase === "writer-verification" && snapshot.skipped !== "busy" && snapshot.state !== "succeeded") return;
+        if (!armed && snapshot.phase === "writer-verification" && !snapshot.lockWait && snapshot.skipped !== "busy" && snapshot.state !== "succeeded") return;
         armed = true; sidecar(snapshot);
       } });
     } catch { /* telemetry never fails the sync */ }

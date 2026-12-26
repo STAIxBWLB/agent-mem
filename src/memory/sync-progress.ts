@@ -45,6 +45,8 @@ export interface SyncProgressSnapshot {
   /** #450: a whole-inventory run of sequential publications; counts only, never a realm name or key. */
   inventory?: SyncProgressInventory;
   cause?: SyncProgressCause;
+  /** A lock wait within the enclosing v1 phase, retained on a busy stop. */
+  lockWait?: true;
   /** Busy acquisitions use the v1 cancelled state without a cause. */
   skipped?: "busy";
   /** #426: for a failed placement sync, the fixed category of the check that refused (allowlisted, no text). */
@@ -74,6 +76,7 @@ export class SyncProgress {
   private readonly proofs = { complete: 0, fence: 0 };
   private inventoryCounts?: SyncProgressInventory; private finishDeferred = false;
   private pendingTerminal?: { state: "failed" | "cancelled"; cause?: SyncProgressCause; category?: PlacementRefusalCategory; skipped?: "busy" };
+  private waiting = false;
   private skipped?: "busy";
   constructor(options: SyncProgressOptions) {
     this.sink = options.sink; this.intervalMs = Math.max(0, options.intervalMs ?? SYNC_PROGRESS_INTERVAL_MS);
@@ -84,6 +87,7 @@ export class SyncProgress {
   snapshot(): SyncProgressSnapshot {
     const mono = this.mono();
     return { schema: SYNC_PROGRESS_SCHEMA, operationId: this.operationId, state: this.state, phase: this.current, attempt: this.entered.get(this.current) ?? 1,
+      ...(this.waiting ? { lockWait: true } : {}),
       startedUnixMs: this.started, elapsedMs: Math.round(mono - this.startedMono), phaseElapsedMs: Math.round(mono - this.phaseMono),
       ...(this.unit ? { unit: this.unit, completed: this.completed ?? 0, ...(this.total !== undefined ? { total: this.total } : {}) } : {}),
       ...(this.outcome ? { counts: { ...this.outcome } } : {}), proofs: { ...this.proofs },
@@ -94,10 +98,15 @@ export class SyncProgress {
     if (!force && mono - this.emitted < this.intervalMs) return; this.emitted = mono;
     try { this.sink(this.snapshot()); } catch { this.sink = undefined; }
   }
+  /** Waiting is visible immediately but does not advance work or restart the enclosing phase. */
+  lockWait(waiting: boolean): void {
+    if (this.state !== "running" || this.waiting === waiting) return;
+    this.waiting = waiting; this.aliveAt = this.now(); this.emit(true);
+  }
   /** A phase change is always reported at once, before its long work begins. */
   phase(phase: SyncProgressPhase, unit?: SyncProgressUnit, total?: number): void {
     if (this.state !== "running") return;
-    this.current = phase; this.entered.set(phase, (this.entered.get(phase) ?? 0) + 1);
+    this.waiting = false; this.current = phase; this.entered.set(phase, (this.entered.get(phase) ?? 0) + 1);
     this.unit = unit; this.completed = unit ? 0 : undefined; this.total = unit && total !== undefined && Number.isSafeInteger(total) && total >= 0 ? total : undefined;
     this.phaseMono = this.mono(); this.work = this.aliveAt = this.now(); this.emit(true);
   }
@@ -146,7 +155,7 @@ export class SyncProgress {
 const seconds = (ms: number) => `${Math.max(0, Math.round(ms / 1000))}s`;
 /** One human line; unknown totals stay unknown and no percentage or ETA is printed. */
 export function renderSyncProgress(snapshot: SyncProgressSnapshot, now = Date.now()): string {
-  const phase = snapshot.phase.replaceAll("-", " "), units = snapshot.unit ? `: ${snapshot.completed ?? 0}${snapshot.total !== undefined ? `/${snapshot.total}` : ""} ${snapshot.unit}` : "";
+  const phase = snapshot.lockWait ? "lock wait" : snapshot.phase.replaceAll("-", " "), units = snapshot.unit ? `: ${snapshot.completed ?? 0}${snapshot.total !== undefined ? `/${snapshot.total}` : ""} ${snapshot.unit}` : "";
   const counts = snapshot.counts ? `; permitted ${snapshot.counts.permitted}, local ${snapshot.counts.local}, declined ${snapshot.counts.declined}, held ${snapshot.counts.held}` : "";
   const attempt = snapshot.attempt > 1 ? `; attempt ${snapshot.attempt}` : "";
   const realmText = snapshot.inventory?.outcomes?.length ? `; realms ${snapshot.inventory.outcomes.map(item => `${item.realm}=${item.outcome}`).join(" ")}${snapshot.inventory.truncated ? " ..." : ""}` : "";
@@ -185,6 +194,7 @@ function validate(value: unknown, operationId: string): { snapshot: SyncStatusSn
     || ![v.attempt, v.startedUnixMs, v.elapsedMs, v.phaseElapsedMs, v.lastWorkProgressUnixMs, v.lastAliveUnixMs].every(count)
     || !proofs || !count(proofs.complete) || !count(proofs.fence) || !owner || !count(owner.pid) || owner.signature !== undefined && (typeof owner.signature !== "string" || owner.signature.length > 256)
     || v.unit !== undefined && (!(UNITS as readonly unknown[]).includes(v.unit) || !count(v.completed)) || v.total !== undefined && !count(v.total)
+    || v.lockWait !== undefined && v.lockWait !== true
     || v.skipped !== undefined && (v.skipped !== "busy" || v.state !== "cancelled" || v.cause !== undefined || v.category !== undefined)
     || v.cause !== undefined && !(CAUSES as readonly unknown[]).includes(v.cause)
     || v.category !== undefined && !(PLACEMENT_REFUSAL_CATEGORIES as readonly unknown[]).includes(v.category)
@@ -195,6 +205,7 @@ function validate(value: unknown, operationId: string): { snapshot: SyncStatusSn
       || inventory.outcomes !== undefined && (!Array.isArray(inventory.outcomes) || inventory.outcomes.length > MAX_REALM_OUTCOMES
         || inventory.outcomes.some((item: unknown) => !item || typeof item !== "object" || !realmLabel((item as { realm?: unknown }).realm) || !(SYNC_REALM_OUTCOMES as readonly unknown[]).includes((item as { outcome?: unknown }).outcome))))) return undefined;
   const snapshot: SyncStatusSnapshot = { schema: SYNC_PROGRESS_SCHEMA, operationId, state: v.state as SyncProgressState, phase: v.phase as SyncProgressPhase, attempt: v.attempt as number,
+    ...(v.lockWait ? { lockWait: true } : {}),
     startedUnixMs: v.startedUnixMs as number, elapsedMs: v.elapsedMs as number, phaseElapsedMs: v.phaseElapsedMs as number,
     ...(v.unit !== undefined ? { unit: v.unit as SyncProgressUnit, completed: v.completed as number, ...(v.total !== undefined ? { total: v.total as number } : {}) } : {}),
     ...(counts ? { counts: { permitted: counts.permitted as number, local: counts.local as number, declined: counts.declined as number, held: counts.held as number } } : {}),
