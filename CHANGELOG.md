@@ -2,6 +2,22 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## 0.68.2
+
+### Added
+
+- `amem_search` accepts `exactVersion: true` for a full three-part release such as `0.68.1`. A literal match ranks ahead of version fragments, longer versions and prereleases. The option is off by default and the default ranking is unchanged. Refs #1225.
+
+### Fixed
+
+- A Codex session that just ended now comes first in the ingest pass that its `SessionEnd` hook starts, so its Record can reach the next session's startup brief even when many older transcripts wait. The hook takes the session from the JSON on stdin, and other calls use `CODEX_THREAD_ID`. `amem ingest codex` therefore reads stdin when it is a pipe. Add `</dev/null` when you call it inside a `while read` loop. Refs #1224.
+- Codex, Kimi, Pi and Qwen ingest now prepares the startup brief cache itself when a Record or summary changed or the cache is missing. If that fails, the receipt reports `brief_unavailable`, the captured rows stay stored and the next ingest tries again. Refs #1224.
+- The startup brief reserves room for the newest whole Record before an older session's recap. Refs #1224.
+- Codex and Kimi ingest writes its cursor less often across rows that it does not capture. An interrupted pass can read up to 63 of those rows again. Refs #1224.
+- `amem_timeline` keeps the requested `id` in the result when curated notes would otherwise fill the limit. Refs #1225.
+- `amem_search` with `since` skips capture rows older than the range when a time-index lookup can bound them. In a synthetic home with 10,500 matches, a 24-hour search read 3 capture pages instead of 43. Its median time fell from 10.35 to 7.20 ms. A search without `since` still reads all retained history and was slower in the same measurement, 719.60 ms against 646.75 ms. Refs #1225.
+- Reading a sealed sync profile no longer fails while another process publishes to the same journal or appends to it. Continuous appends still stop the read after three attempts, and a missing, replaced or foreign file still refuses. Refs #1223.
+
 ## 0.68.1
 
 ### Fixed
