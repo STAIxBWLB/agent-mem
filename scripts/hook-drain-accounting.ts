@@ -79,7 +79,8 @@ export function readWorkloadDatabase(captureDir:string):CaptureEvidenceRow[] {
   } catch {return fail();}finally{db?.close();closeSync(fd);}
 }
 interface InspectionOptions { invocation?:(row:WorkloadRow)=>number;expected:number;workload:ReadonlyMap<number,WorkloadRow>;baselineRows:number;database:readonly CaptureEvidenceRow[];base:string;captureDir:string;cwd:string;project:string;scope:string;countedRetirements:number }
-type PendingRecord = { id: number; at: string; location: "active" | "reserve" | "claimed" | "capture" };
+type HookLocation = "active" | "reserve" | "claimed";
+type PendingRecord = { id: number; at: string; location: HookLocation | "capture"; handoffFrom?: HookLocation };
 export type WorkloadInspection = DrainAccounting & { pendingRecords: PendingRecord[] };
 export function inspectWorkloadAccounting(options:InspectionOptions):WorkloadInspection {
   try {return inspect(options);}catch {return fail();}
@@ -124,7 +125,7 @@ function inspect(options:InspectionOptions):WorkloadInspection {
       if(row.cwd!==options.cwd||hash(row.cwd)!==match![2]||row.scope!==scope||row.scope!==match![3]||row.nonce!==match![4])fail();
       const id=identify(row.capture),body=captureBody({...row.capture,project:options.project});
       candidates.push({id,at:body.at,location:name.includes(".draining-")?"claimed":dir.endsWith(".capacity")?"reserve":"active",key:`hook:${dir}:${match![1]}`,claim:name.includes(".draining-"),
-        fingerprint:hash(JSON.stringify(body)),receipt:hash(JSON.stringify({...body,nonce:hash(decoded.bytes)}))});if(++lines>2000)fail();
+        fingerprint:hash(JSON.stringify(body)),receipt:hash(JSON.stringify({...body,nonce:hooks.hookAppendOptions(decoded).receipt}))});if(++lines>2000)fail();
     }finally{closeSync(file.fd);}
   }
   const captureFiles=inventory(join(options.captureDir,"spool")).filter(name=>name!==".writing");
@@ -159,14 +160,34 @@ function inspect(options:InspectionOptions):WorkloadInspection {
   let pendingAliases=0,identityConflicts=0;
   const publications=new Map<string,typeof candidates>();
   for(const candidate of candidates){const group=publications.get(candidate.key)??[];group.push(candidate);publications.set(candidate.key,group);}
-  for(const group of publications.values()){
-    const first=group[0]!;
-    const alias=group.length===2&&group[0]!.claim!==group[1]!.claim&&group.every(row=>row.id===first.id&&row.fingerprint===first.fingerprint&&row.receipt===first.receipt);
-    const logical=group.length===1||alias?[first]:group;
-    if(alias)pendingAliases++;
-    for(const row of logical){(row.location==="capture"?capturePending:hookPending).push(row.id);pendingRecords.push({id:row.id,at:row.at,location:row.location});
-      const db=dbIdentities.get(row.id);
-      if(db?.length===1&&(db[0]!.fingerprint!==row.fingerprint||db[0]!.receipt!==row.receipt))identityConflicts++;
+  type Candidate = typeof candidates[number];
+  const sameCapture = (a: Candidate, b: Candidate) =>
+    a.id === b.id && a.fingerprint === b.fingerprint && a.receipt === b.receipt;
+  const bySlot = new Map<number, Candidate[]>();
+  for (const group of publications.values()) {
+    const first = group[0]!;
+    const alias = group.length === 2 && first.claim !== group[1]!.claim && sameCapture(first, group[1]!);
+    if (alias) pendingAliases++;
+    for (const row of alias ? [first] : group) {
+      const slot = bySlot.get(row.id) ?? [];
+      slot.push(row);
+      bySlot.set(row.id, slot);
+    }
+  }
+  for (const slot of bySlot.values()) {
+    // A worker can stop after publishing a capture segment but before retiring
+    // its hook claim. The hook predicts the exact segment line receipt above.
+    // Fold only a one-to-one match. Extra copies and conflicts stay visible.
+    const hook = slot.find(row => row.location !== "capture");
+    const segment = slot.find(row => row.location === "capture");
+    const handoff = slot.length === 2 && hook && segment && sameCapture(hook, segment);
+    if (handoff) pendingAliases++;
+    for (const row of handoff ? [segment] : slot) {
+      (row.location === "capture" ? capturePending : hookPending).push(row.id);
+      pendingRecords.push({ id: row.id, at: row.at, location: row.location,
+        ...(handoff && hook.location !== "capture" ? { handoffFrom: hook.location } : {}) });
+      const db = dbIdentities.get(row.id);
+      if (db?.length === 1 && (db[0]!.fingerprint !== row.fingerprint || db[0]!.receipt !== row.receipt)) identityConflicts++;
     }
   }
   const proof=accountWorkload(options.expected,database,hookPending,capturePending,options.countedRetirements);

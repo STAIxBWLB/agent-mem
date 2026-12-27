@@ -693,7 +693,8 @@ export function deadlineInventory(f: Fixture, event: string, calls: number) {
   const inventory = recoveryInventory(database, event, spool.complete);
   const followups = expected.slice(5).map(item => database.filter(row => row.event === item.event && row.excerpt === item.excerpt).length);
   const missingSlots = proof.missingInvocations.map(id => id < 5 ? `backlog-${id - 1}` : id === 5 ? event : `follow-up-${id - 5}`);
-  const publication = proof.pendingRecords.find(row => row.id === 5)?.location ?? (inventory.stopRows ? "saved" : "absent");
+  const stop = proof.pendingRecords.find(row => row.id === 5);
+  const publication = stop?.handoffFrom ?? stop?.location ?? (inventory.stopRows ? "saved" : "absent");
   return { seedRows, rows: database.length, inventory, followups, pending, segments, saved: proof.databaseRows, missingSlots, publication,
     acknowledged: proof.acknowledgedPendingRows, missing: proof.unaccountedItems, duplicates: proof.duplicateItems,
     complete: proof.accountingComplete && spool.complete, capturePending: proof.capturePendingRows,
