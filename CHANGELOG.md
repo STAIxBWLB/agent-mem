@@ -4,9 +4,38 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.69.0
+
 ### Added
 
 - Hosts can use `profileRevision` to detect changes to a memory profile. Profile reads and shard opens reuse a verified placement checkpoint while its evidence stays unchanged. Refs #1220.
+- `amem ingest codex --json` divides `skipped` into `foreign`, `alreadyStored`, `nonCapturable` and `other` under `skipReasons`. `amem doctor` estimates the unread bytes left in this project's Codex transcripts. Refs #1239.
+- `amem sync` progress and status show `lock wait` while a placement sync waits for local memory locks. Library callers can shorten the wait with `placementLockWaitMs`. Refs #1222.
+
+### Changed
+
+- Local memory stays writable while a placement sync fetches from the remote or waits for a push. Capturing the snapshot, planning up to the push and importing the result still take the local locks. Notes saved during a push wait for a later sync. Refs #1229, #1222.
+- A placement sync that only meets lock contention retries for up to 3 seconds per publication before it reports `skipped (busy)`. If it cannot confirm a push, it reports `unknown` and the next sync checks the remote before pushing anything again. Refs #1222.
+- Codex ingest returns to the current session's transcript sooner. It alternates with older transcripts, and without a session hint it looks for unfinished transcripts of this project first. Refs #1239.
+
+### Fixed
+
+- A placement sync with nothing to import no longer clears the curated startup brief. Refs #1229.
+- Expired Records are removed even when the oldest rows of a capture database are waiting to be archived. Refs #1206.
+- `amem capture compact` names the project whose `rows_tool_at` index has an unexpected definition. JSON returns `reason: "tool_index_mismatch"` with `project` and `message`. amem does not repair the index. See [Prune and compact local capture](docs/cli.md#prune-and-compact-local-capture) for the manual steps. Refs #1205.
+- When `amem purge --resume` finds leftover brief files from an interrupted 0.67.0 purge, each refusal lists at most 64 of them. Remove the listed files and run it again until it finishes. Refs #1211.
+- Hook metrics record `drainStopReason: "deadline"` when a hook stops or skips stored captures because its time ran out. The installed hook check uses this to tell captures that are still pending from missing ones. Refs #1146.
+
+### Compatibility with N-1 (0.68.3)
+
+- **Runtime and setup.** The npm package still requires Bun 1.5.0 or later. Runtime dependencies are unchanged. Upgrade paired npm and executable installs together.
+- **Storage and capture.** Both versions can share a memory home. No index version, table or format floor changes. In isolated tests the two versions took turns on one home, reading and writing notes, hook captures, Codex ingest cursors, GC and capture compaction. Each could confirm a compaction the other had previewed. While 0.68.3 is running a placement sync, it still holds the local locks during remote work.
+- **Sync.** Both versions published to one placement remote in turn, without duplicate publications. Version 0.68.3 reads a progress record that carries `lockWait` and ignores the field.
+- **Purge.** The existing rule still applies: `amem purge <id> --confirm` needs format floors at the running version or later. A home at floor 0.68.3 must be raised to 0.69.0 before 0.69.0 can confirm a purge, and 0.68.3 then refuses that home. Version 0.69.0 finished or discarded purges that 0.68.3 left interrupted at 60 successive points.
+- **Settings.** No keys are added or removed.
+- **CLI and JSON.** New optional fields are `skipReasons` in the Codex ingest receipt, `capture.clis.codex.backlog` in doctor, and `project` and `message` in a compaction refusal. A mismatched tool index now reports `tool_index_mismatch` where 0.68.3 reports `unavailable`.
+- **MCP, hooks and plugin.** Existing tool names and hook entry points remain available. Version 0.68.3 reads metric rows that carry `drainStopReason`.
+- **Host API.** `HOST_API_VERSION` stays at 1. The root adds `profileRevision` and removes nothing. The `./platform` exports are unchanged. The dependency ranges in agent-hub 0.72.0, vault-mem 0.26.4 and agent-review 0.37.3 accept 0.69.0, and their imports loaded in isolation. Each uses `@staix/cli-output` 0.1.6.
 
 ## 0.68.3
 
