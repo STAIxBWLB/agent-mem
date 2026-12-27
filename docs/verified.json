@@ -30,7 +30,7 @@
       ]
     },
     "docs/purge.md": {
-      "verifiedAgainst": "0f93d30d8c46d0f5f713354aef9b4ae1274aaf62",
+      "verifiedAgainst": "5734af3a6dc84f95f94e726d14a52a4b28e2a680",
       "paths": [
         "src/memory/forget-nearby.ts",
         "src/memory/commands.ts",

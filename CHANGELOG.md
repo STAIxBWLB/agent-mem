@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Fixed
+
+- Sync-run checkpoints refuse a changed writer pin and report `pins` when a locally admitted install outside the sealed inventory disappears. Busy skips no longer evict the latest writer or size-bound refusal from `amem sync --status` and `amem doctor`. Refs #1217.
+
 ## 0.69.0
 
 ### Added

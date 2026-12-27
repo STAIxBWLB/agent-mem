@@ -1307,6 +1307,28 @@ test("#916: a recent writer refusal behind eight busy skips stays reported; a ne
   expect((await doctor(r)).sections.cadence.sync.writerRefusal).toBeUndefined();
 }, 60_000);
 
+for (const kind of ["bound", "writer"] as const) test(`#1217: doctor keeps a ${kind} refusal through nine later busy skips`, async () => {
+  const r = rig(); r.note("a note so the home exists");
+  const { SyncProgress, syncProgressSidecar, syncStatusSnapshot, SYNC_PROGRESS_DIR } = await import("../src/memory/sync-progress.ts");
+  const refusal = { causeClass: "changed", rootCategory: "setup receipt" } as const;
+  let time = Date.now() - 60_000;
+  const now = () => time, run = () => {
+    time += 1000;
+    const sink = syncProgressSidecar(r.memory, { pid: process.pid });
+    return new SyncProgress({ now, mono: now, sink: snapshot => sink(syncStatusSnapshot(snapshot, kind === "writer" ? refusal : undefined)) });
+  };
+  const failed = run();
+  if (kind === "bound") failed.finish("failed", "bound", "size-bound");
+  else failed.finish("failed", "unavailable", "writer-pin");
+  // Avoid ties on filesystems where the nine skips fit in one mtime tick.
+  fs.utimesSync(join(r.memory, SYNC_PROGRESS_DIR, `${failed.operationId}.json`), new Date(time), new Date(time));
+  for (let i = 0; i < 9; i++) run().skipBusy();
+  const field = kind === "bound" ? "boundRefusal" : "writerRefusal";
+  expect((await doctor(r)).sections.cadence.sync[field]).toEqual(kind === "bound" ? { cause: "bound", category: "size-bound" } : refusal);
+  run().finish("cancelled", "cancelled");
+  expect((await doctor(r)).sections.cadence.sync[field]).toBeUndefined();
+}, 60_000);
+
 test("#1215 AC5: a sync stopped at a size bound is an attention with its cause and category until a newer success", async () => {
   const r = rig(); r.note("a note so the home exists");
   const { SyncProgress, syncProgressSidecar } = await import("../src/memory/sync-progress.ts");

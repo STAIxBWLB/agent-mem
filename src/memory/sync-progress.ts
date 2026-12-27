@@ -221,24 +221,57 @@ function load(dir: string, name: string): { snapshot: SyncStatusSnapshot; owner:
   try { const bytes = readBounded(join(dir, name)); return bytes ? validate(JSON.parse(bytes.toString("utf8")), name.slice(0, 16)) : undefined; } catch { return undefined; }
 }
 
+function observationOrder(a: SyncStatusSnapshot, b: SyncStatusSnapshot): number {
+  return b.lastAliveUnixMs - a.lastAliveUnixMs || Number(!!a.skipped) - Number(!!b.skipped)
+    || b.startedUnixMs - a.startedUnixMs || a.operationId.localeCompare(b.operationId);
+}
+
+/** #1217: completed rows are in observation order. Only the latest real outcome can reserve a slot. */
+export function latestSyncRefusal(operations: readonly SyncStatusSnapshot[], now: number) {
+  const latest = operations.find(op => op.state !== "running" && op.state !== "interrupted" && !op.skipped && op.lastAliveUnixMs <= now);
+  if (latest?.state !== "failed") return;
+  const { operationId, lastAliveUnixMs, writerRefusal, cause, category } = latest;
+  const boundRefusal = cause === "bound" && category === "size-bound" ? { cause, category } : undefined;
+  if (writerRefusal || boundRefusal) return { operationId, lastAliveUnixMs, writerRefusal, boundRefusal };
+}
+
+function trimStatus<T extends SyncStatusSnapshot>(ordered: T[], limit: number, now: number): void {
+  if (ordered.length <= limit) return;
+  const reserved = latestSyncRefusal(ordered, now);
+  const overflow = ordered.splice(limit);
+  const retained = reserved && overflow.find(op => op.operationId === reserved.operationId);
+  if (retained) ordered[limit - 1] = retained;
+}
+
+function pruneStatus(dir: string, operationId: string): void {
+  const existing = names(dir).filter(name => name !== `${operationId}.json`);
+  if (existing.length < MAX_OPERATIONS) return;
+  const rows = existing.map(name => ({ name, record: load(dir, name) }));
+  const snapshots = rows.flatMap(({ record }) => record ? [record.snapshot] : []).sort(observationOrder);
+  trimStatus(snapshots, MAX_OPERATIONS - 1, Date.now());
+  const keep = new Set(snapshots.map(op => `${op.operationId}.json`));
+  for (const { name, record } of rows) {
+    if (keep.has(name)) continue;
+    if (!record && keep.size < MAX_OPERATIONS - 1) { keep.add(name); continue; }
+    if (record?.snapshot.state === "running" && processLiveness(record.owner.pid, record.owner.signature) !== "gone") continue;
+    rmSync(join(dir, name), { force: true });
+  }
+}
+
 /**
  * Telemetry sidecar under `<home>/sync-status/<operationId>.json`: outside every source, journal and proof namespace,
- * one file per operation, replaced atomically at most once per reporting interval. It keeps the newest 8 operations;
- * a running operation whose owner is alive is never pruned. Any failure throws into the reporter, which drops the sink.
+ * one file per operation, replaced atomically on each emitted snapshot. The eight slots include any current refusal.
+ * Running records with live or unknown owners are never pruned. Any failure throws into the reporter, which drops the sink.
  */
 export function syncProgressSidecar(home: string, owner: Owner = { pid: process.pid, ...(processSignature(process.pid) ? { signature: processSignature(process.pid)! } : {}) }): SyncProgressSink {
-  const dir = join(home, SYNC_PROGRESS_DIR); let ready = false;
+  const dir = join(home, SYNC_PROGRESS_DIR); let readyFor: string | undefined;
   return snapshot => {
     const body = JSON.stringify({ ...snapshot, owner }) + "\n";
     if (Buffer.byteLength(body) > MAX_BYTES) throw new Error("sync status exceeds its byte bound");
-    if (!ready) {
+    if (readyFor !== snapshot.operationId) {
       mkdirSync(dir, { mode: 0o700, recursive: true }); if (!privateDirectory(dir)) throw new Error("sync status directory unavailable");
-      const kept = names(dir).filter(name => name !== `${snapshot.operationId}.json`).map(name => ({ name, mtimeMs: lstatSync(join(dir, name), { throwIfNoEntry: false })?.mtimeMs ?? 0 })).sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (const { name } of kept.slice(MAX_OPERATIONS - 1)) {
-        const old = load(dir, name);
-        if (!old || old.snapshot.state !== "running" || processLiveness(old.owner.pid, old.owner.signature) === "gone") rmSync(join(dir, name), { force: true });
-      }
-      ready = true;
+      pruneStatus(dir, snapshot.operationId);
+      readyFor = snapshot.operationId;
     }
     const file = join(dir, `${snapshot.operationId}.json`), temporary = join(dir, `.${snapshot.operationId}.tmp`);
     rmSync(temporary, { force: true }); writeFileSync(temporary, body, { mode: 0o600, flag: "wx" }); renameSync(temporary, file);
@@ -262,10 +295,11 @@ export function readSyncStatus(home: string, now = Date.now(), liveness: (pid: n
   }
   // #868/#916: running operations (live or unknown owner) first; then the most recent last observation (a terminal record's completion, an
   // interrupted owner's last sign of life); on a tie a real outcome before a busy skip; then newer start and operation id for stable reads.
-  const live = (op: SyncOperationStatus) => op.state === "running" ? 0 : 1, skip = (op: SyncOperationStatus) => op.skipped === "busy" ? 1 : 0;
-  report.operations.sort((a, b) => live(a) - live(b) || (live(a) ? b.lastAliveUnixMs - a.lastAliveUnixMs || skip(a) - skip(b) : 0)
-    || b.startedUnixMs - a.startedUnixMs || a.operationId.localeCompare(b.operationId));
-  report.operations.splice(MAX_OPERATIONS); return report;
+  const live = (op: SyncOperationStatus) => op.state === "running" ? 0 : 1;
+  report.operations.sort((a, b) => live(a) - live(b) || (live(a) ? observationOrder(a, b)
+    : b.startedUnixMs - a.startedUnixMs || a.operationId.localeCompare(b.operationId)));
+  trimStatus(report.operations, MAX_OPERATIONS, now);
+  return report;
 }
 export function renderSyncStatus(report: SyncStatusReport, now = Date.now()): string {
   if (!report.operations.length) return `no placement sync operation recorded${report.malformed ? ` (${report.malformed} unreadable status file${report.malformed === 1 ? "" : "s"} ignored)` : ""}`;

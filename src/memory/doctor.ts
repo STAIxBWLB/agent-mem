@@ -35,7 +35,7 @@ import { aliasedKeys, shardDir, shardKeyHash } from "./shard.ts";
 import { curatedCount, projectTransition, transitionKey, transitionNotice } from "./roots.ts";
 import type { MemoryStore, NoteEntry, View } from "./store.ts";
 import { nextSyncAt, readSyncState, remoteConfigured, syncDue, syncFailingRepeatedly, usableState } from "./sync-cadence.ts";
-import { readSyncStatus } from "./sync-progress.ts";
+import { latestSyncRefusal, readSyncStatus } from "./sync-progress.ts";
 import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
 import { readHookProjectCacheStatus } from "../hook-project-cache.ts";
@@ -695,13 +695,9 @@ function cadenceSection(setting: SettingReader, options: DoctorOptions): Section
   const ingest: Record<string, string> = {};
   for (const cli of CLIS) ingest[cli] = receiptPhase(options.home, cli) === "applied" && cli !== "opencode" && cli !== "agy" ? (cli === "claude" ? "hooks" : "session end") : "manual";
   const remote = remoteConfigured(options.home), state = usableState(readSyncState(options.home, setting), options.now), next = nextSyncAt(state, setting);
-  const latest = readSyncStatus(options.home, options.now).operations
-    .filter(op => op.state !== "running" && op.state !== "interrupted" && op.skipped === undefined && op.lastAliveUnixMs <= options.now)
-    .sort((a, b) => b.lastAliveUnixMs - a.lastAliveUnixMs)[0];
+  const latest = latestSyncRefusal(readSyncStatus(options.home, options.now).operations, options.now);
   const lastOk = state.lastOkAt === null ? -Infinity : Date.parse(state.lastOkAt);
-  const failed = latest?.state === "failed" && latest.lastAliveUnixMs > lastOk ? latest : undefined, writerRefusal = failed?.writerRefusal;
-  // #1215: a bound is a local refusal, so the cadence state never counts it; without this a home that stopped publishing reads ok until it is stale.
-  const boundRefusal = failed?.cause === "bound" && failed.category === "size-bound" ? { cause: failed.cause, category: failed.category } : undefined;
+  const { writerRefusal, boundRefusal } = latest && latest.lastAliveUnixMs > lastOk ? latest : {};
   const command = options.syncCommand ?? "amem sync --if-due";
   const failing = syncFailingRepeatedly(state, setting);
   const stale = remote && (state.lastOkAt === null || options.now - Date.parse(state.lastOkAt) > setting("doctor.sync_stale_ms", SYNC_STALE_MS) || failing);
