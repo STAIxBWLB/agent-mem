@@ -29,7 +29,7 @@ function busySchema(f: Fixture, dir: string, partial: boolean) {
   } catch (error) { db.close(); throw error; }
 }
 
-async function runCaptureWorker(f: Fixture, command: string[], current: string, count: number) {
+async function runCaptureWorker(f: Fixture, command: string[], current: string, count: number, stopReason?: "failed") {
   const { cwd, base } = f;
   let identity: HookProjectReceipt | undefined;
   const project = await resolveHookProjectAsync({ cwd, base, scope: hookCaptureScope(cwd, base),
@@ -51,7 +51,10 @@ async function runCaptureWorker(f: Fixture, command: string[], current: string, 
   const frames = child.stdout.toString().trim().split("\n").map(line => JSON.parse(line));
   expect(frames.at(-1)?.rss?.[0]).toBe(3);
   expect(frames.find(frame => frame.complete)).toMatchObject({ complete: true, valid: true, captured: true });
-  expect(frames.filter(frame => frame.drain).at(-1)?.drain.drained).toBe(count);
+  // A spooled append acknowledges the capture before reporting the storage failure.
+  expect(frames.findLast(frame => frame.drain?.drained !== undefined)?.drain.drained).toBe(count);
+  expect(frames.filter(frame => frame.drain?.stopReason !== undefined).map(frame => frame.drain.stopReason))
+    .toEqual(stopReason ? [stopReason] : []);
 }
 
 async function checkHandoff(command: string[], partial: boolean, later: boolean) {
@@ -89,7 +92,7 @@ async function checkHandoff(command: string[], partial: boolean, later: boolean)
     expect(hookFiles()).toBe(2);
     const lock = busySchema(f, dir, partial);
     try {
-      await runCaptureWorker(f, command, second.name, 2);
+      await runCaptureWorker(f, command, second.name, 2, "failed");
       expect(hookFiles()).toBe(0);
       expect(lock.query("SELECT name FROM sqlite_schema WHERE name = ?").get(partial ? "rows_spool" : "rows")).toBeNull();
     } finally { lock.close(); }
