@@ -305,8 +305,9 @@ test("an import reads its settings before it opens the source database", async (
 });
 
 test("#1249: SessionStart and Stop accept captures with refused home settings and replay preserves old rows", async () => {
-  const f = hookFixture();
+  const f = hookFixture(), home = process.env.HOME;
   try {
+    process.env.HOME = f.env.HOME; // The capture scope binds HOME: the replay below must match the hooks' own.
     mkdirSync(f.base);
     const file = join(f.base, "settings.json"), options = { base: f.base, cwd: f.cwd, project: f.project };
     writeFileSync(file, JSON.stringify({ "capture.tool_retention_days": 30 }));
@@ -321,10 +322,11 @@ test("#1249: SessionStart and Stop accept captures with refused home settings an
     const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
     try {
       await drainHookCaptures(options, (input, receipt) => store.append(input, { receipt }));
-      store.drain();
+      // One drain stops at its 25 ms budget, so a slow runner may need another call.
+      for (let call = 0; call < 20 && store.rows().length < 3; call++) store.drain();
       expect(store.rows().map(r => r.excerpt).sort()).toEqual(["new start", "new stop", "old tool"]);
     } finally { store.close(); }
-  } finally { f.close(); }
+  } finally { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; f.close(); }
 }, 10_000);
 
 test("the SessionStart output stays within hook.context_bytes, and an invalid file keeps the hook working", async () => {

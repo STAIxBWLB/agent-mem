@@ -734,13 +734,19 @@ export function boundedSnapshot(f: Fixture, event: string, calls: number, timeou
 /** A last replay proves durability, never the ability of the next installed hook to drain under load.
  * Run it in a child so the bound also covers synchronous store operations. */
 function libraryReplay(f: Fixture, timeout: number) {
-  const code = `import {drainHookCaptures} from ${JSON.stringify(join(import.meta.dir, "../src/hook-spool.ts"))};
+  const code = `import {existsSync,readdirSync} from "node:fs";
+    import {join} from "node:path";
+    import {drainHookCaptures} from ${JSON.stringify(join(import.meta.dir, "../src/hook-spool.ts"))};
     import {CaptureStore} from ${JSON.stringify(join(import.meta.dir, "../src/memory/capture.ts"))};
     const {base,project,cwd}=await Bun.stdin.json();
     const store=new CaptureStore({memoryDir:base,project,cwd,busyTimeoutMs:0});
     try {
       const drained=await drainHookCaptures({base,project,cwd}, (input,receipt,options)=>store.append(input,options));
-      if(drained.blocked || store.drain().skipped) throw Error("incomplete replay");
+      const spool=join(store.dir,"spool"), waiting=()=>existsSync(spool) && readdirSync(spool).some(name=>name!==".writing");
+      if(drained.blocked) throw Error("incomplete replay");
+      // One drain stops at its time budget with segments left, so a slow runner needs more passes.
+      for(let pass=0; waiting() && pass<100; pass++) if(store.drain().skipped) throw Error("incomplete replay");
+      if(waiting()) throw Error("incomplete replay");
     } finally {store.close();}`;
   const result = Bun.spawnSync([process.execPath, "--smol", "-e", code], { cwd: f.cwd,
     env: { ...f.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, timeout, stdout: "pipe", stderr: "pipe",
