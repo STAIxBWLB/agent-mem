@@ -5,7 +5,7 @@ import { drainHookCaptures, readHookSpoolStatus, stageHookCapture } from "../src
 import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
 import { compareManagedHost, attributeComparison, hostCallDiagnostics, hostComparisonDiagnostics, installedVerdict, qualificationLog, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, setupFailureDetail, speedWarnings } from "../scripts/check-hook-runtime.ts";
 import { boundedSnapshot, comparableMetric, deadlineInventory, recoverDeadline, captureRows, comparableRow, compareCalls, descriptorFixture, fixturePathDelta, fixtureStopPhase, homePaths, hookProgress, reapProof, runArm, snapshotReadError, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
@@ -817,48 +817,55 @@ test("#1146 the remaining time bounds even a blocked initial inventory read", as
   } finally { f.close(); }
 });
 
-// Interrupt the real drain between publishing a durable segment and
-// retiring the owned hook claim. All five slots have reached the second spool.
-async function interruptStopHandoff(f: Awaited<ReturnType<typeof deadlineFixture>>) {
+// Keep SQLite contended across attempts. Interrupt after publishing the Stop
+// segment, before retiring the claim, so the real drainer can reclaim it.
+async function interruptStopHandoff(f: Awaited<ReturnType<typeof deadlineFixture>>, copies = 1, keepClaim = true) {
   const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, busyTimeoutMs: 0 });
   const lock = new Database(join(store.dir, "capture.db"));
   const home = process.env.HOME;
   try {
     process.env.HOME = f.env.HOME;
     lock.run("BEGIN IMMEDIATE");
-    const result = await drainHookCaptures({ ...f.options, project: f.project }, (input, _receipt, options) => {
-      const ack = store.append(input, options);
-      if (input.event === "Stop" && "spooled" in ack) throw Error("fixture interruption");
-      return ack;
-    });
-    expect(result.blocked).toBe(1);
-    expect(result.captured).toHaveLength(4);
-    expect(readdirSync(join(f.base, "hook-spool")).some(name => name.startsWith(f.stop.name + ".draining-"))).toBeTrue();
+    for (let attempt = 1; attempt <= copies; attempt++) {
+      const interrupt = attempt < copies || keepClaim;
+      const result = await drainHookCaptures({ ...f.options, project: f.project }, (input, _receipt, options) => {
+        const ack = store.append(input, options);
+        if (interrupt && input.event === "Stop" && "spooled" in ack) throw Error("fixture interruption");
+        return ack;
+      });
+      expect(result.blocked).toBe(Number(interrupt));
+      expect(readdirSync(join(f.base, "hook-spool")).some(name => name.startsWith(f.stop.name + ".draining-"))).toBe(interrupt);
+    }
   } finally {
     if (home === undefined) delete process.env.HOME; else process.env.HOME = home;
     lock.close();
     store.close();
   }
   const spool = join(store.dir, "spool");
-  const stop = readdirSync(spool).find(name => name.startsWith("spool-") &&
+  const stops = readdirSync(spool).filter(name => name.startsWith("spool-") &&
     JSON.parse(readFileSync(join(spool, name), "utf8")).event === "Stop");
-  if (!stop) throw Error("fixture did not spool Stop");
-  return join(spool, stop);
+  expect(stops).toHaveLength(copies);
+  expect(new Set(stops.map(name => readFileSync(join(spool, name), "utf8"))).size).toBe(1);
+  return join(spool, stops[0]!);
 }
 
-test("#1146 interrupted spool handoff counts once and replays to one saved Stop", async () => {
-  const f = await deadlineFixture();
-  try {
-    await interruptStopHandoff(f);
-    expect(deadlineInventory(f, "Stop", 0)).toMatchObject({
-      complete: true, duplicates: 0, publication: "claimed", pending: 1, capturePending: 5, durable: 5,
-    });
-    const result = await recoverDeadline(f, "Stop", deadlineArm("starved"));
-    expect(result).toMatchObject({ recoveryCalls: 3, libraryDrain: true, recoveredRows: 9,
-      recovered: { stopRows: 1, backlogOnce: true }, spoolAfterRecovery: 0 });
-    expect(result.recoverySteps.at(-1)).toMatchObject({ saved: 8, capturePending: 0, pending: 0 });
-  } finally { f.close(); }
-}, 30000);
+for (const [copies, keepClaim] of [[1, true], [2, true], [2, false], [3, true]] as const) {
+  test(`#1146 interrupted spool handoff replays ${copies} Stop segment(s), claim=${keepClaim}, to one row`, async () => {
+    const f = await deadlineFixture();
+    try {
+      await interruptStopHandoff(f, copies, keepClaim);
+      expect(deadlineInventory(f, "Stop", 0)).toMatchObject({
+        complete: true, duplicates: 0, publication: keepClaim ? "claimed" : "capture",
+        pending: Number(keepClaim), segments: 4 + copies, capturePending: 5, durable: 5,
+      });
+      const result = await recoverDeadline(f, "Stop", deadlineArm("starved"));
+      const calls = keepClaim ? 3 : 0;
+      expect(result).toMatchObject({ recoveryCalls: calls, libraryDrain: true, recoveredRows: 6 + calls,
+        recovered: { stopRows: 1, backlogOnce: true }, spoolAfterRecovery: 0 });
+      expect(result.recoverySteps.at(-1)).toMatchObject({ saved: 5 + calls, capturePending: 0, pending: 0 });
+    } finally { f.close(); }
+  }, 30000);
+}
 
 test("#1146 interrupted spool handoff also matches an already committed receipt", async () => {
   const f = await deadlineFixture();
@@ -873,19 +880,17 @@ test("#1146 interrupted spool handoff also matches an already committed receipt"
   } finally { f.close(); }
 });
 
-for (const fault of ["a changed receipt", "changed content", "an extra segment"] as const) {
+for (const fault of ["a changed receipt", "changed content", "two segments with different receipts"] as const) {
   test(`#1146 interrupted spool handoff refuses ${fault}`, async () => {
     const f = await deadlineFixture();
     const log = spyOn(console, "error").mockImplementation(() => {});
     try {
-      const file = await interruptStopHandoff(f), bytes = readFileSync(file);
-      const row = JSON.parse(bytes.toString());
-      if (fault === "an extra segment") writeFileSync(join(dirname(file), "spool-abcd.jsonl"), bytes, { mode: 0o600, flag: "wx" });
-      else {
-        if (fault === "a changed receipt") row.nonce = "b".repeat(64);
-        else row.status = "changed";
-        writeFileSync(file, JSON.stringify(row) + "\n");
-      }
+      const file = fault === "two segments with different receipts"
+        ? await interruptStopHandoff(f, 2, false) : await interruptStopHandoff(f);
+      const row = JSON.parse(readFileSync(file, "utf8"));
+      if (fault === "changed content") row.status = "changed";
+      else row.nonce = "b".repeat(64);
+      writeFileSync(file, JSON.stringify(row) + "\n");
       await expect(recoverDeadline(f, "Stop", deadlineArm("normal"))).rejects.toThrow("duplicated capture");
       expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({ recoveryCalls: 0, libraryDrain: false });
     } finally { log.mockRestore(); f.close(); }

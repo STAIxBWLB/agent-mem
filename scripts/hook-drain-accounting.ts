@@ -88,7 +88,7 @@ export function inspectWorkloadAccounting(options:InspectionOptions):WorkloadIns
 function inspect(options:InspectionOptions):WorkloadInspection {
   const database:number[]=[],hookPending:number[]=[],capturePending:number[]=[],pendingRecords:PendingRecord[]=[];
   const dbIdentities=new Map<number,{fingerprint:string;receipt:string|null}[]>();
-  const candidates:{id:number;at:string;location:PendingRecord["location"];key:string;claim:boolean;fingerprint:string;receipt:string}[]=[];
+  const candidates:{id:number;at:string;location:PendingRecord["location"];fingerprint:string;receipt:string}[]=[];
   let entries=0,bytes=0,lines=0;const dirs:{dir:string;stamp:Stats;names:string[]}[]=[],missingDirs:string[]=[],files:{file:string;stamp:Stats}[]=[];
   const inventory=(dir:string)=>{
     const stamp=lstatSync(dir,{throwIfNoEntry:false});if(!stamp){missingDirs.push(dir);return [];}
@@ -124,7 +124,7 @@ function inspect(options:InspectionOptions):WorkloadInspection {
       const row=decoded.value;
       if(row.cwd!==options.cwd||hash(row.cwd)!==match![2]||row.scope!==scope||row.scope!==match![3]||row.nonce!==match![4])fail();
       const id=identify(row.capture),body=captureBody({...row.capture,project:options.project});
-      candidates.push({id,at:body.at,location:name.includes(".draining-")?"claimed":dir.endsWith(".capacity")?"reserve":"active",key:`hook:${dir}:${match![1]}`,claim:name.includes(".draining-"),
+      candidates.push({id,at:body.at,location:name.includes(".draining-")?"claimed":dir.endsWith(".capacity")?"reserve":"active",
         fingerprint:hash(JSON.stringify(body)),receipt:hash(JSON.stringify({...body,nonce:hooks.hookAppendOptions(decoded).receipt}))});if(++lines>2000)fail();
     }finally{closeSync(file.fd);}
   }
@@ -134,7 +134,7 @@ function inspect(options:InspectionOptions):WorkloadInspection {
     const data=read(join(options.captureDir,"spool",name),256*1024),offset=Number(match![1]??0);
     if(!data.length||!Number.isSafeInteger(offset)||offset>data.length||offset>0&&data[offset-1]!==10)fail();
     let start=offset,parsed=0;
-    while(start<data.length){const lineOffset=start,end=data.indexOf(10,start),stop=end<0?data.length:end;const line=data.subarray(start,stop);start=stop+(end<0?0:1);
+    while(start<data.length){const end=data.indexOf(10,start),stop=end<0?data.length:end;const line=data.subarray(start,stop);start=stop+(end<0?0:1);
       if(!line.length)continue;if(++lines>2000)fail();
       const text=line.toString("utf8");if(!Buffer.from(text,"utf8").equals(line))fail();
       const row=JSON.parse(text) as Record<string,unknown>;
@@ -144,8 +144,7 @@ function inspect(options:InspectionOptions):WorkloadInspection {
       if(Object.keys(row).length!==Object.keys(expected).length||Object.entries(expected).some(([key,value])=>JSON.stringify(row[key])!==JSON.stringify(value)))fail();
       const id=identify(row as unknown as WorkloadRow);parsed++;
       const body=captureBody(row as unknown as CaptureEvidenceRow);
-      candidates.push({id,at:body.at,location:"capture",key:`capture:${options.captureDir}:${name.split(".offset-")[0]!.split(".draining-")[0]}:${lineOffset}`,
-        claim:name.includes(".draining-"),fingerprint:hash(JSON.stringify(body)),receipt:hash(line)});
+      candidates.push({id,at:body.at,location:"capture",fingerprint:hash(JSON.stringify(body)),receipt:hash(line)});
     }
     if(!parsed&&offset<data.length)fail();
   }
@@ -157,38 +156,28 @@ function inspect(options:InspectionOptions):WorkloadInspection {
     const scan=opendirSync(snapshot.dir),names:string[]=[];try{for(let row=scan.readSync();row;row=scan.readSync()){if(names.length>=512)fail();names.push(row.name);}}finally{scan.close();}
     if(JSON.stringify(names.sort())!==JSON.stringify(snapshot.names))fail();
   }
-  let pendingAliases=0,identityConflicts=0;
-  const publications=new Map<string,typeof candidates>();
-  for(const candidate of candidates){const group=publications.get(candidate.key)??[];group.push(candidate);publications.set(candidate.key,group);}
-  type Candidate = typeof candidates[number];
-  const sameCapture = (a: Candidate, b: Candidate) =>
-    a.id === b.id && a.fingerprint === b.fingerprint && a.receipt === b.receipt;
-  const bySlot = new Map<number, Candidate[]>();
-  for (const group of publications.values()) {
-    const first = group[0]!;
-    const alias = group.length === 2 && first.claim !== group[1]!.claim && sameCapture(first, group[1]!);
-    if (alias) pendingAliases++;
-    for (const row of alias ? [first] : group) {
-      const slot = bySlot.get(row.id) ?? [];
-      slot.push(row);
-      bySlot.set(row.id, slot);
-    }
+  // A retry under contention can publish another randomly named segment
+  // before the hook claim is retired. Match the exact receipt used for
+  // spool_id and the normalized content. Different identities for one slot
+  // remain separate so accountWorkload rejects them, as it does two DB rows.
+  const pending = new Map<string, typeof candidates>();
+  for (const row of candidates) {
+    const key = `${row.id}:${row.fingerprint}:${row.receipt}`;
+    const copies = pending.get(key) ?? [];
+    copies.push(row);
+    pending.set(key, copies);
   }
-  for (const slot of bySlot.values()) {
-    // A worker can stop after publishing a capture segment but before retiring
-    // its hook claim. The hook predicts the exact segment line receipt above.
-    // Fold only a one-to-one match. Extra copies and conflicts stay visible.
-    const hook = slot.find(row => row.location !== "capture");
-    const segment = slot.find(row => row.location === "capture");
-    const handoff = slot.length === 2 && hook && segment && sameCapture(hook, segment);
-    if (handoff) pendingAliases++;
-    for (const row of handoff ? [segment] : slot) {
-      (row.location === "capture" ? capturePending : hookPending).push(row.id);
-      pendingRecords.push({ id: row.id, at: row.at, location: row.location,
-        ...(handoff && hook.location !== "capture" ? { handoffFrom: hook.location } : {}) });
-      const db = dbIdentities.get(row.id);
-      if (db?.length === 1 && (db[0]!.fingerprint !== row.fingerprint || db[0]!.receipt !== row.receipt)) identityConflicts++;
-    }
+  let identityConflicts = 0;
+  const pendingAliases = candidates.length - pending.size;
+  for (const copies of pending.values()) {
+    const { id, at, fingerprint, receipt } = copies[0]!;
+    const hook = copies.find(row => row.location === "claimed") ?? copies.find(row => row.location !== "capture");
+    const spooled = copies.some(row => row.location === "capture");
+    (spooled ? capturePending : hookPending).push(id);
+    pendingRecords.push({ id, at, location: spooled ? "capture" : hook!.location,
+      ...(spooled && hook && hook.location !== "capture" ? { handoffFrom: hook.location } : {}) });
+    const db = dbIdentities.get(id);
+    if (db?.length === 1 && (db[0]!.fingerprint !== fingerprint || db[0]!.receipt !== receipt)) identityConflicts++;
   }
   const proof=accountWorkload(options.expected,database,hookPending,capturePending,options.countedRetirements);
   return {...proof,duplicateItems:proof.duplicateItems+identityConflicts,accountingComplete:proof.accountingComplete&&identityConflicts===0,pendingAliases,pendingRecords};

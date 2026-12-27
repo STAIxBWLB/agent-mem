@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, linkSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { budgetFailureAdvisory } from "../scripts/hook-timing-check.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { hookCaptureScope, stageHookCapture } from "../src/hook-spool.ts";
@@ -124,6 +125,71 @@ test("DB commit with the same hook receipt still pending is one accounted captur
     state.options.database[1]!.spoolId=null;expect(state.inspect().accountingComplete).toBe(false);
   }finally{state.f.close();}
 });
+test("one receipt across repeated hook, segment and SQLite copies earns one workload credit", async () => {
+  const state = await fixture(1, [], [1], []);
+  const { hooks, spool, options, f } = state;
+  try {
+    const name = readdirSync(hooks).find(file => file.startsWith("hook-"))!;
+    const active = join(hooks, name), raw = readFileSync(active);
+    const reserve = join(hooks, ".capacity", name), suffix = ".draining-" + "a".repeat(24);
+    mkdirSync(join(hooks, ".capacity"), { recursive: true, mode: 0o700 });
+    rmSync(active);
+    // Snapshot the same native capture before and after replay. Exercise the
+    // actual serialized bytes because even a whitespace change alters spool_id.
+    const writer = new CaptureStore({ memoryDir: f.base, project: f.project, busyTimeoutMs: 0 });
+    const holder = new Database(join(options.captureDir, "capture.db"));
+    let line: Buffer;
+    try {
+      holder.run("BEGIN IMMEDIATE");
+      const receipt = createHash("sha256").update(raw).digest("hex");
+      expect(writer.append({ ...JSON.parse(raw.toString()).capture, project: f.project }, { receipt })).toEqual({ spooled: true });
+      holder.run("ROLLBACK");
+      line = readFileSync(join(spool, readdirSync(spool).find(file => file.startsWith("spool-"))!));
+      writer.drain();
+    } finally { holder.close(); writer.close(); }
+    const before = options.database, after = readWorkloadDatabase(options.captureDir);
+    expect(after).toHaveLength(2);
+    const segment = join(spool, "spool-a.jsonl"), offset = `${segment}.offset-${line.length}`;
+    const retry = join(spool, "spool-b.jsonl");
+    for (const [location, files] of [
+      [undefined, []], ["active", [active]], ["reserve", [reserve]], ["claimed", [active + suffix]],
+      ["claimed", [reserve + suffix]], ["claimed", [active, reserve, active + suffix]],
+    ] as const) {
+      for (const file of files) writeFileSync(file, raw, { mode: 0o600 });
+      for (const segments of [[], [segment], [segment + suffix], [offset], [offset + suffix], [offset + suffix, retry]]) {
+        for (const file of segments) writeFileSync(file, file.startsWith(offset) ? Buffer.concat([line, line]) : line, { mode: 0o600 });
+        for (const database of [before, after]) {
+          const saved = database === after, durable = segments.length > 0, copies = files.length + segments.length;
+          const proof = inspectWorkloadAccounting({ ...options, database });
+          expect(proof).toMatchObject({
+            accountingComplete: saved || copies > 0, accountedInvocations: Number(saved || copies > 0),
+            databaseRows: Number(saved), duplicateItems: 0, pendingAliases: Math.max(0, copies - 1),
+            acknowledgedPendingRows: Number(saved && copies > 0),
+            hookPendingRows: Number(!!location && !durable), capturePendingRows: Number(durable),
+          });
+          expect(proof.pendingRecords).toHaveLength(Number(copies > 0));
+          expect(proof.pendingRecords[0]?.location).toBe(durable ? "capture" : location);
+          expect(proof.pendingRecords[0]?.handoffFrom).toBe(durable ? location : undefined);
+          expect(budgetFailureAdvisory("contended-drain", { ...proof, drainPass: 4, telemetryValid: true, survivors: 0 },
+            { CI: "true", GITHUB_ACTIONS: "true", RUNNER_OS: "Linux" })).toBe(!saved && copies > 0);
+        }
+        for (const file of segments) rmSync(file);
+      }
+      for (const file of files) rmSync(file);
+    }
+    // Matching pending publications cannot excuse a duplicate DB row or a
+    // change to either half of the database identity.
+    writeFileSync(active, raw, { mode: 0o600 });
+    for (const file of [segment, retry]) writeFileSync(file, line, { mode: 0o600 });
+    const saved = after[1]!;
+    for (const database of [[...after, saved], [...before, { ...saved, status: "different" }], [...before, { ...saved, spoolId: null }]]) {
+      const proof = inspectWorkloadAccounting({ ...options, database });
+      expect(proof.accountingComplete).toBeFalse();
+      expect(proof.duplicateItems).toBeGreaterThan(0);
+    }
+  } finally { f.close(); }
+});
+
 test("capture-spool receipt uses its exact raw line hash when a committed row awaits retirement",async()=>{
   const state=await fixture(1,[],[],[1]);
   try {
