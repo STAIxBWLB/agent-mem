@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.70.0
 
 ### Added
 
@@ -12,6 +12,17 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - When amem refuses the home `settings.json`, capture continues but automatic eviction by age and size pauses. A shard can exceed its cap until the file is corrected and the store reopens. `amem status` omits capture expiry notices during the pause. Refs #1249.
 - Sync-run checkpoints refuse a changed writer pin and report `pins` when a locally admitted install outside the sealed inventory disappears. Busy skips no longer evict the latest writer or size-bound refusal from `amem sync --status` and `amem doctor`. Refs #1217.
+
+### Compatibility with N-1 (0.69.0)
+
+- **Runtime and setup.** The npm package still requires Bun 1.5.0 or later. Runtime dependencies are unchanged. Upgrade paired npm and executable installs together.
+- **Storage and capture.** Both versions can share a memory home. No index version, table or format floor changes. In isolated tests the two versions took turns on one home, reading and writing notes, hook captures, Codex ingest cursors, GC and capture compaction. The eviction pause applies only to processes that run 0.70.0. While the home `settings.json` is refused, a 0.69.0 process on the same home still evicts by the built-in limits, so upgrade and restart every host that shares the home.
+- **Sync.** Both versions published to one placement remote in turn, without duplicate publications. Status files keep their format. A 0.69.0 process can still drop the latest refusal when it prunes status files.
+- **Purge.** The existing rule still applies: `amem purge <id> --confirm` needs format floors at the running version or later. A home at floor 0.69.0 must be raised to 0.70.0 before 0.70.0 can confirm a purge, and 0.69.0 then refuses that home. The purge source is unchanged.
+- **Settings.** No keys are added or removed.
+- **CLI and JSON.** No fields are added. `captureAgeOut` is absent from `amem status --json` while the home `settings.json` is refused. The settings warning in status and the refusal in doctor now also say that automatic eviction is paused.
+- **MCP, hooks and plugin.** Existing tool names and hook entry points remain available.
+- **Host API.** `HOST_API_VERSION` stays at 1. The root adds `checkCaptureSettings` and removes nothing. The `./platform` exports are unchanged. The dependency ranges in agent-hub 0.73.0, vault-mem 0.26.4 and agent-review 0.37.3 accept 0.70.0, and their imports loaded in isolation. Each uses `@staix/cli-output` 0.1.6.
 
 ## 0.69.0
 
