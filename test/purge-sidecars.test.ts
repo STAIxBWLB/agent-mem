@@ -597,6 +597,99 @@ for (const interruption of ["after-seal", "sidecar-swap", "cleanup", "stage-clea
   }, 30000);
 }
 
+type BriefHome = Awaited<ReturnType<typeof briefHome>>;
+const legacyTemps = Array.from({ length: 65 }, (_, i) => `brief-capture.json.${100 + i}.0123456789abcdef.tmp`);
+
+async function pendingLegacyReceipt(h: BriefHome, interruption: "cleanup" | "stage-cleaned") {
+  await expect(applyPurge(h.home, h.plan, { checkpoint(point) {
+    if (point === interruption) throw new Error("legacy fixture");
+  } })).rejects.toThrow("legacy fixture");
+  legacyJournal(h.home);
+  const stage = join(h.home, "purge-stage-" + readPurgeState(h.home)!.successor.generation);
+  expect(fs.existsSync(stage)).toBe(interruption === "cleanup");
+}
+
+async function legacyRefusal(h: BriefHome, resume: () => Promise<unknown>) {
+  const before = contentSnapshot(h.home);
+  const message = await resume().then(() => "", (error: Error) => error.message);
+  expect(contentSnapshot(h.home)).toEqual(before);
+  expect(readPurgeState(h.home)).toBeDefined();
+  expect(message).not.toContain(h.value);
+  return message;
+}
+
+function clearListedTemps(h: BriefHome, remaining: Set<string>, message: string) {
+  expect(message).toContain("amem purge --resume");
+  const batch = message.match(/Older purge cannot verify capture caches in projects\/[a-f0-9]{16}\/machine\/[a-f0-9]{16}: (.+)\. Stop writers,/)?.[1]?.split(", ") ?? [];
+  expect(batch.length).toBeGreaterThan(0);
+  expect(batch.length).toBeLessThanOrEqual(64);
+  for (const name of batch) {
+    expect(remaining.delete(name)).toBeTrue();
+    expect(readFileSync(h.file(name), "utf8")).toBe(h.value);
+    rmSync(h.file(name));
+  }
+}
+
+for (const interruption of ["cleanup", "stage-cleaned"] as const) {
+  test.skipIf(!metadataPlatform)(`#1211 0.67 resume lists all 65 temps in batches at ${interruption}`, async () => {
+    const h = await briefHome(), previous = process.env.AMEM_HOME;
+    try {
+      await pendingLegacyReceipt(h, interruption);
+      process.env.AMEM_HOME = h.home;
+      const resume = () => runCli(["purge", "--resume"], { cwd: h.options.cwd, env: {} });
+      const remaining = new Set(legacyTemps);
+      for (const name of remaining) writeFileSync(h.file(name), h.value, { mode: 0o600 });
+      // The original cache can occupy one slot in a batch but must never be listed.
+      const original = h.file(briefNames[0]!);
+      writeFileSync(original, h.survivor, { mode: 0o600 });
+      while (remaining.size) clearListedTemps(h, remaining, await legacyRefusal(h, resume));
+      expect(JSON.parse(await resume())).toMatchObject({ sidecarsRemoved: 1 });
+      expect(readPurgeState(h.home)).toBeUndefined();
+      expect(readFileSync(original, "utf8")).toBe(h.survivor);
+    } finally {
+      if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+      h.close();
+    }
+  }, 30000);
+}
+
+test.skipIf(!metadataPlatform)("#1211 0.67 resume stops at unsafe temps even across batches", async () => {
+  const h = await briefHome();
+  try {
+    await pendingLegacyReceipt(h, "stage-cleaned");
+    const refuse = () => legacyRefusal(h, () => resumePurge(h.home));
+    const unsafe = "Unsafe or unreadable capture brief files";
+    const temp = h.file(tempNames[0]!), target = h.file("synthetic-target");
+    writeFileSync(target, h.value, { mode: 0o600 });
+    fs.symlinkSync(target, temp);
+    expect(await refuse()).toContain(unsafe);
+    rmSync(temp);
+    fs.linkSync(target, temp);
+    expect(await refuse()).toContain(unsafe);
+    rmSync(temp);
+    writeFileSync(temp, h.value, { mode: 0o600 });
+    const lstat = fs.lstatSync;
+    const owner = spyOn(fs, "lstatSync").mockImplementation(((path: string, options?: { bigint?: boolean }) => {
+      const stat = Reflect.apply(lstat, fs, [path, options]);
+      if (path === temp && options?.bigint) Object.defineProperty(stat, "uid", { value: stat.uid + 1n });
+      return stat;
+    }) as typeof fs.lstatSync);
+    try { expect(await refuse()).toContain(unsafe); } finally { owner.mockRestore(); }
+
+    // Directory order is unspecified. A safe batch may precede the unsafe temp.
+    fs.chmodSync(temp, 0o644);
+    const remaining = new Set(legacyTemps);
+    for (const name of remaining) writeFileSync(h.file(name), h.value, { mode: 0o600 });
+    let message = await refuse();
+    if (!message.includes(unsafe)) {
+      clearListedTemps(h, remaining, message);
+      message = await refuse();
+    }
+    expect(message).toContain(unsafe);
+    expect(readFileSync(temp, "utf8")).toBe(h.value);
+  } finally { h.close(); }
+}, 30000);
+
 test.skipIf(!metadataPlatform)("#1204 missing brief and temp before swap need no restoration", async () => {
   const h = await briefHome();
   try {
