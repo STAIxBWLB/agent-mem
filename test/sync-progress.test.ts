@@ -216,6 +216,57 @@ test("#806: failed status names a category and both CLI versions accept a busy s
   }
 });
 
+function statusRun(dir: string) {
+  const { clock, now, mono } = clocks();
+  const run = () => {
+    clock.wall += 1000;
+    return new SyncProgress({ sink: syncProgressSidecar(dir, { pid: process.pid }), now, mono });
+  };
+  return { run, now };
+}
+
+test("#1217: reserve the latest refusal in both pruning and the eight-row view with live owners", () => {
+  const dir = home(), { run, now } = statusRun(dir);
+  const failure = run();
+  failure.finish("failed", "bound", "size-bound");
+  for (let i = 0; i < 9; i++) run().skipBusy();
+  const names = () => readdirSync(join(dir, SYNC_PROGRESS_DIR));
+  expect(names()).toHaveLength(8);
+  expect(names()).toContain(`${failure.operationId}.json`);
+  // Live owners may exceed the pruning limit. Both live and interrupted rows rank above the old failure.
+  for (let i = 0; i < 8; i++) run();
+  run().skipBusy();
+  expect(names().length).toBeGreaterThan(8);
+  for (const state of ["live", "gone"] as const) {
+    const report = readSyncStatus(dir, now(), () => state);
+    expect(report.operations).toHaveLength(8);
+    expect(report.operations.at(-1)).toMatchObject({ operationId: failure.operationId, cause: "bound" });
+    expect(report.operations.some(row => row.state === (state === "live" ? "running" : "interrupted"))).toBe(true);
+  }
+});
+
+test("#1217: a future success cannot displace a current refusal, even with a reused sidecar", () => {
+  const dir = home(), sink = syncProgressSidecar(dir, { pid: process.pid });
+  const { run, now } = statusRun(dir), failure = run();
+  failure.finish("failed", "bound", "size-bound");
+  new SyncProgress({ sink, now: () => Date.now() + 60_000 }).finish("succeeded");
+  for (let i = 0; i < 12; i++) new SyncProgress({ sink, now: () => now() + i + 1 }).skipBusy();
+  expect(readdirSync(join(dir, SYNC_PROGRESS_DIR))).toHaveLength(8);
+  expect(readSyncStatus(dir).operations.at(-1)?.operationId).toBe(failure.operationId);
+});
+
+for (const outcome of ["succeeded", "failed", "cancelled"] as const) test(`#1217: a newer ${outcome} outcome releases the refusal slot`, () => {
+  const dir = home(), { run, now } = statusRun(dir);
+  const failure = run();
+  failure.finish("failed", "bound", "size-bound");
+  run().finish(outcome);
+  for (let i = 0; i < 12; i++) run().skipBusy();
+  const names = readdirSync(join(dir, SYNC_PROGRESS_DIR));
+  expect(names).toHaveLength(8);
+  expect(names).not.toContain(`${failure.operationId}.json`);
+  expect(readSyncStatus(dir, now()).operations.every(row => row.skipped === "busy")).toBe(true);
+});
+
 /** #916: one holder starts, eight busy skips start and finish while it runs, then the holder ends with `end`. Deterministic clocks. */
 function overlapping(dir: string, end: (p: SyncProgress) => void, clock = { wall: 2_000_000 }) {
   const now = () => clock.wall, sink = syncProgressSidecar(dir, { pid: process.pid }), id = (n: number) => n.toString(16).padStart(16, "0");

@@ -18,6 +18,7 @@ import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
 import { readInitialSyncPlacementWriterLocator } from "./sync-placement-writer-roots.ts";
 import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
+import { isProvenRemovedWriterRoot } from "./writer-root-presence.ts";
 import { isAdmittedPlacementWriter } from "./sync-placement-writer-admission.ts";
 import { readPlacementJournal, readPlacementPublicationMetadata, placementJournalObjectComposition, releasePlacementStorageCaches, type PlacementJournalObjectComposition } from "./sync-placement-journal-storage.ts";
 import { publicationFileNames } from "./sync-placement-publication-plan.ts";
@@ -284,25 +285,41 @@ export type CheckpointOnBoundResult = { ok: true; window: number; objectsBefore:
 export async function checkpointOnBound(homeInput: string, attest: () => unknown, ownRoot = fileURLToPath(new URL("../..", import.meta.url)), signal?: AbortSignal): Promise<CheckpointOnBoundResult> {
   const refuse = (cause: Extract<CheckpointOnBoundResult, { ok: false }>["cause"], message: string): CheckpointOnBoundResult => ({ ok: false, cause, message });
   const pins = "Sync-run placement checkpoint refused: the writer inventory changed or is incomplete; a person renews it with amem migrate --sync-placement --dry-run, then --apply.";
+  let admittedOwn: string | undefined, admittedReceipts: string[] = [];
   try {
     const home = realPath(homeInput), effective = readEffectiveSyncPlacementWriters(home), roots = effective.roots;
     if (!roots) return refuse("pins", pins);
     let own: string; try { own = realPath(ownRoot); } catch { return refuse("pins", pins); }
     const admitted: AdmittedWriter = root => isAdmittedPlacementWriter(home, root);
-    if (![...new Set([...readSetupWriterRoots(home), own])].every(root => roots.includes(root) || admitted(root))) return refuse("pins", pins);
+    const receipts = readSetupWriterRoots(home);
+    const outside = new Set([...receipts, own].filter(root => !roots.includes(root)));
+    if (![...outside].every(admitted)) return refuse("pins", pins);
+    // For diagnostics only. Each later measurement still requires fresh admission.
+    admittedOwn = outside.has(own) ? own : undefined;
+    admittedReceipts = receipts.filter(root => outside.has(root));
     try { attest(); } catch { return refuse("pins", pins); }
     const window = resolvePlacementWindow(home, effective.epochHash);
     if (window.window + 1 >= PLACEMENT_CHECKPOINT_LIMIT - 1)
       return refuse("cap", `Sync-run placement checkpoint refused: window ${window.window + 1} would reach the last checkpoints of this epoch; a person decides it with ${CHECKPOINT_PREVIEW}.`);
     const preview = await previewPlacementCheckpoint(home, { writerRoots: roots, ownRoot: own, admitted });
+    // Preview measures the packages again. The locator and history check alone cannot detect an in-place upgrade.
+    const measured = new Map(preview.plan.writerRevision.roots.map(row => [row.writerId, row]));
+    if (measured.size !== effective.writers.length || effective.writers.some(({ writerId, version, pin }) => {
+      const row = measured.get(writerId);
+      return row?.version !== version || row.pin !== pin;
+    })) return refuse("pins", pins);
     // A renewal between the first read and the preview's head would be undone by these older roots; a later one changes the head the confirm checks.
     try { effective.assertCurrent(); } catch { return refuse("pins", pins); }
     const done = await confirmPlacementCheckpoint(home, preview, { writerRoots: roots, ownRoot: own, admitted, ...(signal ? { signal } : {}) });
     return { ok: true, window: done.window, objectsBefore: preview.currentObjects, objectsAfter: readPlacementJournal(home, effective.epochHash).objects };
   } catch (error) {
-    // A running or receipt root that lost its proof after the first check is an incomplete inventory, like one that never had it.
+    // required() can fail before admission or on its second receipt read. Only proven removal explains those errors as lost pins.
     const writer = placementWriterRefusalDetail(error);
-    if (error instanceof PlacementCheckpointError && error.causeClass === "candidate" || writer?.rootCategory === "setup receipt" && writer.causeClass === "missing") return refuse("pins", pins);
+    if (writer?.rootCategory === "running CLI" && writer.causeClass === "unavailable" && admittedOwn && isProvenRemovedWriterRoot(admittedOwn))
+      return refuse("pins", pins);
+    if (writer?.rootCategory === "setup receipt" && (writer.causeClass === "missing" || admittedReceipts.some(isProvenRemovedWriterRoot)))
+      return refuse("pins", pins);
+    if (error instanceof PlacementCheckpointError && error.causeClass === "candidate") return refuse("pins", pins);
     if (error instanceof PlacementCheckpointError) return refuse(error.causeClass, `Sync-run placement checkpoint refused: ${error.message}`);
     if (error instanceof Error && error.name === "PlacementInventoryFenceError") return refuse("fence", error.message);
     if (error instanceof SetupWriterRootsError) return refuse("pins", pins);

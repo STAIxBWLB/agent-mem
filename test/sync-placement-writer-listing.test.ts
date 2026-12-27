@@ -1,6 +1,6 @@
 import { openShardStore } from "../src/memory/store.ts";
 import { syncMemory } from "../src/memory/sync.ts";
-import { createInspectionRemote, inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
+import { createInspectionRemote, inspectionFilesystemSnapshot, reachableInspectionRowIds } from "./fakes/sync-placement-inspection.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import { commandHelp } from "../src/commands-table.ts";
 import { activePlacementWriterContext, initialPlacementWriterContext, placementWriterRefusalText, previewActivePlacementWriters, PlacementWriterContextError } from "../src/sync-placement-writer-context.ts";
 import * as effectiveWriters from "../src/memory/sync-placement-effective-writers.ts";
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
+import * as admission from "../src/memory/sync-placement-writer-admission.ts";
 import * as writerMeasurement from "../src/memory/sync-placement-writers.ts";
 import { resolveSetupPaths } from "../src/setup-paths.ts";
 import { readSetupWriterRoots } from "../src/setup-writer-roots.ts";
@@ -41,7 +42,7 @@ function writer(dir: string, version: string): string {
 function receipt(home: string, entry: string): void {
   const image = (text: string) => ({ mode: 0o600, bytes: Buffer.from(text).toString("base64") });
   const doc = JSON.stringify({ mcpServers: { amem: { command: "/fixture/bin/bun", args: ["--smol", entry, "mcp"] } } });
-  mkdirSync(join(home, "setup"), { mode: 0o700 });
+  mkdirSync(join(home, "setup"), { recursive: true, mode: 0o700 });
   writeFileSync(join(home, "setup", "qwen.json"), JSON.stringify({ version: 2, target: "qwen", intent: "a".repeat(64), phase: "applied",
     changes: [{ key: "qwen:0", path: "/native/not-opened/qwen/0", before: image("{}"), after: image(doc), start: image("{}") }] }) + "\n", { mode: 0o600 });
 }
@@ -663,7 +664,7 @@ async function admittedOutsideInventory() {
   expect(readSetupWriterRoots(f.base)).toEqual([suite]);
   const window = () => resolvePlacementWindow(f.base, readEffectiveSyncPlacementWriters(f.base).epochHash).window;
   const attest = () => activePlacementWriterContext(f.base, hub).attest();
-  return { f, own, hub, hubProof, suite, suiteProof, sealed, before, window, attest };
+  return { f, own, rootB, hub, hubProof, suite, suiteProof, sealed, before, window, attest };
 }
 
 test("#1215 AC1/AC2: an admitted hub copy and suite root outside the inventory checkpoint once, publish and keep the sealed writers", async () => {
@@ -688,6 +689,61 @@ test("#1215 AC1/AC2: an admitted hub copy and suite root outside the inventory c
     expect(result).toMatchObject({ ok: true, checkpoint: { window: 1 } });
   } finally { store.close(); }
   expect(runs).toBe(1); expect(window()).toBe(1); expect(sealed()).toEqual(before);
+  expect(reachableInspectionRowIds(remote)).toContain(f.allowed);
+}, 300_000);
+
+test("#1217: a stable change to a sealed package after attestation cannot renew the pin", async () => {
+  const { f, rootB, hub, attest } = await admittedOutsideInventory();
+  const files = inspectionFilesystemSnapshot(f.base);
+  const result = await checkpointOnBound(f.base, () => {
+    const proof = attest();
+    writeFileSync(join(rootB, "src", "index.ts"), "// replacement at the same version\n");
+    return proof;
+  }, hub);
+  expect(readFileSync(join(rootB, "src", "index.ts"), "utf8")).toContain("replacement");
+  expect(result).toMatchObject({ ok: false, cause: "pins" });
+  // Includes every intent, staging and journal byte, plus directory entries and timestamps.
+  expect(inspectionFilesystemSnapshot(f.base)).toEqual(files);
+}, 300_000);
+
+for (const [change, cause] of [
+  ["running removed", "pins"], ["receipt removed", "pins"], ["receipt removed during measurement", "pins"],
+  ["sealed removed", "writer-missing"], ["sealed and running removed", "writer-missing"],
+  ["running dangling link", "changed"], ["receipt unreadable", "changed"],
+] as const) test(`#1217: fenced measurement, ${change}`, async () => {
+  const { f, rootB, hub, suite, attest, window } = await admittedOutsideInventory();
+  // A direct receipt cannot fall back to the suite's older recorded root on removal.
+  if (change === "receipt removed") {
+    receipt(f.base, join(suite, "bin", "amem.js"));
+    expect(readSetupWriterRoots(f.base)).toEqual([suite]);
+  }
+  const real = activationLocks.withPlacementCheckpointFences, check = admission.isAdmittedPlacementWriter;
+  let changed = false;
+  const fence = spyOn(activationLocks, "withPlacementCheckpointFences").mockImplementation(async (home, directories, run, signal) =>
+    real(home, directories, async (...args) => {
+      // Make the second required() read fail after the receipt passed admission.
+      if (change === "receipt removed during measurement") {
+        const proof = spyOn(admission, "isAdmittedPlacementWriter").mockImplementation((base, root, env) => {
+          const admitted = check(base, root, env);
+          if (root === suite && admitted) { rmSync(suite, { recursive: true }); changed = true; }
+          return admitted;
+        });
+        try { return await run(...args); } finally { proof.mockRestore(); }
+      }
+      if (change === "sealed removed" || change === "sealed and running removed") rmSync(rootB, { recursive: true });
+      if (change === "running removed" || change === "sealed and running removed" || change === "running dangling link") rmSync(hub, { recursive: true });
+      if (change === "running dangling link") symlinkSync("absent", hub);
+      if (change === "receipt removed") rmSync(suite, { recursive: true });
+      if (change === "receipt unreadable") writeFileSync(join(f.base, "setup", "qwen.json"), "{");
+      changed = true;
+      return run(...args);
+    }, signal));
+  try {
+    const result = await checkpointOnBound(f.base, attest, hub);
+    expect(changed).toBe(true);
+    expect(result).toMatchObject({ ok: false, cause });
+    expect(window()).toBe(0);
+  } finally { fence.mockRestore(); }
 }, 300_000);
 
 test("#1215 AC3/AC4: a root without proof refuses as pins, also when the proof goes before the fenced measurement; the person command stays strict", async () => {
