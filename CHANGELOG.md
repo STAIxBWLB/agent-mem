@@ -2,11 +2,19 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.71.0
 
 ### Added
 
 - Library hosts can import `SyncProgress`, `SyncProgressOptions`, `SyncProgressSink` and `SyncProgressSnapshot` from `@staix/agent-mem` to measure placement lock waits during `syncMemory`. Refs #1256.
+
+### Compatibility with N-1 (0.70.0)
+
+- **Runtime and setup.** The npm package still requires Bun 1.5.0 or later. Runtime dependencies are unchanged. Upgrade paired npm and executable installs together.
+- **Storage, capture and sync.** Both versions can share a memory home and a placement remote. The only source change is the new root export. No index version, table, format floor, status file or sync behavior changes.
+- **Purge.** The existing rule still applies: `amem purge --confirm --plan <file>` needs the curated and sync format floors to equal the running version. A plan saved with `--match-file` needs the same for capture and candidates. A home at floor 0.70.0 must be raised to 0.71.0 before 0.71.0 can confirm a purge, and 0.70.0 then refuses that home.
+- **Settings, CLI, JSON, MCP, hooks and plugin.** No changes.
+- **Host API.** `HOST_API_VERSION` stays at 1. The root adds `SyncProgress` and its three types and removes nothing. The `./platform` exports are unchanged. Hosts that also accept an older release must check for the root export first. The dependency ranges in agent-hub 0.73.0, vault-mem 0.26.4 and agent-review 0.37.3 accept 0.71.0.
 
 ## 0.70.0
 
