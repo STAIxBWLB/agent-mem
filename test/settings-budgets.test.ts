@@ -379,6 +379,41 @@ const aged = (f: ReturnType<typeof rig>, ages: number[], project = f.project) =>
 };
 const captureRows = (f: ReturnType<typeof rig>) => { const store = new CaptureStore({ memoryDir: f.base, project: f.project, readOnly: true }); try { return store.rows().length; } finally { store.close(); } };
 
+test("#1249: status omits capture age-out while eviction is paused and honors a valid notice window", async () => {
+  const f = rig(), retention = { "capture.retention_days": 60 };
+  f.set(retention);
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  try {
+    store.append({ project: f.project, agent: "codex", event: "Recap", excerpt: "old recap", at: new Date(Date.now() - 40 * 86400_000).toISOString() });
+  } finally { store.close(); }
+  await withHome(f.base, async () => {
+    const reads = spyOn(fs, "openSync");
+    const status = async (...args: string[]) => {
+      reads.mockClear();
+      const result = await runCli(["status", ...args], { cwd: f.root, env: { AMEM_HOME: f.base } });
+      expect(reads.mock.calls.filter(([path]) => path === join(f.base, "settings.json"))).toHaveLength(1);
+      return result;
+    };
+    try {
+      // Refusing the file would put this Recap inside the fallback 45-day window's last week.
+      f.set({ ...retention, "capture.max_paths": -1 });
+      const paused = JSON.parse(await status("--json")), text = await status();
+      expect(paused.settingsWarning).toContain("eviction is paused");
+      expect(paused).not.toHaveProperty("captureAgeOut");
+      expect(text).toContain("eviction is paused");
+      expect(text).not.toMatch(/capture age-out|authored capture row/);
+      // An ignored key also produces a warning, but the settings file is valid.
+      f.set({ ...retention, "capture.age_out_notice_days": 21, "future.key": true });
+      const active = JSON.parse(await status("--json"));
+      expect(active.settingsWarning).toContain("Ignored");
+      expect(active.captureAgeOut).toMatchObject({ authoredDueWithin7Days: 1, authoredDays: 60, withinDays: 21 });
+      expect(await status()).toContain("capture age-out");
+      rmSync(join(f.base, "settings.json"));
+      expect(JSON.parse(await status("--json")).captureAgeOut).toMatchObject({ authoredDueWithin7Days: 1, authoredDays: 45, withinDays: 7 });
+    } finally { reads.mockRestore(); }
+  });
+});
+
 test("#1249: native ingest stores its row without aging older tool rows on refused settings", async () => {
   const f = gitRig(), project = memoryProjectKey(f.root, { repositoryIsolation: true });
   f.set({ "capture.tool_retention_days": 30 });

@@ -20,7 +20,8 @@ export interface CaptureAgeOut { authoredDueWithin7Days: number; withinDays: num
  * Discovery is the catalog walk (descriptor-checked shards, real machine directories, no followed symlinks), and a capture.db
  * that is not a regular file is skipped. Unreadable or busy stores count as zero; this never writes or waits on a writer.
  */
-export function captureAgeOut(base: string, keys: readonly string[], now: number, withinDays = captureSetting(readCaptureSettings(base), "ageOutNoticeDays")): CaptureAgeOut | undefined {
+export function captureAgeOut(base: string, keys: readonly string[], now: number, withinDays?: number, settings = readCaptureSettings(base)): CaptureAgeOut | undefined {
+  withinDays ??= captureSetting(settings, "ageOutNoticeDays");
   // The format-floor contract: check the capture surface before discovery; a refusal withholds the count.
   try { assertFormatFloor(base, "capture"); } catch { return undefined; }
   const wanted = new Set(keys);
@@ -33,7 +34,7 @@ export function captureAgeOut(base: string, keys: readonly string[], now: number
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (!stat?.isFile()) continue;
       let w;
-      try { w = readCaptureWindows(dir, base); } catch { continue; }   // #1121: both windows from one read of the config files
+      try { w = readCaptureWindows(dir, base, settings); } catch { continue; }   // #1121: both windows from one read of the config files
       seen = true;
       authored.add(w.authored); tool.add(w.tool);
       const cutoff = new Date(now - w.authored * DAY_MS), soon = new Date(now - Math.max(0, w.authored - withinDays) * DAY_MS);
