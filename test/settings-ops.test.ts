@@ -134,7 +134,7 @@ test("doctor: stale thresholds and the session coverage window are configurable;
   for (let n = 0; n < 3; n++) recordSyncAttempt(memory, false, now - HOUR);
   expect(readSyncState(memory).failures).toBe(2); expect((await report()).sync).toBe("attention");
   set(memory, { "doctor.capture_stale_ms": 1 });
-  await expect(report()).rejects.toThrow("doctor.capture_stale_ms is 1; allowed: a whole number from 3600000");
+  await expect(report()).rejects.toThrow(/doctor.capture_stale_ms is 1; allowed: a whole number from 3600000.*Automatic capture eviction is paused/);
   refused("doctor.sync_stale_ms", 1, "3600000 to 31536000000"); refused("doctor.session_coverage_days", 0, "1 to 365");
 }, 60_000);
 

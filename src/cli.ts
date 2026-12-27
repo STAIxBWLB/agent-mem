@@ -94,7 +94,7 @@ import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
 import { builtinSet, evalSeeded, evalStore, FIXTURE_PATH, readEvalSet } from "./memory/eval-fixture.ts";
-import { candidateLifecycle, ignoredSettingsWarning, machineSettings, MemorySettingsError, readCaptureSettings, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
+import { CAPTURE_EVICTION_PAUSED, candidateLifecycle, ignoredSettingsWarning, machineSettings, MemorySettingsError, readCaptureSettings, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
 import { candidateDueWindow, markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
@@ -1226,7 +1226,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       settingValues = readSettingValues(where.home);
       settingsWarning = ignoredSettingsWarning([settingValues], actor === "person");
     }
-    catch (error) { if (!(error instanceof MemorySettingsError)) throw error; settingsWarning = `${error.clientText} Until then this report uses the built-in values, and commands that need the settings refuse.`; }
+    catch (error) {
+      if (!(error instanceof MemorySettingsError)) throw error;
+      settingsWarning = `${error.clientText} Until then this report uses the built-in values, and commands that need the settings refuse. ${CAPTURE_EVICTION_PAUSED}.`;
+    }
     const recordKindShadow = (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow");
     const { resolveStatusProject } = await import("./session-start-input.ts");
     const { sessionRecapStatus } = await import("./session-recap-status.ts");

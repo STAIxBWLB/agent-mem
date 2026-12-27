@@ -4,8 +4,7 @@
  * reach capture-windows.ts and must not pay for that. The registry imports the built-ins and ranges from here, so nothing is
  * copied, and `loadSettings` stays the one strict reader: it refuses an invalid file for configuration commands.
  *
- * Here an invalid file (unreadable, a link, not an object, a capture key out of range, or a tool window longer than the
- * authored window) counts as unset for capture and ingest, as an oversized capture config already does on the hook path.
+ * Capture and ingest can continue with fallback values, but a refused home file must never authorize eviction (#1249).
  */
 import { join } from "node:path";
 import { type AmemConfig, MemoryConfigError, readPlain } from "./config.ts";
@@ -159,7 +158,7 @@ export type ValidationSource = string | ((why: string) => never);
 /** #1129: a refused settings file. `clientText` is for MCP clients and agent-marked reads: registry keys and ranges only, never a stored value or an unknown key. */
 export class MemorySettingsError extends MemoryConfigError {
   readonly clientText: string;
-  constructor(message: string, file: string, clientWhy: string) {
+  constructor(message: string, file: string, readonly clientWhy: string) {
     super(message, file);
     this.clientText = `Cannot use the settings file ${JSON.stringify(file)}: ${clientWhy}. Run amem config show for details, then fix or remove that file.`;
   }
@@ -301,8 +300,11 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
     failRelation(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.shown_grace_days (${floor})`);
   // D10: a configured split floor may not pass the ceiling; only the candidate floor lifts that. A lowered ceiling alone is valid.
   const ceiling = Math.max(v("capacity.retention_ceiling_days"), floor);
-  if (values.has("capacity.split_retention_floor_days") && v("capacity.split_retention_floor_days") > ceiling)
-    failRelation(file, `capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")}) must be at most ${ceiling}, the larger of capacity.retention_ceiling_days and candidates.age_days + candidates.shown_grace_days`);
+  if (values.has("capacity.split_retention_floor_days") && v("capacity.split_retention_floor_days") > ceiling) {
+    const rule = "the larger of capacity.retention_ceiling_days and candidates.age_days + candidates.shown_grace_days";
+    fail(file, `capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")}) must be at most ${ceiling}, ${rule}`,
+      `capacity.split_retention_floor_days must be at most ${rule}`);
+  }
   if (named("recall.default_limit", "recall.max_limit") && v("recall.default_limit") > v("recall.max_limit"))
     failRelation(file, `recall.default_limit (${v("recall.default_limit")}) must be at most recall.max_limit (${v("recall.max_limit")})`);
   // Only when the file sets both: a lower recall.max_limit alone lowers evidence's built-in default, as in the MCP tool.
@@ -318,9 +320,27 @@ export function readSettingValues(base: string): ReadonlyMap<string, number> {
   const path = join(base, "settings.json");
   return scopedRead(path, () => readHomeValues(path));
 }
+
+export const CAPTURE_EVICTION_PAUSED = "Automatic capture eviction is paused until the home settings are valid";
+
+/** Validate just the home's settings.json, without opening a store or exposing stored values. */
+export function checkCaptureSettings(home: string): { ok: true } | { ok: false; message: string } {
+  try {
+    readSettingValues(home);
+    return { ok: true };
+  } catch (error) {
+    const why = error instanceof MemorySettingsError ? error.clientWhy : "it cannot be read";
+    return { ok: false, message: `Cannot use settings.json: ${why}. Run amem config show for details, then fix or remove that file.` };
+  }
+}
+
 function readRaw(path: string): unknown {
   try { return readPlain(path, path); }
-  catch (error) { throw error instanceof MemoryConfigError ? new MemorySettingsError(error.message, path, "it cannot be read as a plain JSON file") : error; }
+  catch (error) {
+    // An I/O failure after open (stat, read or close) also refuses the file. Keep raw OS errors out of reports.
+    const message = error instanceof MemoryConfigError ? error.message : `${path}: cannot read settings file`;
+    throw new MemorySettingsError(message, path, "it cannot be read as a plain JSON file");
+  }
 }
 function readHomeValues(path: string): ReadonlyMap<string, number> {
   const raw = readRaw(path);
@@ -348,11 +368,12 @@ export function settingsReader(values: ReadonlyMap<string, number>): SettingRead
   return (key, builtIn) => values.get(key) ?? builtIn;
 }
 
-/** Capture and ingest ignore an entire file if any key or relation in it is invalid; a person's command refuses it. */
-export function readHookValues(base: string, repoRoot?: string): ReadonlyMap<string, number> {
+/** Only the home file can set retention. Keep its refusal distinct from a missing file and from repository limits. */
+function readHookSnapshot(base: string, repoRoot?: string) {
   let home = new Map<string, number>();
+  let homeRefused = false;
   try { home = new Map(readSettingValues(base)); }
-  catch (error) { if (inSettingsScope()) throw error; /* on the capture path the whole file reads as unset */ }
+  catch (error) { if (inSettingsScope()) throw error; homeRefused = true; }
   if (repoRoot !== undefined) try {
     const path = join(repoRoot, ".amem", "settings.json");
     const narrow = scopedRead(path, () => {
@@ -361,7 +382,11 @@ export function readHookValues(base: string, repoRoot?: string): ReadonlyMap<str
     });
     for (const [key, value] of narrow) home.set(key, Math.min(value, home.get(key) ?? SETTING_BOUNDS[key]!.max));
   } catch (error) { if (inSettingsScope()) throw error; /* on the capture path it reads as unset; the machine file still applies */ }
-  return home;
+  return { values: home, homeRefused };
+}
+
+export function readHookValues(base: string, repoRoot?: string): ReadonlyMap<string, number> {
+  return readHookSnapshot(base, repoRoot).values;
 }
 
 export function readIngestSettings(base: string) {
@@ -376,7 +401,12 @@ export function ingestSettingsFrom(values: ReadonlyMap<string, number>) {
 
 /** `repoRoot` adds that repository's own `.amem/settings.json`, which may only lower the repository-narrow limits. */
 export function readCaptureSettings(base: string, repoRoot?: string): CaptureSettings {
-  return captureSettingsFrom(readHookValues(base, repoRoot));
+  return readCaptureSettingsSnapshot(base, repoRoot).settings;
+}
+
+export function readCaptureSettingsSnapshot(base: string, repoRoot?: string) {
+  const { values, homeRefused } = readHookSnapshot(base, repoRoot);
+  return { settings: captureSettingsFrom(values), homeRefused };
 }
 
 const CAPTURE_LIMITS = { maxExcerpt: "capture.max_excerpt", maxPaths: "capture.max_paths", busyTimeoutMs: "capture.busy_timeout_ms",

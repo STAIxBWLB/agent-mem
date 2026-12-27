@@ -36,6 +36,7 @@ import { computeInbox } from "../src/ui/inbox.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
 import * as settingsReads from "../src/memory/settings.ts";
 import { resolveSetting } from "../src/memory/settings.ts";
+import { hookFixture } from "./fakes/hooks-fixture.ts";
 
 // #1129 T10: limits a settings file can only lower. Temporary homes only.
 const roots: string[] = [];
@@ -71,6 +72,30 @@ test("capture never fails on an invalid file: each invalid file reads as unset o
   const f = rig();
   f.set({ "capture.max_excerpt": 5000 }); f.setRepo({ "capture.max_excerpt": 600 }); expect(f.stored()).toEqual([600, 32]);
   f.set({ "capture.max_excerpt": 800 }); f.setRepo({ "capture.max_excerpt": 600, "hook.handler_ms": 50 }); expect(f.stored()).toEqual([800, 32]);
+});
+
+test("#1249: the eviction decision uses the store's one home settings read", () => {
+  const f = rig(), file = join(f.base, "settings.json");
+  f.set({ "capture.max_paths": -1 });
+  const reads = spyOn(fs, "openSync");
+  try {
+    expect(f.stored()).toEqual([2000, 32]);
+    expect(reads.mock.calls.filter(([path]) => path === file)).toHaveLength(1);
+  } finally { reads.mockRestore(); }
+});
+
+test("#1249: an I/O error after opening settings is a refusal without raw error text", () => {
+  const f = rig();
+  f.set({});
+  const stat = spyOn(fs, "fstatSync").mockImplementationOnce(() => { throw new Error("private-marker"); });
+  try {
+    const check = settingsFile.checkCaptureSettings(f.base);
+    expect(check.ok).toBe(false);
+    if (!check.ok) {
+      expect(check.message).toContain("plain JSON file");
+      expect(check.message).not.toContain("private-marker");
+    }
+  } finally { stat.mockRestore(); }
 });
 
 test("a value above the built-in is refused with its key and range", () => {
@@ -206,7 +231,16 @@ test("D8: status, projects and sync --status work with an invalid file; other co
     f.set({ "sqlite.busy_timeout_ms": 99999 });
     const status = JSON.parse(await cli("status", "--json"));
     expect(status.settingsWarning).toContain("sqlite.busy_timeout_ms"); expect(status.settingsWarning).not.toContain("99999"); expect(status.candidates.count).toBe(0);
-    expect(await cli("status")).toContain("sqlite.busy_timeout_ms");
+    for (const warning of [status.settingsWarning, await cli("status")]) {
+      expect(warning).toContain("sqlite.busy_timeout_ms");
+      expect(warning).toContain("Automatic capture eviction is paused");
+      expect(warning).toContain("amem config show");
+    }
+    await expect(cli("doctor")).rejects.toThrow(/Automatic capture eviction is paused.*amem config show/);
+    const marked = await runCli(["doctor", "--json"], { cwd: f.root, env: { AMEM_HOME: f.base, CODEX_THREAD_ID: "test" } })
+      .then(() => "", (error: Error) => error.message);
+    expect(marked).toMatch(/sqlite.busy_timeout_ms.*Automatic capture eviction is paused.*amem config show/);
+    expect(marked).not.toContain("99999");
     await cli("projects", "--json"); await cli("sync", "--status");
     for (const argv of [["list"], ["search", "canary"], ["review", "list"]]) await expect(cli(...argv), argv.join(" ")).rejects.toThrow("sqlite.busy_timeout_ms");
     expect(f.stored()).toEqual([2000, 32]);
@@ -270,6 +304,29 @@ test("an import reads its settings before it opens the source database", async (
   } finally { store.close(); }
 });
 
+test("#1249: SessionStart and Stop accept captures with refused home settings and replay preserves old rows", async () => {
+  const f = hookFixture();
+  try {
+    mkdirSync(f.base);
+    const file = join(f.base, "settings.json"), options = { base: f.base, cwd: f.cwd, project: f.project };
+    writeFileSync(file, JSON.stringify({ "capture.tool_retention_days": 30 }));
+    const seed = new CaptureStore({ memoryDir: f.base, project: f.project });
+    try {
+      seed.append({ project: f.project, agent: "claude", event: "PostToolUse", at: new Date(Date.now() - 20 * 86400_000).toISOString(), excerpt: "old tool" });
+    } finally { seed.close(); }
+    writeFileSync(file, "[]");
+    expect(f.run("SessionStart", { prompt: "new start" }).exitCode).toBe(0);
+    expect(f.run("Stop", { last_assistant_message: "new stop" }).exitCode).toBe(0);
+    // A deadline can leave either capture in the hook spool. Finish through the same append path.
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+    try {
+      await drainHookCaptures(options, (input, receipt) => store.append(input, { receipt }));
+      store.drain();
+      expect(store.rows().map(r => r.excerpt).sort()).toEqual(["new start", "new stop", "old tool"]);
+    } finally { store.close(); }
+  } finally { f.close(); }
+}, 10_000);
+
 test("the SessionStart output stays within hook.context_bytes, and an invalid file keeps the hook working", async () => {
   const f = gitRig(), run = async () => (await runHook("SessionStart", { source: "startup", session_id: "s" }, { cwd: f.root, base: f.base }, { deadlineMs: 5000 })).output?.hookSpecificOutput.additionalContext ?? "";
   const full = Buffer.byteLength(await run()); expect(full).toBeGreaterThan(400);
@@ -321,6 +378,22 @@ const aged = (f: ReturnType<typeof rig>, ages: number[], project = f.project) =>
   }
 };
 const captureRows = (f: ReturnType<typeof rig>) => { const store = new CaptureStore({ memoryDir: f.base, project: f.project, readOnly: true }); try { return store.rows().length; } finally { store.close(); } };
+
+test("#1249: native ingest stores its row without aging older tool rows on refused settings", async () => {
+  const f = gitRig(), project = memoryProjectKey(f.root, { repositoryIsolation: true });
+  f.set({ "capture.tool_retention_days": 30 });
+  aged(f, [20], project);
+  f.set({ "capture.max_paths": -1 });
+  const file = join(f.root, "session.jsonl"), timestamp = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(file, [
+    { type: "session_meta", timestamp, payload: { id: "synthetic-session", cwd: f.root } },
+    { type: "response_item", timestamp, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "new answer" }] } },
+  ].map(row => JSON.stringify(row) + "\n").join(""));
+  expect((await ingestTranscript("codex", { base: f.base, cwd: f.root, files: [file] })).imported).toBe(1);
+  const store = new CaptureStore({ memoryDir: f.base, project, readOnly: true });
+  try { expect(store.rows().map(row => row.excerpt)).toEqual(["windowneedle age20", "new answer"]); }
+  finally { store.close(); }
+});
 
 test("gc refuses an invalid settings file before it removes anything, with explicit batches too", async () => {
   const f = rig(); f.set({ "capture.tool_retention_days": 40 }); aged(f, [30]);

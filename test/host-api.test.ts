@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ts from "typescript";
 import * as root from "../src/index.ts";
@@ -38,6 +39,35 @@ test("host API version range and v1 export signatures remain compatible", () => 
   compare(fingerprint(join(import.meta.dir, "../src/index.ts"), rootValues, rootTypes), expected.root, "root");
   compare(fingerprint(join(import.meta.dir, "../src/memory/platform.ts"), platformValues, platformTypes), expected.platform, "platform");
 }, 30_000);
+
+test("#1249: checkCaptureSettings validates only home settings without creating files or quoting stored values", () => {
+  const dir = mkdtempSync(join(tmpdir(), "amem-host-settings-")), home = join(dir, "memory"), file = join(home, "settings.json");
+  try {
+    expect(root.checkCaptureSettings(home)).toEqual({ ok: true });
+    expect(existsSync(home)).toBe(false);
+    mkdirSync(home);
+    expect(root.checkCaptureSettings(home)).toEqual({ ok: true });
+    expect(readdirSync(home)).toEqual([]);
+    writeFileSync(file, JSON.stringify({ "future.key": true, "capture.tool_retention_days": 30 }));
+    expect(root.checkCaptureSettings(home)).toEqual({ ok: true });
+    for (const [body, reason] of [
+      ["{private-marker", "plain JSON"],
+      [JSON.stringify({ "capture.max_paths": "private-marker" }), "capture.max_paths"],
+      [JSON.stringify({ "capture.tool_retention_days": 44, "capture.retention_days": 43 }), "capture.tool_retention_days must be at most capture.retention_days"],
+      [JSON.stringify({ "capacity.retention_ceiling_days": 43, "capacity.split_retention_floor_days": 44 }), "capacity.split_retention_floor_days"],
+    ] as const) {
+      writeFileSync(file, body);
+      const result = root.checkCaptureSettings(home);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.message).toContain(reason);
+        expect(result.message).not.toMatch(/private-marker|43|44/);
+      }
+      expect(readFileSync(file, "utf8")).toBe(body);
+      expect(readdirSync(home)).toEqual(["settings.json"]);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("a removed host export is reported with its name", () => {
   expect(() => fingerprint(join(import.meta.dir, "../src/index.ts"), ["host_export_removed_for_test"], []))
