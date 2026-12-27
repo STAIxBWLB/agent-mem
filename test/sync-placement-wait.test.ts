@@ -11,6 +11,7 @@ import { SYNC_STATE_FILE } from "../src/memory/sync-cadence.ts";
 import { readSyncStatus, SyncProgress } from "../src/memory/sync-progress.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { createPlacementInspectionFixture } from "./fakes/sync-placement-inspection.ts";
+import { observePlacement } from "./fakes/sync-progress-host.ts";
 
 // A second Bun process exchanges one line per rendezvous. The parent asks for a release
 // only after seeing actual contention, independent of process startup and machine speed.
@@ -54,6 +55,79 @@ function available(dir: string, home: string): boolean {
   acquired?.();
   return !!acquired;
 }
+
+for (const mode of ["release", "busy", "abort"] as const) {
+  test(`#1256: a package-root host can time a placement wait through ${mode}`, async () => {
+    const f = await createPlacementInspectionFixture();
+    try {
+      const holder = peer(f.home, [f.store.dir]), controller = new AbortController();
+      try {
+        holder.lock(); await holder.see("held");
+        const observed = await observePlacement(f.store, {
+          ...f.opts(), placementLockWaitMs: mode === "busy" ? 150 : 2000, signal: controller.signal,
+        }, () => {
+          if (mode === "release") holder.release();
+          if (mode === "abort") controller.abort();
+        });
+        expect(observed.pending).toBeUndefined();
+        expect(observed.waits).toHaveLength(1);
+        const { start, end, ms } = observed.waits[0]!;
+        expect(start).toMatchObject({ state: "running", lockWait: true });
+        expect(end.operationId).toBe(start.operationId);
+        expect(ms).toBeGreaterThanOrEqual(0);
+        if (mode === "release") {
+          expect(ms).toBeGreaterThan(0);
+          expect(end.state).toBe("running");
+          expect(end.lockWait).toBeUndefined();
+          expect(observed.last.state).toBe("succeeded");
+          expect(observed.result).toMatchObject({ ok: true, pushed: true });
+          expect(f.reachableIds()).toContain(f.ids.project!);
+        } else {
+          expect(end).toMatchObject({ state: "cancelled", lockWait: true });
+          expect(f.publications()).toHaveLength(0);
+          if (mode === "busy") {
+            expect(ms).toBeGreaterThan(0);
+            expect(end.skipped).toBe("busy");
+            expect(observed.result).toMatchObject({ ok: true, skipped: "busy", pushed: false });
+          } else {
+            expect(end.cause).toBe("cancelled");
+            expect(observed.result).toMatchObject({ ok: false, pushed: false, failure: { cause: "stopped" } });
+            expect(observed.result.skipped).toBeUndefined();
+          }
+        }
+      } finally { await holder.close(); }
+    } finally { f.close(); }
+  }, 60_000);
+}
+
+test("#1256: an uncontended package-root sync has no wait interval", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    const observed = await observePlacement(f.store, f.opts());
+    expect(observed.result).toMatchObject({ ok: true, pushed: true });
+    expect(observed.last.state).toBe("succeeded");
+    expect(observed.waits).toEqual([]);
+    expect(observed.pending).toBeUndefined();
+  } finally { f.close(); }
+}, 60_000);
+
+test("#1256: a sink throwing on contention leaves the same busy outcome as no observer", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    const holder = peer(f.home, [f.store.dir]);
+    try {
+      holder.lock(); await holder.see("held");
+      const options = { ...f.opts(), placementLockWaitMs: 50 };
+      const plain = await syncMemory(f.store, options);
+      expect(plain).toMatchObject({ ok: true, skipped: "busy", pushed: false });
+      let calls = 0;
+      const observed = await observePlacement(f.store, options, () => { calls++; throw Error("observer failed"); });
+      expect(calls).toBe(1);
+      expect(observed.result).toEqual(plain);
+      expect(f.publications()).toHaveLength(0);
+    } finally { await holder.close(); }
+  } finally { f.close(); }
+}, 60_000);
 
 test("#1222 AC1/2: placement root, home and target contention keep 50 ms host timers live and return busy before publication", async () => {
   const f = await createPlacementInspectionFixture();

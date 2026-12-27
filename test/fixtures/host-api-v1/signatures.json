@@ -1328,6 +1328,246 @@
       ],
       "constructors": []
     },
+    "SyncProgress": {
+      "type": "typeof SyncProgress",
+      "calls": [],
+      "constructors": [
+        "(options: SyncProgressOptions): SyncProgress"
+      ],
+      "members": {
+        "advance": {
+          "type": "(count?: number) => void",
+          "calls": [
+            "(count?: number): void"
+          ],
+          "constructors": []
+        },
+        "alive": {
+          "type": "() => void",
+          "calls": [
+            "(): void"
+          ],
+          "constructors": []
+        },
+        "counts": {
+          "type": "(counts: SyncProgressCounts) => void",
+          "calls": [
+            "(counts: SyncProgressCounts): void"
+          ],
+          "constructors": []
+        },
+        "deferFinish": {
+          "type": "(deferred: boolean) => void",
+          "calls": [
+            "(deferred: boolean): void"
+          ],
+          "constructors": []
+        },
+        "finish": {
+          "type": "(state: \"succeeded\" | \"failed\" | \"cancelled\", cause?: \"unavailable\" | \"bound\" | \"cancelled\" | \"unknown-outcome\" | undefined, category?: \"remote\" | \"epoch\" | \"source-selection\" | \"policy\" | \"writer-pin\" | \"size-bound\" | \"lock\" | \"other\" | undefined) => void",
+          "calls": [
+            "(state: \"succeeded\" | \"failed\" | \"cancelled\", cause?: \"unavailable\" | \"bound\" | \"cancelled\" | \"unknown-outcome\" | undefined, category?: \"remote\" | \"epoch\" | \"source-selection\" | \"policy\" | \"writer-pin\" | \"size-bound\" | \"lock\" | \"other\" | undefined): void"
+          ],
+          "constructors": []
+        },
+        "inventory": {
+          "type": "(value: SyncProgressInventory) => void",
+          "calls": [
+            "(value: SyncProgressInventory): void"
+          ],
+          "constructors": []
+        },
+        "lockWait": {
+          "type": "(waiting: boolean) => void",
+          "calls": [
+            "(waiting: boolean): void"
+          ],
+          "constructors": []
+        },
+        "operationId": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "phase": {
+          "type": "(phase: \"writer-verification\" | \"remote-verification\" | \"source-capture\" | \"policy-evaluation\" | \"dependency-decisions\" | \"artifact-construction\" | \"publication-plan\" | \"journal\" | \"publication\" | \"acknowledgment\" | \"import\" | \"receipt\", unit?: \"rows\" | \"records\" | \"objects\" | undefined, total?: number | undefined) => void",
+          "calls": [
+            "(phase: \"writer-verification\" | \"remote-verification\" | \"source-capture\" | \"policy-evaluation\" | \"dependency-decisions\" | \"artifact-construction\" | \"publication-plan\" | \"journal\" | \"publication\" | \"acknowledgment\" | \"import\" | \"receipt\", unit?: \"rows\" | \"records\" | \"objects\" | undefined, total?: number | undefined): void"
+          ],
+          "constructors": []
+        },
+        "proof": {
+          "type": "(complete: boolean) => void",
+          "calls": [
+            "(complete: boolean): void"
+          ],
+          "constructors": []
+        },
+        "skipBusy": {
+          "type": "() => void",
+          "calls": [
+            "(): void"
+          ],
+          "constructors": []
+        },
+        "snapshot": {
+          "type": "() => SyncProgressSnapshot",
+          "calls": [
+            "(): SyncProgressSnapshot"
+          ],
+          "constructors": []
+        }
+      }
+    },
+    "SyncProgressOptions": {
+      "type": "SyncProgressOptions",
+      "calls": [],
+      "constructors": [],
+      "members": {
+        "intervalMs": {
+          "type": "number | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "mono": {
+          "type": "(() => number) | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "now": {
+          "type": "(() => number) | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "operationId": {
+          "type": "string | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "sink": {
+          "type": "(snapshot: SyncProgressSnapshot) => void",
+          "calls": [
+            "(snapshot: SyncProgressSnapshot): void"
+          ],
+          "constructors": []
+        }
+      }
+    },
+    "SyncProgressSink": {
+      "type": "(snapshot: SyncProgressSnapshot) => void",
+      "calls": [
+        "(snapshot: SyncProgressSnapshot): void"
+      ],
+      "constructors": [],
+      "members": {}
+    },
+    "SyncProgressSnapshot": {
+      "type": "SyncProgressSnapshot",
+      "calls": [],
+      "constructors": [],
+      "members": {
+        "attempt": {
+          "type": "number",
+          "calls": [],
+          "constructors": []
+        },
+        "category": {
+          "type": "\"remote\" | \"epoch\" | \"source-selection\" | \"policy\" | \"writer-pin\" | \"size-bound\" | \"lock\" | \"other\" | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "cause": {
+          "type": "\"unavailable\" | \"bound\" | \"cancelled\" | \"unknown-outcome\" | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "completed": {
+          "type": "number | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "counts": {
+          "type": "SyncProgressCounts | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "elapsedMs": {
+          "type": "number",
+          "calls": [],
+          "constructors": []
+        },
+        "inventory": {
+          "type": "SyncProgressInventory | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "lastAliveUnixMs": {
+          "type": "number",
+          "calls": [],
+          "constructors": []
+        },
+        "lastWorkProgressUnixMs": {
+          "type": "number",
+          "calls": [],
+          "constructors": []
+        },
+        "lockWait": {
+          "type": "true | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "operationId": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "phase": {
+          "type": "\"writer-verification\" | \"remote-verification\" | \"source-capture\" | \"policy-evaluation\" | \"dependency-decisions\" | \"artifact-construction\" | \"publication-plan\" | \"journal\" | \"publication\" | \"acknowledgment\" | \"import\" | \"receipt\"",
+          "calls": [],
+          "constructors": []
+        },
+        "phaseElapsedMs": {
+          "type": "number",
+          "calls": [],
+          "constructors": []
+        },
+        "proofs": {
+          "type": "{ complete: number; fence: number; }",
+          "calls": [],
+          "constructors": []
+        },
+        "schema": {
+          "type": "\"agent-mem.sync-progress/v1\"",
+          "calls": [],
+          "constructors": []
+        },
+        "skipped": {
+          "type": "\"busy\" | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "startedUnixMs": {
+          "type": "number",
+          "calls": [],
+          "constructors": []
+        },
+        "state": {
+          "type": "\"running\" | \"succeeded\" | \"failed\" | \"cancelled\" | \"interrupted\"",
+          "calls": [],
+          "constructors": []
+        },
+        "total": {
+          "type": "number | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "unit": {
+          "type": "\"rows\" | \"records\" | \"objects\" | undefined",
+          "calls": [],
+          "constructors": []
+        }
+      }
+    },
     "BoundProfile": {
       "type": "BoundProfile",
       "calls": [],
@@ -12294,6 +12534,48 @@
             "constructors": []
           }
         }
+      },
+      "memory/sync-progress.ts:SyncProgressOptions": {
+        "type": "SyncProgressOptions",
+        "calls": [],
+        "constructors": [],
+        "members": {
+          "sink": {
+            "type": "(snapshot: SyncProgressSnapshot) => void",
+            "calls": [
+              "(snapshot: SyncProgressSnapshot): void"
+            ],
+            "constructors": []
+          },
+          "intervalMs": {
+            "type": "number | undefined",
+            "calls": [],
+            "constructors": []
+          },
+          "now": {
+            "type": "(() => number) | undefined",
+            "calls": [],
+            "constructors": []
+          },
+          "mono": {
+            "type": "(() => number) | undefined",
+            "calls": [],
+            "constructors": []
+          },
+          "operationId": {
+            "type": "string | undefined",
+            "calls": [],
+            "constructors": []
+          }
+        }
+      },
+      "memory/sync-progress.ts:SyncProgressSink": {
+        "type": "(snapshot: SyncProgressSnapshot) => void",
+        "calls": [
+          "(snapshot: SyncProgressSnapshot): void"
+        ],
+        "constructors": [],
+        "members": {}
       },
       "memory/sync-placement-format.ts:PlacementProfile": {
         "type": "PlacementProfile",

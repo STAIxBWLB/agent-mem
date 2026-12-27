@@ -105,6 +105,7 @@ Run `amem mcp --skills` to opt in to [serving bundled skills over MCP](docs/cont
 - [CLI reference](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/cli.md): configuration and privacy policy, review, console, capture and search, repo scope, project shards, doctor, library, session MCP
 - [Recall, consolidation and records](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/recall.md)
 - [Generation migration, prune and sync placement](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/sync.md), [curated shard migration](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/curated-shard-migration.md)
+- [Measure placement lock waits with `SyncProgress`](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/sync.md#observing-placement-lock-waits-from-a-host)
 - [Contracts](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/contracts.md) and [purging a leaked entry](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/purge.md)
 - [Development and publishing](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/development.md)
 
