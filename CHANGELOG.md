@@ -22,7 +22,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - A placement sync with nothing to import no longer clears the curated startup brief. Refs #1229.
 - Expired Records are removed even when the oldest rows of a capture database are waiting to be archived. Refs #1206.
-- `amem capture compact` names the project whose `rows_tool_at` index has an unexpected definition. JSON returns `reason: "tool_index_mismatch"` with `project` and `message`. amem does not repair the index. See [manual recovery](docs/cli.md) for the steps. Refs #1205.
+- `amem capture compact` names the project whose `rows_tool_at` index has an unexpected definition. JSON returns `reason: "tool_index_mismatch"` with `project` and `message`. amem does not repair the index. See [Prune and compact local capture](docs/cli.md#prune-and-compact-local-capture) for the manual steps. Refs #1205.
 - When `amem purge --resume` finds leftover brief files from an interrupted 0.67.0 purge, each refusal lists at most 64 of them. Remove the listed files and run it again until it finishes. Refs #1211.
 - Hook metrics record `drainStopReason: "deadline"` when a hook stops or skips stored captures because its time ran out. The installed hook check uses this to tell captures that are still pending from missing ones. Refs #1146.
 
