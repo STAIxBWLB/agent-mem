@@ -293,43 +293,82 @@ async function runCell(root: string, shape: Shape, mode: ScreenMode, probes: boo
   return rows;
 }
 
-function child<T = Awaited<ReturnType<typeof runCell>>>(args: string[], timeout: number): T {
+class MeasurementError extends Error {}
+
+function child<T = Awaited<ReturnType<typeof runCell>>>(args: string[], timeout: number, label: string, retry = "--self-check"): T {
+  const failure = (cause: string) => new MeasurementError(`${label} - ${cause}. Rerun bun scripts/measure-placement-sync.ts ${retry}`);
   const temp = mkdtempSync(join(tmpdir(), "placement-child-"));
   try {
-    const result = Bun.spawnSync([process.execPath, "--no-env-file", ...args], {
-      cwd: repo, env: { PATH: process.env.PATH, TMPDIR: temp, HOME: temp, XDG_CONFIG_HOME: temp, AGENTHUB_HOME: temp,
-        AMEM_HOME: join(temp, "empty"), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0" },
-      stdout: "pipe", stderr: "pipe", timeout, stdin: "ignore",
-    });
-    // Never relay child diagnostics, which can contain paths or serialized fixture data.
+    let result;
+    try {
+      result = Bun.spawnSync([process.execPath, "--no-env-file", ...args], {
+        cwd: repo, env: { PATH: process.env.PATH, TMPDIR: temp, HOME: temp, XDG_CONFIG_HOME: temp, AGENTHUB_HOME: temp,
+          AMEM_HOME: join(temp, "empty"), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0" },
+        stdout: "pipe", stderr: "pipe", timeout, stdin: "ignore",
+      });
+    } catch { throw failure("Cannot start the measurement child. Check the Bun installation"); }
+    // Never relay raw child diagnostics or JSON parser errors. Both can contain paths or fixture data.
+    if (result.exitedDueToTimeout) throw failure(`Child exceeded ${timeout} ms. Check host load`);
+    if (result.signalCode) throw failure(`Child stopped by ${result.signalCode}. Check host limits`);
     if (result.exitCode !== 0) {
-      const detail = result.stderr.toString().match(/probe-error [a-zA-Z0-9:._ -]+/)?.[0] ?? "child failed";
-      throw Error(result.exitedDueToTimeout ? "cell timeout" : detail);
+      if (result.stderr.toString().split("\n").includes("probe-error")) {
+        throw failure("Measurement probe failed. Check the probe anchors and fixture assertions");
+      }
+      throw failure(`Child startup failed or ended before reporting a result (exit ${result.exitCode}). Check dependencies with bun install`);
     }
-    return JSON.parse(result.stdout.toString()) as T;
+    let output;
+    try { output = JSON.parse(result.stdout.toString()); }
+    catch { throw failure("Malformed child JSON. Check for extra output on stdout"); }
+    if (args[1] === "--child" && (!Array.isArray(output) || output.length !== 2 ||
+        output[0]?.pass !== "cold" || output[1]?.pass !== "warm")) {
+      throw failure("Expected cold and warm results. Check the measurement child's output format");
+    }
+    return output as T;
   } finally { rmSync(temp, { recursive: true, force: true }); }
 }
 
 function selfCheck() {
+  assert.throws(() => matrixCases(["singel"]), /Unknown --matrix case "singel".*single/);
   // The #417 benchmark is a separate control for the existing policy timer, not a matrix writer fixture.
-  const control = child<{ ok: boolean; evaluations: number }>(["scripts/bench-placement-sync.ts", "--rows", "16", "--roots", "1", "--progress", "--deterministic"], 120_000);
-  assert(control.ok && control.evaluations > 0);
+  const control = child<{ ok: boolean; evaluations: number }>(
+    ["scripts/bench-placement-sync.ts", "--rows", "16", "--roots", "1", "--progress", "--deterministic"],
+    120_000, "Policy control (deterministic)",
+  );
+  if (!control?.ok || !(control.evaluations > 0)) {
+    throw new MeasurementError("Policy control (deterministic) returned no evaluations. Check bench-placement-sync.ts and rerun --self-check");
+  }
   for (const mode of modes) {
-    const runs = ["plain", "observed"].map(kind => child([import.meta.path, "--child", "small", mode, kind], 180_000));
+    const runs = ["plain", "observed"].map(kind =>
+      child([import.meta.path, "--child", "small", mode, kind], 180_000, `small (${mode}, ${kind})`));
     const outcomes = runs.map(run => run.map(({ pass, before, after }) => ({ pass, before, after })));
     assert.deepEqual(outcomes[0], outcomes[1]);
     console.log(JSON.stringify({ mode, check: "ok", result: runs[1] }));
   }
 }
 
-function measurePlacementSync(only?: string) {
+function matrixCases(names: string[]) {
+  const choices = Object.keys(shapes);
+  const [name, extra] = names;
+  if (name === undefined) return choices;
+  const unknown = !Object.hasOwn(shapes, name);
+  const rejected = unknown ? name : extra;
+  if (rejected !== undefined) {
+    // Echo a mistyped case name, never a path or arbitrary terminal input.
+    const shown = /^[a-zA-Z0-9_-]{0,64}$/.test(rejected) ? JSON.stringify(rejected) : "(redacted)";
+    throw new MeasurementError(`${unknown ? "Unknown" : "Extra"} --matrix case ${shown}. Choose one of ${choices.join(", ")} or omit the case to run all`);
+  }
+  return names;
+}
+
+function measurePlacementSync(names: string[]) {
   const stop = Math.min(Date.now() + 90 * 60_000, Number(process.env.AMEM_BENCH_STOP_MS ?? Infinity));
-  for (const name of only ? [only] : Object.keys(shapes)) {
-    assert(Object.hasOwn(shapes, name));
+  for (const name of names) {
     for (const trial of [1, 2]) for (const mode of modes) {
+      // Cap each child at ten minutes so a stalled trial cannot consume the full 90-minute budget.
       const timeout = Math.min(stop - Date.now(), 600_000);
-      assert(timeout > 0, "matrix time limit");
-      const result = child([import.meta.path, "--child", name, mode, "observed"], timeout);
+      const label = `${name} (${mode}, trial ${trial})`;
+      if (!(timeout > 0)) throw new MeasurementError(`${label} - matrix time budget unavailable. Check AMEM_BENCH_STOP_MS and rerun --matrix ${name}`);
+      const result = child([import.meta.path, "--child", name, mode, "observed"], timeout, label, `--matrix ${name}`);
       for (const row of result) console.log(JSON.stringify({ name, trial, ...row }, (_, v) => typeof v === "number" ? round(v) : v));
     }
   }
@@ -337,17 +376,23 @@ function measurePlacementSync(only?: string) {
 
 if (import.meta.main) {
   const [command, name, mode, kind] = process.argv.slice(2);
-  if (command === "--self-check") selfCheck();
-  else if (command === "--matrix") measurePlacementSync(name);
-  else if (command === "--child" && name && (name === "small" || Object.hasOwn(shapes, name)) && (mode === "deterministic" || mode === "host")) {
+  if (command === "--self-check" || command === "--matrix") {
+    try {
+      if (command === "--self-check") selfCheck();
+      else measurePlacementSync(matrixCases(process.argv.slice(3)));
+    } catch (error) {
+      if (!(error instanceof MeasurementError)) throw error;
+      console.error(error.message);
+      process.exitCode = 1;
+    }
+  } else if (command === "--child" && name && (name === "small" || Object.hasOwn(shapes, name)) && (mode === "deterministic" || mode === "host")) {
     const root = mkdtempSync(join(tmpdir(), "placement-sync-"));
     try {
       Object.assign(process.env, { HOME: root, AGENTHUB_HOME: root, XDG_CONFIG_HOME: root, AMEM_HOME: join(root, "memory") });
       const result = await runCell(root, name === "small" ? small : shapes[name]!, mode, kind === "observed");
       console.log(JSON.stringify(result, (_, v) => typeof v === "number" ? round(v) : v));
-    } catch (error) {
-      const frames = (error instanceof Error ? error.stack : "")?.match(/[a-z-]+[.]ts:\d+:\d+/g)?.slice(0, 5) ?? [];
-      console.error("probe-error " + frames.join(" "));
+    } catch {
+      console.error("probe-error");
       process.exitCode = 1;
     } finally { rmSync(root, { recursive: true, force: true }); }
   } else throw Error("Use --self-check or --matrix [case]");
