@@ -37,12 +37,15 @@ import { deepStrictEqual, throws } from "node:assert";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
+import { hookCaptureScope, readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
 import { readShardDescriptor, shardKeyHash } from "../src/memory/shard.ts";
 import { reapProof, type ReapProof } from "../src/setup-hook-runtime.ts";
 export { reapProof, type ReapProof };
 import { processGroupLiveness, processLiveness } from "../src/memory/platform.ts";
 import { R2_WALL_MAX_MS } from "./budget-attempt.ts";
+import { inspectWorkloadAccounting, readWorkloadDatabase, type WorkloadRow } from "./hook-drain-accounting.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
 import { hookFixture, workMarker } from "../test/fakes/hooks-fixture.ts";
 
 export const equivalenceEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
@@ -98,7 +101,8 @@ const DEADLINE_EXIT_BOUND_MS = 20_000;
 
 /** Fields only the volatile wrapper carries: a row's identity and clock, never its content. */
 const VOLATILE_ROW_FIELDS = ["id", "at", "session"] as const;
-/** Metric fields a stage must not move. wallMs, rssMB, rawRssMB, drainStartMs and at are timers or memory, compared apart. */
+/** Metric fields a stage must not move. Compare clocks and memory apart. A worker can hit
+ * its deadline after saving the capture, so drainStopReason is timing evidence for recovery. */
 const METRIC_COMPARED = ["abandonedChildren", "captureDrops", "captureDropReason", "drainSkipped", "drained", "recapShown", "recapSkip", "rssScope", "rssSources", "transcriptOffset", "transcriptStopReason"] as const;
 
 const stagePatches = () => [
@@ -627,7 +631,7 @@ export interface RecoveryInventory { spoolComplete: boolean; backlogRows: number
  * What a successful recovery must leave, read from the store's rows rather than from a count of one substring: each of
  * the four staged backlog records exactly once, and the killed call's own row exactly once.
  */
-export function recoveryInventory(rows: readonly Record<string, unknown>[], event: string, spoolComplete: boolean): RecoveryInventory {
+export function recoveryInventory(rows: readonly { event?: unknown; excerpt?: unknown }[], event: string, spoolComplete: boolean): RecoveryInventory {
   const counts = [0, 1, 2, 3].map(index => rows.filter(row => JSON.stringify(row).includes(`aot backlog ${index}`)).length);
   return { spoolComplete, backlogRows: counts.reduce((total, count) => total + count, 0), backlogOnce: counts.every(count => count === 1),
     stopRows: rows.filter(row => row.event === event).length };
@@ -644,11 +648,204 @@ export function reapTiming(metric: Metric | undefined): { killAtMs?: number; bou
     ...(workerExitObserved === undefined ? {} : { workerExitObserved }) };
 }
 
+interface RecoveryStep {
+  call: number | "library";
+  saved: number;
+  pending: number;
+  capturePending: number;
+  acknowledged: number;
+  deadline: boolean;
+}
+
+// A stored row and its unretired publication are one capture only if the normalized
+// contents and the receipt behind spool_id both match. Reuse the budget probe's proof.
+export function deadlineInventory(f: Fixture, event: string, calls: number) {
+  const { base, cwd, project } = f;
+  const previous = process.env.HOME;
+  let scope: string | undefined;
+  try { process.env.HOME = f.env.HOME; scope = hookCaptureScope(cwd, base); }
+  finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
+  if (!scope) throw Error("missing fixture scope");
+  const store = new CaptureStore({ memoryDir: base, project, cwd, readOnly: true });
+  const captureDir = store.dir;
+  store.close();
+  const database = readWorkloadDatabase(captureDir);
+  const session = captureSessionKey("aot-deadline");
+  const expected: WorkloadRow[] = Array.from({ length: 4 }, (_, i) =>
+    ({ event: "PostToolUse", agent: "claude", excerpt: `aot backlog ${i}`, session }));
+  expected.push({ event, agent: "claude", excerpt: "", session });
+  for (let i = 99; i < 99 + calls; i++) expected.push({ event: "PostToolUse", agent: "claude",
+    excerpt: `echo ${i}\naot ${i}`, session: captureSessionKey(`aot-PostToolUse-${i}`) });
+  const seedRows = database.filter(row => row.agent === "fixture" && row.event === "PostToolUse" && row.excerpt === "p3 public capture fixture").length;
+  if (seedRows !== 1) throw Error("missing or duplicated seed");
+  const invocation = (row: WorkloadRow) => expected.findIndex(e =>
+    e.event === row.event && e.excerpt === row.excerpt && e.session === row.session) + 1;
+  const proof = inspectWorkloadAccounting({ database, captureDir, base, cwd, project, scope, baselineRows: 1,
+    expected: expected.length, countedRetirements: 0, workload: new Map(expected.map((row, i) => [i + 1, row])), invocation });
+  // A capture segment acknowledges a drain even when SQLite was busy. A
+  // segment awaiting retirement after commit must not earn a second credit.
+  const savedSlots = database.map(invocation).filter(Boolean);
+  const durable = new Set(savedSlots);
+  for (const row of proof.pendingRecords) if (row.location === "capture") durable.add(row.id);
+  const spool = readHookSpoolStatus(base);
+  const pending = spool.active.files + spool.reserve.files;
+  const captureFiles = join(captureDir, "spool");
+  const segments = existsSync(captureFiles) ? readdirSync(captureFiles).filter(name => name !== ".writing").length : 0;
+  const inventory = recoveryInventory(database, event, spool.complete);
+  const followups = expected.slice(5).map(item => database.filter(row => row.event === item.event && row.excerpt === item.excerpt).length);
+  const missingSlots = proof.missingInvocations.map(id => id < 5 ? `backlog-${id - 1}` : id === 5 ? event : `follow-up-${id - 5}`);
+  const stop = proof.pendingRecords.find(row => row.id === 5);
+  const publication = stop?.handoffFrom ?? stop?.location ?? (inventory.stopRows ? "saved" : "absent");
+  return { seedRows, rows: database.length, inventory, followups, pending, segments, saved: proof.databaseRows, missingSlots, publication,
+    acknowledged: proof.acknowledgedPendingRows, missing: proof.unaccountedItems, duplicates: proof.duplicateItems,
+    complete: proof.accountingComplete && spool.complete, capturePending: proof.capturePendingRows,
+    savedSlots, durableSlots: [...durable], durable: durable.size };
+}
+
+// Collect metric, reap and storage evidence in the same bounded read. Only
+// the numeric inventory, fixed reasons and verified worker proofs leave it.
+export function recoverySnapshot(f: Fixture, event: string, calls: number, before?: number) {
+  const rows = readMetrics(f.base);
+  const metrics = before === undefined ? [] : rows.slice(before).filter(row => row.kind === "hook");
+  const metric = metrics[0], proof = metric?.abandonedChildren ? reapProof(metric) : undefined;
+  let error: string | undefined;
+  if (before !== undefined) {
+    if (!metric || metrics.length !== 1 || metric.captureDrops) error = "unproved capture";
+    else if (metric.abandonedChildren && (!proof || !workersGone(proof))) error = "unproved recovery reap";
+  }
+  return { state: deadlineInventory(f, event, calls), metricCount: rows.length,
+    deadline: metric?.drainStopReason === "deadline", proof, error };
+}
+
+// SQLite and filesystem reads are synchronous. Bound each snapshot by the
+// remaining recovery budget, including the initial and post-replay snapshots.
+export function boundedSnapshot(f: Fixture, event: string, calls: number, timeout: number, before?: number) {
+  const code = `import {recoverySnapshot} from ${JSON.stringify(import.meta.path)};
+    const {fixture,event,calls,before}=await Bun.stdin.json();
+    console.log(JSON.stringify(recoverySnapshot(fixture,event,calls,before)));`;
+  const fixture = { base: f.base, project: f.project, cwd: f.cwd, env: { HOME: f.env.HOME } };
+  const r = Bun.spawnSync([process.execPath, "--smol", "-e", code], { cwd: f.cwd,
+    env: { ...f.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, timeout, stdout: "pipe", stderr: "pipe",
+    stdin: Buffer.from(JSON.stringify({ fixture, event, calls, before })) });
+  if (r.exitCode !== 0 || r.signalCode || r.stderr.length) throw Error("recovery inventory failed or timed out");
+  return JSON.parse(r.stdout.toString()) as ReturnType<typeof recoverySnapshot>;
+}
+
+/** A last replay proves durability, never the ability of the next installed hook to drain under load.
+ * Run it in a child so the bound also covers synchronous store operations. */
+function libraryReplay(f: Fixture, timeout: number) {
+  const code = `import {drainHookCaptures} from ${JSON.stringify(join(import.meta.dir, "../src/hook-spool.ts"))};
+    import {CaptureStore} from ${JSON.stringify(join(import.meta.dir, "../src/memory/capture.ts"))};
+    const {base,project,cwd}=await Bun.stdin.json();
+    const store=new CaptureStore({memoryDir:base,project,cwd,busyTimeoutMs:0});
+    try {
+      const drained=await drainHookCaptures({base,project,cwd}, (input,receipt,options)=>store.append(input,options));
+      if(drained.blocked || store.drain().skipped) throw Error("incomplete replay");
+    } finally {store.close();}`;
+  const result = Bun.spawnSync([process.execPath, "--smol", "-e", code], { cwd: f.cwd,
+    env: { ...f.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, timeout, stdout: "pipe", stderr: "pipe",
+    stdin: Buffer.from(JSON.stringify({ base: f.base, cwd: f.cwd, project: f.project })) });
+  if (result.exitCode !== 0 || result.signalCode || result.stderr.length || result.stdout.length) throw Error("library drain failed");
+}
+
+interface KilledCall {
+  exit: number | null;
+  signal: string | null;
+  bound: boolean;
+  workerStopped: boolean;
+  metric?: Metric;
+}
+
+export async function recoverDeadline(f: Fixture, event: "Stop" | "SessionEnd", recovery: Arm, killed?: KilledCall) {
+  const end = performance.now() + 40_000, recoveryReaps: ReapProof[] = [], recoverySteps: RecoveryStep[] = [];
+  let recoveryCalls = 0, hookSaved = 0, libraryDrain = false;
+  let state: ReturnType<typeof deadlineInventory> | undefined;
+  const { dispatchMs, intakeMs, stageEndMs } = hookProgress(killed?.metric);
+  // The isolated fixture has just four tiny backlog files, so the capacity helper
+  // cannot run. Entering hookWorker here follows a successful spool rename.
+  // Dispatch without completed intake proves no stage, never the reason intake ended.
+  const initial = {
+    started: killed?.metric ? true : null, intakeComplete: dispatchMs === undefined ? null : intakeMs !== undefined,
+    stageComplete: stageEndMs !== undefined || killed?.workerStopped ? true : dispatchMs === undefined ? null : false,
+    workerStopped: killed?.workerStopped, exit: killed?.exit, signal: killed?.signal, bound: killed?.bound,
+  };
+  let publication: ReturnType<typeof deadlineInventory>["publication"] | undefined;
+  let reason = "inventory";
+  const fail = (code: string): never => { reason = code; throw Error(code); };
+  const remaining = () => {
+    const ms = Math.min(10_000, Math.floor(end - performance.now()));
+    return ms > 0 ? ms : fail("recovery timeout");
+  };
+  const inspect = (before?: number) => {
+    reason = "inventory";
+    state = undefined;
+    const snapshot = boundedSnapshot(f, event, recoveryCalls, remaining(), before);
+    remaining();
+    state = snapshot.state;
+    if (snapshot.error) fail(snapshot.error);
+    if (snapshot.proof) recoveryReaps.push(...snapshot.proof);
+    publication ??= state.publication;
+    if (state.missing) {
+      if (state.missingSlots.includes(event)) {
+        if (initial.stageComplete || publication !== "absent") fail("published capture disappeared");
+        if (!recoveryCalls && initial.intakeComplete === false && state.inventory.spoolComplete)
+          fail("the killed call never staged its capture");
+        fail("missing capture (cause unclear)");
+      }
+      fail("missing capture");
+    }
+    if (state.duplicates) fail("duplicated capture");
+    if (!state.complete) fail("incomplete inventory");
+    return snapshot;
+  };
+  try {
+    let snapshot = inspect();
+    let current = snapshot.state;
+    while (current.pending && recoveryCalls < 3) {
+      const result = Bun.spawnSync([...recovery.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env, ...recovery.env },
+        stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: remaining() });
+      recoveryCalls++;
+      if (result.exitCode !== 0 || result.signalCode || result.stderr.length || result.stdout.length) fail("unclean recovery exit");
+      const previous = current;
+      snapshot = inspect(snapshot.metricCount);
+      current = snapshot.state;
+      const { saved, pending, capturePending, acknowledged } = current;
+      recoverySteps.push({ call: recoveryCalls, saved, pending, capturePending, acknowledged, deadline: snapshot.deadline });
+      // A new acknowledgement must not hide another slot going backwards.
+      if (previous.savedSlots.some(id => !current.savedSlots.includes(id)) ||
+          previous.durableSlots.some(id => !current.durableSlots.includes(id))) fail("saved capture disappeared");
+      if (current.durable === previous.durable && !snapshot.deadline)
+        fail("no progress without recorded deadline");
+      hookSaved += saved - previous.saved;
+    }
+    if (current.pending || current.segments) {
+      libraryDrain = true;
+      reason = "library drain failed";
+      libraryReplay(f, remaining());
+      current = inspect().state;
+      const { saved, pending, capturePending, acknowledged } = current;
+      recoverySteps.push({ call: "library", saved, pending, capturePending, acknowledged, deadline: false });
+    }
+    remaining();
+    if (current.pending || current.segments || current.saved !== 5 + recoveryCalls || current.rows !== 6 + recoveryCalls ||
+        !current.inventory.backlogOnce || current.inventory.stopRows !== 1 || !current.followups.every(n => n === 1)) fail("incomplete recovery");
+    return { killedCall: { ...initial, publication }, recoveryCalls, recoveredRows: current.rows, recoveredBacklog: current.inventory.backlogRows, recovered: current.inventory,
+      spoolAfterRecovery: current.pending, recoverySteps, hookSaved, libraryDrain,
+      ...(libraryDrain ? { recoveryLimit: "Library replay proves durability. A later installed hook has not been shown to drain these captures." } : {}),
+      ...(recoveryReaps.length ? { recoveryReaps } : {}) };
+  } catch {
+    console.error(JSON.stringify({ kind: "deadline-recovery-failure", event, killedCall: { ...initial, publication }, recoveryCalls, ...state, recoverySteps, libraryDrain, reason }));
+    throw Error(`The deadline recovery calls must also save their own captures exactly once (${reason})`);
+  }
+}
+
 export interface DeadlineObservation {
   arm: string; event: string; exit: number | null; hookExit: "exit" | "bound"; signal: string | null; wallMs: number;
   stopped: number[]; workerPattern: string; command?: string; selection: { polls: number; ambiguous: number };
   survivorsAfterExit: number; timing?: { killAtMs?: number; boundedWaitReturnAtMs?: number; workerExitObserved?: number };
   metric: Metric | undefined; spoolAfter: number; recoveryCalls: number; recoveredRows: number; recoveredBacklog: number;
+  killedCall?: Awaited<ReturnType<typeof recoverDeadline>>["killedCall"];
+  recoverySteps?: RecoveryStep[]; hookSaved?: number; libraryDrain?: boolean; recoveryLimit?: string;
   recovered: RecoveryInventory; spoolAfterRecovery: number; recoveryReaps?: ReapProof[];
 }
 
@@ -708,50 +905,13 @@ export async function observeDeadline(arm: Arm, pattern: string, recovery: Arm, 
     for (const pid of stopped) if (stillWorker(pid)) { try { process.kill(pid, "SIGCONT"); } catch { /* exited between the checks */ } }
     const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
     const spoolAfter = readHookSpoolStatus(f.base);
-    // The kill must not cost the staged capture: ordinary calls drain what the killed call left pending. One call is
-    // not always enough, because each ordinary call has a 140 ms handler budget and a cold store with a
-    // staged backlog can spend that budget before the last spool file, so recovery is repeated until the spool is empty
-    // and the count is recorded beside the rows. Durability is what the kill must not cost; the number of calls it takes
-    // is not a property of the stage.
-    let recoveryCalls = 0, spoolAfterRecovery = spoolAfter;
-    const recoveryReaps: ReapProof[] = [];
-    for (; recoveryCalls < 3 && spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files > 0; recoveryCalls++) {
-      const previousMetrics = readMetrics(f.base).length;
-      const recoveryResult = Bun.spawnSync([...recovery.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env, ...recovery.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
-      if (recoveryResult.exitCode !== 0 || recoveryResult.signalCode || recoveryResult.stderr.length || recoveryResult.stdout.length)
-        throw new Error("The deadline recovery hook did not exit cleanly");
-      if (recovery.env.AMEM_REAP_DIAGNOSTIC === "1") {
-        const recoveryMetric = readMetrics(f.base).slice(previousMetrics).filter(row => row.kind === "hook").at(-1);
-        if (!recoveryMetric || recoveryMetric.captureDrops)
-          throw new Error("The deadline recovery hook has unproved capture");
-        if (recoveryMetric.abandonedChildren) {
-          const proof = reapProof(recoveryMetric);
-          if (!proof) throw new Error("The deadline recovery hook has unproved worker identity or kill");
-          recoveryReaps.push(...proof);
-        }
-      }
-      spoolAfterRecovery = readHookSpoolStatus(f.base);
-    }
-    const recovered = await captureRows(f);
-    // In addition to the original seed, expect the four staged backlog rows, the killed call's
-    // own row and one row for each recovery call.
-    const inventory = recoveryInventory(recovered, event, spoolAfterRecovery.complete);
-    const expectedFollowups = Array.from({ length: recoveryCalls }, (_, i) => `echo ${99 + i}\naot ${99 + i}`);
-    const seedRows = recovered.filter(row => row.agent === "fixture" && row.excerpt === "p3 public capture fixture").length;
-    const followupsOnce = seedRows === 1 && recovered.length === 6 + recoveryCalls && expectedFollowups.every(excerpt =>
-      recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length === 1);
-    if (!followupsOnce) {
-      console.error(JSON.stringify({ kind: "deadline-recovery-failure", event, recoveryCalls, seedRows,
-        rows: recovered.length, inventory, pending: spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files,
-        followups: expectedFollowups.map(excerpt => recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length) }));
-      throw new Error("The deadline recovery calls must also save their own captures exactly once");
-    }
+    const recovered = await recoverDeadline(f, event, recovery, {
+      metric, exit, signal: signalName(child.signalCode), bound: outcome === "bound", workerStopped: stopped.length > 0,
+    });
     const timing = reapTiming(metric);
     return { arm: arm.name, event, exit, hookExit: outcome === "bound" ? "bound" : "exit", signal: signalName(child.signalCode), wallMs, stopped,
       workerPattern: pattern, ...(command ? { command } : {}), selection, survivorsAfterExit, ...(timing ? { timing } : {}), metric,
-      spoolAfter: spoolAfter.active.files + spoolAfter.reserve.files, recoveryCalls, recoveredRows: recovered.length, recoveredBacklog: inventory.backlogRows,
-      recovered: inventory, spoolAfterRecovery: spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files,
-      ...(recoveryReaps.length ? { recoveryReaps } : {}) };
+      spoolAfter: spoolAfter.active.files + spoolAfter.reserve.files, ...recovered };
   } finally {
     // A worker the parent abandoned (or this harness stopped after the hook exited) must not be left suspended.
     for (const pid of stopped) if (stillWorker(pid)) { try { process.kill(pid, "SIGCONT"); process.kill(pid, "SIGKILL"); } catch { /* exited between the checks */ } }

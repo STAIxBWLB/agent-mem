@@ -7,7 +7,7 @@ import { RECORD_INSTRUCTION_BYTES, RECORD_INSTRUCTIONS, recordInstructionVariant
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { fileURLToPath } from "node:url";
 import { resolveHookProjectAsync, type HookProjectReceipt } from "./hook-project.ts";
-import { hookProcessSignature, type HookNativeUsage } from "./hook-native.ts";
+import { hookProcessSignature, hookMetadataDeadline, type HookNativeUsage } from "./hook-native.ts";
 import { resolveAlias } from "./memory/aliases.ts";
 import { combineRssSources, countedRssSources, emptyRssSources, hookRssReading, rssSource, type HookRssSources } from "./hook-resources.ts";
 import { HookWorkerRss } from "./hook-rss-wire.ts";
@@ -265,14 +265,16 @@ async function parentProject(options: HookOptions, base: string, deadline: numbe
   const cwd = realPath(options.cwd);
   const scope = hookCaptureScope(cwd, base);
   const usage: HookNativeUsage = { rssKB: 0, rawRssKB: 0, rssSources: emptyRssSources() };
-  let project: string | undefined, receipt: HookProjectReceipt | undefined;
+  let project: string | undefined, receipt: HookProjectReceipt | undefined, expired = false;
   try {
     project = await resolveHookProjectAsync({ cwd, base, scope, timeRemaining: () => deadline - performance.now(), maintainCache: true, prefetch: true,
       onResolved: value => { receipt = value; } }, usage);
-  } catch { /* All native finally/reap barriers have completed before this returns. */ }
+  } catch (error) {
+    expired = error instanceof Error && error.cause === hookMetadataDeadline;
+  }
   if (project === undefined && scope !== undefined) try { quarantineHookScope({ cwd, base, scope }); }
   catch { /* Failed maintenance cannot change native fail-open behavior or its accounting. */ }
-  return { cwd, scope, project, receipt, usage };
+  return { cwd, scope, project, receipt, usage, expired };
 }
 
 // A killed worker still stuck in I/O is unref'd after 10 ms and counted as abandoned.
@@ -318,15 +320,21 @@ let hookRuntime = "parent";
 let stageEndMs: number | undefined, projectStartMs: number | undefined, projectEndMs: number | undefined, projectReceipt: boolean | undefined;
 
 // Read the optional scan before the receipt. Kill the group at the deadline.
-async function hookWorker(options: HookOptions, base: string, deadline: number, pending: PendingHookCapture, event: string, transcript?: unknown, session?: string, observation?: TranscriptObservation): Promise<{ context: string; rssKB: number; rawRssKB: number; captured: boolean; valid: boolean; rssSources?: HookRssSources; transcript?: HookTranscriptProgress }> {
+async function hookWorker(evidence: DrainEvidence, options: HookOptions, base: string, deadline: number, pending: PendingHookCapture, event: string, transcript?: unknown, session?: string, observation?: TranscriptObservation): Promise<{ context: string; rssKB: number; rawRssKB: number; captured: boolean; valid: boolean; rssSources?: HookRssSources; transcript?: HookTranscriptProgress }> {
   if (compiled) stageEndMs = performance.now() - hookStartedAt;
   const workDeadline = deadline - WORKER_CLEANUP_MS;
-  if (options.policy?.host || workDeadline - performance.now() < 5) return { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false };
   const early = transcript !== undefined;
+  if (options.policy?.host || workDeadline - performance.now() < 5) {
+    if (!early && !options.policy?.host) evidence.drainStopReason = "deadline";
+    return { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false };
+  }
+  let cutoff = false, fault = false, workerCutoff = false;
   const policy = { denyPaths: options.policy?.denyPaths, piiPatterns: options.policy?.piiPatterns };
   let owned: Bun.Subprocess<"pipe", "pipe", "ignore"> | undefined, exited = false, killed = false, cancelOutput: (() => void) | undefined;
   let tracker: HookWorkerRss | undefined, output: Promise<string | undefined> | undefined, exit: Promise<number> | undefined;
   const result = { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false, rssSources: emptyRssSources(), transcript: undefined as HookTranscriptProgress | undefined };
+  // Preserve a positive cutoff decision across the worker cleanup in finally.
+  function beforeDrain(deadline: boolean) { cutoff = deadline; return result; }
   const drainProgress: { startMs?: number; drained?: number } = {};
   const observeReap = process.env.AMEM_REAP_DIAGNOSTIC === "1";
   let signature: string | undefined, groupKill = false;
@@ -341,6 +349,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
         child = launch([process.execPath, "--capture-worker"]);
         hookRuntime = "pair";
       } catch (error) {
+        fault = true;
         if (workDeadline - performance.now() < 5) throw error;
         child = launch(AMEM_JIT_WORKER);
         hookRuntime = "fallback";
@@ -360,13 +369,16 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
       result.transcript = { ...result.transcript, ...value, ...(result.transcript?.stopReason === "unavailable" ? { stopReason: "unavailable" as const } : {}) };
     }, cancel => { cancelOutput = cancel; }, value => {
       // #226: accept only bounded numeric progress.
-      const row = value as { startMs?: unknown; drained?: unknown } | null;
+      const row = value as { startMs?: unknown; drained?: unknown; stopReason?: unknown } | null;
+      if (row?.stopReason === "deadline" && Object.keys(row).length === 1) { workerCutoff = true; return; }
+      if (!row || row.stopReason !== undefined || !Number.isSafeInteger(row.drained) ||
+          (row.drained as number) < 0 || (row.drained as number) > 1024) fault = true;
       if (row && typeof row.startMs === "number" && Number.isFinite(row.startMs) && row.startMs >= 0 && row.startMs < 10_000) drainProgress.startMs = row.startMs;
       if (row && Number.isSafeInteger(row.drained) && (row.drained as number) >= 0 && (row.drained as number) <= 1024) drainProgress.drained = row.drained as number;
     });
     return child;
   };
-  const send = (line: object) => { try { owned!.stdin.write(JSON.stringify(line) + "\n"); owned!.stdin.flush(); } catch { /* A dead worker reports nothing. */ } };
+  const send = (line: object) => { try { owned!.stdin.write(JSON.stringify(line) + "\n"); owned!.stdin.flush(); } catch { fault = true; } };
   const close = () => { try { owned?.stdin.end(); } catch { /* Already closed. */ } };
   const stop = () => {
     if (!owned || exited) return;
@@ -399,7 +411,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
       }
     }
     result.rssKB = metadata.usage.rssKB; result.rawRssKB = metadata.usage.rawRssKB; result.rssSources = combineRssSources(metadata.usage.rssSources);
-    if (!early && (!metadata.receipt || workDeadline - performance.now() < 5)) return result;
+    if (!early && (!metadata.receipt || workDeadline - performance.now() < 5)) return beforeDrain(metadata.expired || !!metadata.receipt);
     if (!owned) spawn();
     result.rssSources.unavailable++;
     // Without a receipt the worker can only scan.
@@ -407,7 +419,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     close();
     const answer = await Promise.race([
       Promise.all([exit!, output!]),
-      new Promise<undefined>(resolve => { timer = setTimeout(() => { stop(); resolve(undefined); }, Math.max(1, workDeadline - performance.now())); }),
+      new Promise<undefined>(resolve => { timer = setTimeout(() => { cutoff = !exited; stop(); resolve(undefined); }, Math.max(1, workDeadline - performance.now())); }),
     ]);
     if (!answer || !answer[1]) return result;
     const parsed = JSON.parse(answer[1]) as { context?: unknown; captured?: unknown; valid?: unknown; complete?: unknown; rssKB?: unknown; rssTelemetryValid?: unknown };
@@ -416,7 +428,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     if (typeof parsed.context === "string" && Buffer.byteLength(parsed.context) <= maxTokens) result.context = parsed.context;
     result.captured = parsed.captured === true; result.valid = parsed.valid === true;
     return result;
-  } catch { result.valid = false; return result; }
+  } catch { fault = true; result.valid = false; return result; }
   finally {
     if (timer) clearTimeout(timer);
     close();
@@ -429,6 +441,12 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
         observation.timing.workerExitObserved = exited ? 1 : 0;
       }
       const body = reaped ? await boundedWait(output!) : { late: true };
+      // A timer firing in cleanup is not a cause. Never turn a crashed worker, a failed
+      // write, unreadable output or a non-deadline project lookup failure into a timeout.
+      const killedWorker = owned.signalCode === "SIGKILL" || Number(owned.signalCode) === 9;
+      if (!early && !fault && !body.late && (killedWorker || owned.exitCode === 0) &&
+          (body.value === "" && (workerCutoff || cutoff && killedWorker && killed) ||
+           workerCutoff && result.valid && !result.captured)) evidence.drainStopReason = "deadline";
       const finishAccounting = beginTranscriptPhase(observation, "workerAccounting");
       if (!reaped || body.late) { cancelOutput?.(); owned.unref(); }
       if (!reaped) {
@@ -450,6 +468,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
         if (!result.valid) drainSkipped++;
       }
     } else if (early) result.transcript ??= { stopReason: "deadline" };
+    else if (cutoff && !fault) evidence.drainStopReason = "deadline";
   }
 }
 
@@ -565,8 +584,10 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
   finally { result.rssKB = usage.rssKB; result.rawRssKB = usage.rawRssKB; result.rssSources = usage.rssSources; }
 }
 
+interface DrainEvidence { drainStopReason?: "deadline" }
+
 /** At capacity one helper drains old records before staging the pending event. */
-async function captureAndWork(event: string, input: unknown, options: HookOptions, base: string, deadline: number, observation?: TranscriptObservation, decision?: RecapDecision) {
+async function captureAndWork(event: string, input: unknown, options: HookOptions, base: string, deadline: number, observation?: TranscriptObservation, decision?: RecapDecision, evidence: DrainEvidence = {}) {
   if (decision) return sessionInParent(input, options, base, deadline, decision);
   const transcript = (event === "Stop" || event === "SessionEnd") && input !== null && typeof input === "object" && "transcript_path" in input && typeof input.transcript_path === "string" ? input : undefined;
   // #221: only a measured lack of start time proves a deadline. Policy and invalid input report no progress.
@@ -574,7 +595,7 @@ async function captureAndWork(event: string, input: unknown, options: HookOption
   const withDeadline = <T extends { transcript?: HookTranscriptProgress }>(value: T): T => value.transcript === undefined && deadlineEvidence() ? { ...value, transcript: { stopReason: "deadline" } } : value;
   // #385: the hashed session key lets a repository cwd's drain attribute this session's non-project rows.
   const session = captureSessionKey(input !== null && typeof input === "object" ? (input as { session_id?: unknown }).session_id : undefined);
-  const work = async (pending: PendingHookCapture) => withDeadline(await hookWorker({ ...options, cwd: pending.cwd }, base, deadline, pending, event, transcript, session, observation));
+  const work = async (pending: PendingHookCapture) => withDeadline(await hookWorker(evidence, { ...options, cwd: pending.cwd }, base, deadline, pending, event, transcript, session, observation));
   let result: Awaited<ReturnType<typeof work>> | undefined;
   let pending: PendingHookCapture | undefined;
   try { pending = await stageHookCapture(event, input, { ...options, base, deferAtCapacity: true }); }
@@ -619,6 +640,7 @@ export async function runHook(event: string, input: unknown, options: HookOption
   hookStartedAt = started;
   let base: string | undefined, captured = false, childRssKB = 0, childRawRssKB = 0, pending = false, dropped = false;
   let childSources = emptyRssSources();
+  const evidence: DrainEvidence = {};
   let transcriptProgress: HookTranscriptProgress | undefined;
   let emittedCost = instructionCost("");
   let brief: BriefObservation | undefined = event === "SessionStart" && metricInputString(input, "source") !== "resume" ? { work: "unknown", curated: "unknown", capture: "unknown" } : undefined;
@@ -635,7 +657,7 @@ export async function runHook(event: string, input: unknown, options: HookOption
     }
     const policy = createStandalonePolicy(configuredPolicyOptions(base, options.cwd, options.policy));
     // Persist screened capture before the optional worker can exhaust its time slice.
-    const result = await captureAndWork(event, input, options, base, deadline - 3, undefined, decision);
+    const result = await captureAndWork(event, input, options, base, deadline - 3, undefined, decision, evidence);
     recordMetric = { ...recordMetric, ...recordMetricIdentity(event, input, base, options.cwd, options.sessionStartHost) };
     if (!result) return done(true);
     if (event === "SessionStart") brief = briefObservation(result.context) ?? brief;
@@ -657,7 +679,7 @@ export async function runHook(event: string, input: unknown, options: HookOption
     if (base) appendRecordVariant(base, event, { at: new Date().toISOString(), kind: "hook", ...recordMetric, ...emittedCost });
     if (base) try { const self = hookRssReading(); appendMetrics(base, [{ at: new Date().toISOString(), kind: "hook", ...(brief ? { brief } : {}), wallMs: performance.now() - started, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
       rssMB: (self.kb + childRssKB) / 1024, rssSources: combineRssSources(rssSource(self), countedRssSources(childRssKB, childSources)), rssScope: "owned-images", rawRssMB: (process.resourceUsage().maxRSS + childRawRssKB) / 1024,
-      ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(workerReapEvidence ? { workerReapEvidence } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}), ...recapMetric(decision, recapShown) }]); } catch { /* Metrics never change the native tool outcome. */ }
+      ...evidence, ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(workerReapEvidence ? { workerReapEvidence } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}), ...recapMetric(decision, recapShown) }]); } catch { /* Metrics never change the native tool outcome. */ }
   }
 }
 
@@ -682,6 +704,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
   let cleanup: (() => Promise<void>) | undefined;
   let childRssKB = 0, childRawRssKB = 0, dropped = false;
   let childSources = emptyRssSources();
+  const evidence: DrainEvidence = {};
   let transcriptProgress: HookTranscriptProgress | undefined;
   let emittedCost = instructionCost("");
   let brief: BriefObservation | undefined;
@@ -702,7 +725,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
         if (activeJcodeTiming) activeJcodeTiming.scanEndMs = performance.now();
       } catch { transcriptProgress = { stopReason: "unavailable" }; }
       if (!jcode) return "";
-      const result = await captureAndWork(jcode.event, jcode.input, { cwd: jcode.cwd, agent: "jcode" }, canonicalPath(memoryHome()), startedAt + deadlineMs - 3);
+      const result = await captureAndWork(jcode.event, jcode.input, { cwd: jcode.cwd, agent: "jcode" }, canonicalPath(memoryHome()), startedAt + deadlineMs - 3, observation, decision, evidence);
       if (result) { childRssKB = result.rssKB; childRawRssKB = result.rawRssKB; childSources = result.rssSources ?? emptyRssSources(); dropped = "dropped" in result && result.dropped === true; }
       return "";
     }
@@ -737,7 +760,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
       const base = canonicalPath(memoryHome());
       decision?.bind(input);
       recordMetric = recordMetricUnits(args[0]!, input, hostForHook);
-      const result = await captureAndWork(args[0]!, input, { cwd: process.cwd(), sessionStartHost: hostForHook }, base, startedAt + deadlineMs - 3, observation, decision);
+      const result = await captureAndWork(args[0]!, input, { cwd: process.cwd(), sessionStartHost: hostForHook }, base, startedAt + deadlineMs - 3, observation, decision, evidence);
       observation?.finishCaptureReturn?.();
       const finishRecordIdentity = beginTranscriptPhase(observation, "recordIdentity");
       recordMetric = { ...recordMetric, ...recordMetricIdentity(args[0]!, input, base, process.cwd(), hostForHook) };
@@ -773,7 +796,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
         if (transcriptTiming) transcriptTiming.metricSampleAtMs = performance.now();
         appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(compiled ? { hookRuntime, dispatchMs, intakeMs, stageEndMs, projectStartMs, projectEndMs, projectReceipt } : {}), ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
           rssMB: (self.kb + childRssKB) / 1024, rssSources: combineRssSources(rssSource(self), countedRssSources(childRssKB, childSources)), rssScope: "owned-images", rawRssMB: (process.resourceUsage().maxRSS + childRawRssKB) / 1024,
-          ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(workerReapEvidence ? { workerReapEvidence } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}), ...recapMetric(decision, recapShown) }]);
+          ...evidence, ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(workerReapEvidence ? { workerReapEvidence } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}), ...recapMetric(decision, recapShown) }]);
       } catch { /* Invalid input and unavailable homes still fail open. */ }
     }
   }

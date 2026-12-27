@@ -56,7 +56,7 @@ test("diagnostic overflow is explicit and bounded rather than silently claiming 
   value.workers=Array.from({length:129},(_,i)=>({pid:i+20,kind:"worker",detached:true,argv:[]}));
   const diagnostic=hookProcessDiagnostic(value);expect(diagnostic.truncated).toBe(true);expect(diagnostic.children).toHaveLength(128);expect(diagnostic.observedOwnedChildren).toBe(129);
 });
-test("the default observer retains the preload template except the timeout receipt markers",()=>{
+test("the default observer retains the preload template except the timeout receipt markers and worker precheck guard",()=>{
   const before=Bun.spawnSync(["git","show","265f509557b1aca4f08f015724595c94641de47e:test/fakes/hooks-process-observer.ts"],
     {cwd:resolve(import.meta.dir,".."),stdout:"pipe",stderr:"pipe",env:{...process.env,GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_SYSTEM:"/dev/null"}});
   expect(before.exitCode,before.stderr.toString()).toBe(0);
@@ -67,7 +67,15 @@ test("the default observer retains the preload template except the timeout recei
   expect(newSleeper).toContain("$leader"); expect(newSleeper).toContain("$child.before"); expect(newSleeper).toContain("$child.after");
   const markerLines=current.split("\n").filter(line=>line.includes("sleeper.pid+'.before'") || line.includes("sleeper.pid+'.after'"));
   expect(markerLines).toHaveLength(2);
-  const normalized=current.replace(newSleeper,oldSleeper).split("\n").filter(line=>!markerLines.includes(line)).join("\n");
+  // #1146 moved the return into a block. Leave that block's evidence and return to the hook.
+  const oldGuard=original.split("\n").find(line=>line.includes(",guard='  if (options.policy?.host"))!;
+  const oldReplacement=original.split("\n").find(line=>line.includes(".replace(guard,'  const observedRemaining"))!;
+  const newGuard=oldGuard.replace("return { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false };","{");
+  const newReplacement=oldReplacement.replace("return {context:unavailable,rssKB:0,rawRssKB:0,captured:false,valid:false};}","");
+  expect(current.split("\n")).toContain(newGuard);
+  expect(current.split("\n")).toContain(newReplacement);
+  const normalized=current.replace(newSleeper,oldSleeper).replace(newGuard,oldGuard).replace(newReplacement,oldReplacement)
+    .split("\n").filter(line=>!markerLines.includes(line)).join("\n");
   expect(normalized).toBe(original);
   const f=hookFixture();try{const observer=hookProcessObserver(f.root);expect(readFileSync(observer.preload,"utf8")).not.toContain("__hookChildLife");}finally{f.close();}
 });

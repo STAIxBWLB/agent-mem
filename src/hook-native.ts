@@ -24,10 +24,13 @@ const SUPERVISOR = [
   'wait "$watchdog"',
 ].join("; ");
 
+// A lookup error or incomplete reply is never proof that the drain ran out of time.
+export const hookMetadataDeadline = Symbol("hook metadata deadline");
+
 export async function hookNative(argv: readonly string[], env: NodeJS.ProcessEnv, timeRemaining: () => number, usage: HookNativeUsage, signal?: AbortSignal): Promise<{ status: number; stdout: string }> {
   if (signal?.aborted) throw new Error("native metadata cancelled");
   const remaining = timeRemaining();
-  if (!Number.isFinite(remaining) || remaining <= 1) throw new Error("native metadata deadline");
+  if (!Number.isFinite(remaining) || remaining <= 1) throw new Error("native metadata deadline", { cause: hookMetadataDeadline });
   const marker = `AMEM_META_${randomBytes(16).toString("hex")}`, prefix = `\n${marker}:`, armedFrame = `${prefix}ARMED\n`;
   let observer: ReturnType<NonNullable<HookNativeUsage["observe"]>> | undefined, observationFailed = false;
   try { observer = usage.observe?.(); } catch { observationFailed = true; }
@@ -115,7 +118,7 @@ export async function hookNative(argv: readonly string[], env: NodeJS.ProcessEnv
       }
     };
     return await Promise.race([read(), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => { stop(); reject(new Error("native metadata deadline")); }, remaining);
+      timer = setTimeout(() => { stop(); reject(new Error("native metadata deadline", { cause: hookMetadataDeadline })); }, remaining);
     }), new Promise<never>((_, reject) => {
       aborted = () => { stop(); reject(new Error("native metadata cancelled")); };
       signal?.addEventListener("abort", aborted, { once: true });
