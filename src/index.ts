@@ -38,6 +38,7 @@ export * from "./memory/project-import.ts";
 export * from "./memory/external-import.ts";
 export * from "./memory/cross-project.ts";
 export * from "./memory/sync.ts";
+export { SyncProgress, type SyncProgressOptions, type SyncProgressSink, type SyncProgressSnapshot } from "./memory/sync-progress.ts";
 export * from "./memory/import.ts";
 export * from "./memory/project.ts";
 export * from "./memory/home.ts";

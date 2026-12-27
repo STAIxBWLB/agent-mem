@@ -164,6 +164,34 @@ Each JSON line measures either a first publication (`cold`) or the next unchange
 
 A checkpoint confirm, resume or abandon, a realm admission and a writer renewal wait up to 120 seconds for the profile lock and the placement locks that a running placement sync, admission or renewal holds. Each attempt takes all the locks or none. Between attempts, spaced 1 to 3 seconds apart, the command holds no lock, so readers and syncs keep running. A sync-run checkpoint (`syncPlacement.checkpointOnBound`) waits the same way and stops when the sync is stopped. When the locks stay busy past the deadline, the command refuses with the same busy message as before and writes nothing. Initial activation and purge recovery do not wait. A long run of back-to-back syncs can still hold the locks for the whole wait; rerun the command after they finish. A placement sync pass does not use this 120-second wait. Before dispatch it retries busy mutation locks within its own `placementLockWaitMs` budget, 3000 ms per publication by default, then stops and records `skipped (busy)`. A live `sync.lock` owner still causes an immediate skip. Both are described above.
 
+### Observing placement lock waits from a host
+
+Create a fresh `SyncProgress` for each `syncMemory` call on an active placement profile. Pass the host's usual store and options, including any attestation, signal and wait budget. The reporter sends snapshots directly to the host in place of the default status file. Hosts supporting older API v1 releases should check for the root export before using it.
+
+```ts
+import { syncMemory, SyncProgress, type MemoryStore, type SyncOptions, type SyncProgressSink } from "@staix/agent-mem";
+
+async function timedSync(store: MemoryStore, options: SyncOptions) {
+  let started: number | undefined;
+  let waitMs = 0;
+  const sink: SyncProgressSink = snapshot => {
+    if (snapshot.state === "running" && snapshot.lockWait) {
+      started ??= snapshot.elapsedMs;
+    } else if (started !== undefined) {
+      waitMs += snapshot.elapsedMs - started;
+      started = undefined;
+    }
+  };
+  const progress = new SyncProgress({ sink });
+  const result = await syncMemory(store, { ...options, progress });
+  return { result, waitMs };
+}
+```
+
+The first running snapshot with `lockWait: true` starts an interval. Repeated snapshots during that wait keep the same start. Acquisition clears the flag. A busy skip or cancellation can retain it, so a terminal state also ends the interval. The sum uses the reporter's monotonic elapsed milliseconds and excludes work between waits. An uncontended run and an immediate skip without a wait both measure zero. Use the sync result to distinguish outcomes.
+
+The root also exports `SyncProgressOptions` and `SyncProgressSnapshot`. Keep the sink synchronous and short. If it throws, the reporter drops it and sync continues, so the timing can be incomplete.
+
 ## Pending peer purge
 
 When placement sync verifies a fenced remote purge announcement published by another machine, it refuses with a pending peer purge before publishing or importing, and `amem doctor --json` reports the verified state in `peerPurge`. An announcement sync cannot verify is reported there as advertised; preview it with `amem purge remote --peer --out <file>`. Sync never cuts local rows itself. Preview and confirm the peer cut and then the successor rebind with the commands in [docs/purge.md](purge.md#confirm-a-peer-cut-and-rebind-to-the-successor); ordinary sync resumes against the successor refs after the rebind.

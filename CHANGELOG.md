@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Added
+
+- Library hosts can import `SyncProgress`, `SyncProgressOptions`, `SyncProgressSink` and `SyncProgressSnapshot` from `@staix/agent-mem` to measure placement lock waits during `syncMemory`. Refs #1256.
+
 ## 0.70.0
 
 ### Added

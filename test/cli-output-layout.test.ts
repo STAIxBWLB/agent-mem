@@ -17,10 +17,11 @@ test("index runtime exports and host API match main 7cb641fc", async () => {
   const api = await import("../src/index.ts"), names = Object.keys(api).sort();
   // #680 and #796 add the first three exports. #887 adds RecallBusyError, RECALL_BUSY_MESSAGE and McpCallBusyError.
   // #890 adds ProfileLockError. #1167 adds declaredRowScreen. #1220 adds profileRevision. #1249 adds checkCaptureSettings.
-  const added = ["buildHandoffBrief", "READ_CURATED_MAX_IDS", "readCuratedEntries", "RecallBusyError", "RECALL_BUSY_MESSAGE", "McpCallBusyError", "ProfileLockError", "declaredRowScreen", "profileRevision", "checkCaptureSettings"];
+  // #1256 exposes the SyncProgress reporter used by SyncOptions.progress.
+  const added = ["buildHandoffBrief", "READ_CURATED_MAX_IDS", "readCuratedEntries", "RecallBusyError", "RECALL_BUSY_MESSAGE", "McpCallBusyError", "ProfileLockError", "declaredRowScreen", "profileRevision", "checkCaptureSettings", "SyncProgress"];
   expect(added.every(name => names.includes(name))).toBe(true);
   const base = names.filter(name => !added.includes(name));
-  expect(api.HOST_API_VERSION).toBe(1); expect(names).toHaveLength(379); expect(base).toHaveLength(369);
+  expect(api.HOST_API_VERSION).toBe(1); expect(names).toHaveLength(380); expect(base).toHaveLength(369);
   expect(createHash("sha256").update(JSON.stringify(base)).digest("hex")).toBe("9a984261120a3c938c0ea2ee95dcce31e68111afd55fe375634d3ec5f9fc95f0");
 });
 
