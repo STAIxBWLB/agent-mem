@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
+import { R2_RSS_CEILING_MB } from "../scripts/budget-attempt.ts";
 import { compareManagedHost, attributeComparison, hostCallDiagnostics, hostComparisonDiagnostics, installedVerdict, qualificationLog, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, setupFailureDetail, speedWarnings } from "../scripts/check-hook-runtime.ts";
 import { captureRows, comparableRow, compareCalls, descriptorFixture, fixturePathDelta, fixtureStopPhase, homePaths, hookProgress, reapProof, runArm, snapshotReadError, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -603,6 +604,29 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
     } finally { logs.mockRestore(); }
   });
 
+  if (!gemini) test(`#1232 ${name} names the memory check when the repeat creates the cache but exceeds the RSS ceiling`, async () => {
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const rssMB of [R2_RSS_CEILING_MB - 1, R2_RSS_CEILING_MB, R2_RSS_CEILING_MB + 1]) {
+        const first = call("compiled"), next = call("compiled");
+        first.view.paths = ["hook-project"];
+        first.metric.projectCacheSkip = "deadline";
+        next.metric.rssMB = rssMB;
+        const result = await compareManagedHost(name, first, call("jit"), async arm => {
+          expect(arm).toBe("compiled");
+          return next;
+        }, []);
+        if (rssMB < R2_RSS_CEILING_MB) { expect(result).toBe("compared"); continue; }
+        expect(result).toBe("failed");
+        const problem = JSON.parse(logs.mock.calls.at(-1)![0]);
+        expect(problem).toMatchObject({ side: "compiled", excepted: false, rssMB });
+        expect(problem.reason).toContain("R2 memory check");
+        expect(problem.reason).toContain(`RSS must be below ${R2_RSS_CEILING_MB} MB`);
+        expect(problem.uncached).toBeUndefined();
+      }
+    } finally { logs.mockRestore(); }
+  });
+
   test(`#1232 ${name} ${event} ${gemini ? "never excuses" : "repeats once"} a recorded project cache skip`, async () => {
     const withPaths = (row: ReturnType<typeof call>, ...paths: string[]) => ({ ...row, view: { ...row.view, paths } });
     const good = (arm: "compiled" | "jit") => withPaths(call(arm), ...everyPath);
@@ -630,6 +654,13 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
       // Equal inventories without the file or a reason fail, before and after a repeat.
       const uncached = (arm: "compiled" | "jit") => withPaths(call(arm), "hook-project", "roots.jsonl");
       expect(await compareManagedHost(name, uncached("compiled"), uncached("jit"), noRetry, [])).toBe("failed");
+      const problems = JSON.parse(logs.mock.calls.at(-1)![0]).uncached;
+      expect(problems).toHaveLength(2);
+      for (const message of problems) {
+        expect(message).toContain("no project cache file");
+        expect(message).toContain("src/hook-project-cache.ts");
+        expect(message.includes("projectCacheSkip")).toBe(!gemini);
+      }
       if (!gemini) {
         expect(await compareManagedHost(name, skipped("compiled"), skipped("jit"), async side => uncached(side), [])).toBe("failed");
         for (const arm of ["compiled", "jit"] as const) for (const paths of [["hook-project"], ["hook-project", "roots.jsonl", "unexpected"]]) {

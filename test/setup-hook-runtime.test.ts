@@ -921,7 +921,7 @@ for (const arm of ["compiled", "jit"] as const) {
       // Equal inventories do not excuse two arms that both lack the file for no recorded reason.
       const uncached = (side: "compiled" | "jit") => ({ ...full(side), home: ["hook-project", "roots.jsonl"] });
       expect(compare(uncached(arm), uncached(other))).toBeDefined();
-      expect(cacheProblems(logs)).toEqual(["compiled", "jit"].map(side => `${side} call has no project cache file and recorded no projectCacheSkip`));
+      expect(cacheProblems(logs)).toEqual(["compiled", "jit"].map(side => `${side} call has no project cache file and recorded no projectCacheSkip. Check src/hook-project-cache.ts.`));
       expect(compare(await sessionStartCell("seeded 0")(arm, skip, async () => uncached(arm)), uncached(other))).toBeDefined();
       for (const patch of [{ exit: 1 }, { signal: "SIGTERM" }, { rows: [] }, { spoolAfter: 0 }, { metric: "none" },
         { metric: '[["captureDrops",1]]' }, { hookRuntime: "pair" }, { event: "Stop" }, { masked: { ...skip.masked, stderr: "error" } }]) {

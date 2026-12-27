@@ -496,15 +496,15 @@ function changesBesidesCache(first: SessionObservation, next: SessionObservation
   return changed;
 }
 
-/** Why a SessionStart call has no usable project cache file. Equal arms are not evidence that either wrote it. */
-function cacheProblem(row: SessionObservation, arm: string): string | undefined {
+/** Why a SessionStart or BeforeAgent call has no usable project cache file. Equal arms are not evidence that either wrote it. */
+function cacheProblem(row: SessionObservation, arm: string, gemini = false): string | undefined {
   const changed = repeated.get(row), event = `see the session-start-replacement event for arm ${arm}`;
   if (changed?.length) return `${arm} call skipped its project cache and its repeat changed ${changed.join(", ")}; ${event}`;
   if (cacheSkipOf(row)) return `${arm} call records projectCacheSkip ` + (changed ? `after its one repeat; ${event}` : "and did not qualify for a repeat");
   // A deadline that cut the brief can also precede the cache write. The omission itself is what fails there.
   const stdout = "view" in row ? row.view.stdout : row.masked.stdout;
   if (stdout && !partialDeadline(stdout) && !pathsOf(row).includes(hookProjectBinding))
-    return `${arm} call has no project cache file and recorded no projectCacheSkip`;
+    return `${arm} call has no project cache file${gemini ? "" : " and recorded no projectCacheSkip"}. Check src/hook-project-cache.ts.`;
 }
 
 // Keep the original observation. Never replace a replacement.
@@ -756,7 +756,7 @@ function expectedHostStdout(name: string): string {
 
 function completeHost(row: ManagedCall, arm: SessionArm, gemini: boolean, expected: string): boolean {
   return cleanHost(row, arm, gemini) && !row.beforeAgentOmission && row.metric.sessionStartOmission === undefined &&
-    !cacheProblem(row, arm) && row.view.stdout === expected;
+    !cacheProblem(row, arm, gemini) && row.view.stdout === expected;
 }
 
 // #1209, Path check for part 2: a JIT deadline can precede project cache
@@ -816,10 +816,14 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
     }
     if (completeHost(reference, "jit", gemini, expected) && sameHostView(candidate, reference)) return "compared";
   }
-  const reason = candidate.view.stdout === expected ? "host-mismatch" :
-    "Compiled output differs from the pinned fixture output. For intentional changes, update expectedHostStdout in scripts/check-hook-runtime.ts.";
-  const uncached = [cacheProblem(candidate, "compiled"), cacheProblem(reference, "jit")].filter(Boolean);
-  difference({ name, event, ...(uncached.length && { uncached }), ...hostComparisonDiagnostics(candidate, reference) }, valid ? "unresolved" : "compiled", reason, false);
+  const rssMB = candidate.metric.rssMB;
+  const overLimit = !gemini && repeated.has(candidate) && typeof rssMB === "number" && rssMB >= R2_RSS_CEILING_MB;
+  const reason = candidate.view.stdout !== expected
+    ? "Compiled output differs from the pinned fixture output. For intentional changes, update expectedHostStdout in scripts/check-hook-runtime.ts."
+    : overLimit ? `Compiled repeat failed the R2 memory check. RSS must be below ${R2_RSS_CEILING_MB} MB.` : "host-mismatch";
+  const uncached = [cacheProblem(candidate, "compiled", gemini), cacheProblem(reference, "jit", gemini)].filter(Boolean);
+  difference({ name, event, ...(uncached.length && { uncached }), ...(overLimit && { rssMB }), ...hostComparisonDiagnostics(candidate, reference) },
+    valid ? "unresolved" : "compiled", reason, false);
   return "failed";
 }
 
