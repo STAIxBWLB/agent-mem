@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { readMetrics } from "../src/memory/metrics.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { jcodeHookCapture } from "../src/hook-jcode.ts";
@@ -37,6 +38,27 @@ function secondProject(f: ReturnType<typeof hookFixture>): { cwd: string; projec
 // Drain: a later event in the same project replays durable pending records.
 function settle(f: ReturnType<typeof hookFixture>, cwd: string, project: string, wanted: (rows: ReturnType<typeof rowsOf>) => boolean) {
   for (let i = 0; i < 6 && !wanted(rowsOf(f, project)); i++) runJcode(f, turnEnd(cwd, `settle barrier ${i}`), cwd);
+}
+
+for (const event of ["post_tool", "turn_end"]) {
+  test(`#1146 jcode ${event} reports a drain deadline only on the interrupted call`, () => {
+    const f = fixture();
+    const env = event === "post_tool" ? postTool(f.cwd) : turnEnd(f.cwd, "fixture response");
+    const metric = () => readMetrics(f.base).findLast(row => row.kind === "hook");
+    // The test host's 1 ms leaves less than the cleanup reserve before worker start.
+    const interrupted = runJcode(f, { ...env, AMEM_TEST_HOST_DEADLINE_MS: "1" });
+    expect(interrupted.exitCode).toBe(0);
+    expect(interrupted.stdout.byteLength).toBe(0);
+    expect(spooled(f)).toHaveLength(1);
+    expect(metric()).toHaveProperty("drainStopReason", "deadline");
+
+    const complete = runJcode(f, env);
+    expect(complete.exitCode).toBe(0);
+    expect(complete.stdout.byteLength).toBe(0);
+    expect(spooled(f)).toHaveLength(0);
+    expect(metric()?.drained).toBe(2);
+    expect(metric()).not.toHaveProperty("drainStopReason");
+  });
 }
 
 test("AC1: post_tool and turn_end each append one jcode row in the project of JCODE_HOOK_CWD, and a later cwd in B lands only in B", () => {

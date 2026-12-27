@@ -725,7 +725,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
         if (activeJcodeTiming) activeJcodeTiming.scanEndMs = performance.now();
       } catch { transcriptProgress = { stopReason: "unavailable" }; }
       if (!jcode) return "";
-      const result = await captureAndWork(jcode.event, jcode.input, { cwd: jcode.cwd, agent: "jcode" }, canonicalPath(memoryHome()), startedAt + deadlineMs - 3);
+      const result = await captureAndWork(jcode.event, jcode.input, { cwd: jcode.cwd, agent: "jcode" }, canonicalPath(memoryHome()), startedAt + deadlineMs - 3, observation, decision, evidence);
       if (result) { childRssKB = result.rssKB; childRawRssKB = result.rawRssKB; childSources = result.rssSources ?? emptyRssSources(); dropped = "dropped" in result && result.dropped === true; }
       return "";
     }
