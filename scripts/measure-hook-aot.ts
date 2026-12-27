@@ -101,8 +101,9 @@ const DEADLINE_EXIT_BOUND_MS = 20_000;
 
 /** Fields only the volatile wrapper carries: a row's identity and clock, never its content. */
 const VOLATILE_ROW_FIELDS = ["id", "at", "session"] as const;
-/** Metric fields a stage must not move. wallMs, rssMB, rawRssMB, drainStartMs and at are timers or memory, compared apart. */
-const METRIC_COMPARED = ["abandonedChildren", "captureDrops", "captureDropReason", "drainSkipped", "drainStopReason", "drained", "recapShown", "recapSkip", "rssScope", "rssSources", "transcriptOffset", "transcriptStopReason"] as const;
+/** Metric fields a stage must not move. Compare clocks and memory apart. A worker can hit
+ * its deadline after saving the capture, so drainStopReason is timing evidence for recovery. */
+const METRIC_COMPARED = ["abandonedChildren", "captureDrops", "captureDropReason", "drainSkipped", "drained", "recapShown", "recapSkip", "rssScope", "rssSources", "transcriptOffset", "transcriptStopReason"] as const;
 
 const stagePatches = () => [
   {

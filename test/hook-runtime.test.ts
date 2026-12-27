@@ -982,6 +982,29 @@ test("#1146 saving another slot cannot mask a lost DB row with an unretired publ
   } finally { log.mockRestore(); f.close(); }
 }, 30000);
 
+test("#1146 a completed drain is equal across arms even if only one reached the deadline", () => {
+  const own = comparableRow({ project: "project@<hex8>", paths: [], agent: "claude", event: "PreToolUse",
+    tool: "Bash", status: "ok", excerpt: "echo 0\ncall 0" });
+  const complete: CallSample = { event: "PreToolUse", run: 0, cache: "miss", projectCache: "miss", wallMs: 65, rssMB: 70,
+    exit: 0, signal: null, stdout: "", stderr: "", metric: comparableMetric({ drained: 1 }), home: ["capture.db"],
+    outcome: "complete", rows: [own], ownRow: "exactly-one", spoolAfter: 0, captureRowsBefore: 0, captureRowsAfter: 1,
+    spoolBefore: { active: 0, reserve: 0 }, marks: [], cwdEntries: 1 };
+  const deadline = (drained: number) => comparableMetric({ drained, drainStopReason: "deadline" });
+  for (const marked of ["jit", "compiled"]) {
+    const compare = (patch: Partial<CallSample> = {}) => {
+      const stopped = { ...complete, metric: deadline(1), ...patch };
+      const ref = marked === "jit" ? stopped : complete;
+      const native = { ...(marked === "compiled" ? stopped : complete), hookRuntime: "pair" };
+      const verdict = compareTimed([ref], "jit", [native], "compiled")[0]!;
+      return { ...verdict, ...attributeComparison(ref, native, verdict) };
+    };
+    expect(compare()).toMatchObject({ equal: true, side: "equal", differing: [], incomplete: [] });
+    expect(compare({ metric: deadline(0) })).toMatchObject({ equal: false, excepted: false, differing: ["metric"] });
+    expect(compare({ spoolAfter: 1 })).toMatchObject({ equal: false, excepted: false, differing: ["spool after"] });
+    expect(compare({ rows: [own.replace("call 0", "call 1")] })).toMatchObject({ equal: false, excepted: false, differing: ["capture rows"] });
+  }
+});
+
 test("#1146 an ordinary hook can drain the backlog without a library replay", async () => {
   const f = await deadlineFixture();
   try {
@@ -989,7 +1012,6 @@ test("#1146 an ordinary hook can drain the backlog without a library replay", as
       libraryDrain: false, hookSaved: 6, recoveredRows: 7, recoveryCalls: 1, spoolAfterRecovery: 0,
     });
     expect(comparableMetric({ drained: 1 })).toBe('[["drained",1]]');
-    expect(comparableMetric({ drainStopReason: "deadline" })).toContain("drainStopReason");
   } finally { f.close(); }
 }, 30000);
 
