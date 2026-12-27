@@ -1,8 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore, readCaptureConfig } from "../src/memory/capture.ts";
+import { APPEND_CLAUDE_MEM_IMPORT, HAS_TOOL_INDEX } from "../src/memory/capture-internal.ts";
 import { captureWindowDays, shardWindowDays, toolRetentionDays } from "../src/memory/capture-windows.ts";
 import { captureAgeOut } from "../src/memory/capture-age-out.ts";
 import { readCaptureSettings } from "../src/memory/settings-file.ts";
@@ -51,6 +53,100 @@ test("configured settings windows change which rows the store keeps; the shipped
   // A capture file that sets a window still decides (#1104 precedence); settings are only the layer above the built-ins.
   write(join(base, "capture-config.json"), { retention_days: 45, tool_retention_days: 14 });
   expect(kept(dir)).toEqual(["row 0", "row 2"]);
+});
+
+const wide = { "capture.tool_retention_days": 30, "capture.retention_days": 60 };
+const tool = { project: "proj", agent: "codex", event: "PostToolUse", excerpt: "new" };
+// Keep the control appends inside their monotonic eviction budget even on a slow runner.
+function appendTool(store: CaptureStore) {
+  const clock = spyOn(performance, "now").mockReturnValue(0);
+  try { store.append(tool); } finally { clock.mockRestore(); }
+}
+
+function indexed() {
+  const { base, dir } = home();
+  const open = () => new CaptureStore({ memoryDir: base, project: "proj", cwd: dir, now: () => NOW });
+  settings(base, wide);
+  const store = open();
+  try {
+    expect(store[HAS_TOOL_INDEX]()).toBe(true);
+    store.append({ ...tool, excerpt: "tool", at: at(20) });
+    store.append({ ...tool, event: "Recap", excerpt: "authored", at: at(50) });
+    expect(store.rows().map(r => r.id)).toEqual([1, 2]);
+  } finally { store.close(); }
+  return { base, dir, open, file: join(base, "settings.json") };
+}
+
+for (const [label, body] of [
+  ["array", "[]"], ["null", "null"], ["bad JSON", "{"], ["oversize", " ".repeat(65536) + "{}"],
+  ["bad sibling", JSON.stringify({ ...wide, "capture.max_paths": -1 })],
+  ["inverted windows", JSON.stringify({ ...wide, "capture.retention_days": 20 })],
+  ["unrelated relation", JSON.stringify({ ...wide, "recall.default_limit": 9, "recall.max_limit": 5 })],
+  ["link", undefined],
+] as const) test(`#1249: append keeps physical rows while home settings are refused (${label})`, () => {
+  const { base, dir, file, open } = indexed();
+  if (body === undefined) { rmSync(file); symlinkSync(join(base, "absent"), file); }
+  else writeFileSync(file, body);
+  const store = open();
+  try {
+    appendTool(store);
+    expect(store.rows().map(r => r.id)).toEqual([1, 2, 3]);
+    expect(store.evict()).toEqual({ expired: 0, trimmed: 0 });
+  } finally { store.close(); }
+  // A fallback read may hide old rows. Repairing the file makes them visible again.
+  expect(kept(dir)).toEqual(["new"]);
+  rmSync(file);
+  settings(base, wide);
+  expect(kept(dir)).toEqual(["authored", "new", "tool"]);
+  settings(base, {});
+  const next = open();
+  try {
+    appendTool(next);
+    expect(next.rows().map(r => r.id)).toEqual([3, 4]);
+  } finally { next.close(); }
+});
+
+for (const source of ["missing home", "invalid repository", "unknown key"]) test(`#1249: ${source} still allows default eviction`, () => {
+  const { base, dir, file, open } = indexed();
+  if (source === "missing home") rmSync(file);
+  else if (source === "unknown key") settings(base, { "future.key": true });
+  else {
+    settings(base, {});
+    mkdirSync(join(dir, ".git"));
+    write(join(dir, ".amem", "settings.json"), []);
+  }
+  const store = open();
+  try {
+    appendTool(store);
+    expect(store.rows().map(r => r.id)).toEqual([3]);
+  } finally { store.close(); }
+});
+
+test("#1249: a refused home cannot trim to the fallback cap, including on import", () => {
+  const { base } = home(), open = () => new CaptureStore({ memoryDir: base, project: "proj", now: () => NOW });
+  settings(base, { "capture.cap_mb": 1024 });
+  const seed = open();
+  try { seed.append({ ...tool, at: at(1) }); } finally { seed.close(); }
+  // Simulate a 513 MiB row in both byte counters without allocating its payload.
+  const db = new Database(join(seed.dir, "capture.db"));
+  try {
+    db.run("UPDATE rows SET bytes = 513 * 1024 * 1024");
+    db.run("UPDATE meta SET value = (SELECT SUM(bytes) FROM rows) WHERE key = 'bytes'");
+  } finally { db.close(); }
+  settings(base, { "capture.cap_mb": 1024, "capture.max_paths": -1 });
+  const paused = open();
+  try {
+    expect(paused[APPEND_CLAUDE_MEM_IMPORT]({ ...tool, agent: "claude-mem", at: at(0) }, "a".repeat(64))).toBe("added");
+    expect(paused.rows().map(r => r.id)).toEqual([1, 2]);
+    settings(base, { "capture.cap_mb": 512 });
+    appendTool(paused);
+    expect(paused.rows().map(r => r.id)).toEqual([1, 2, 3]);
+  } finally { paused.close(); }
+  const resumed = open();
+  try {
+    appendTool(resumed);
+    expect(resumed.rows().map(r => r.id)).toEqual([2, 3, 4]);
+  } finally { resumed.close(); }
 });
 
 test("the settings file is the layer below amem.config.json capture.* and above the built-ins, for cap and windows", () => {

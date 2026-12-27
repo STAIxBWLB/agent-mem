@@ -101,7 +101,7 @@ Each operation reads the machine settings once. Set whole numbers in the memory 
 | `capture_export.max_rows` | 1000 | 1 to 1000 | Session rows examined before screening |
 | `capture_export.max_output_bytes` | 4194304 | 1024 to 4194304 | Encoded JSONL capture lines including their newlines, excluding the trailer |
 
-Both manual and session-end `amem ingest` runs treat an invalid `settings.json` as unset and use built-in defaults. `amem config show` still refuses the file and reports the error.
+Both manual and session-end `amem ingest` runs use built-in ingest limits when the home `settings.json` is invalid. They keep storing captures and [pause automatic eviction](#capture-windows). `amem config show` refuses the file and reports the error.
 
 The ingest settings apply to Codex, Kimi, Pi and Qwen. Run ingest again when a file or record budget leaves work outstanding. A deeper directory stays outside discovery until the depth limit changes. Exceeding an export limit returns only an incomplete trailer with reason `bounds`. These limits do not change internal handoff reads.
 
@@ -202,7 +202,7 @@ Restart running MCP servers after you change a lock wait. Only a restart guarant
 
 If `capture.max_excerpt` is too small for the marker that replaces screened text (17 characters), the stored excerpt is empty.
 
-If `settings.json` is invalid, `amem status`, `amem projects` and `amem sync --status` keep working on the built-in values, and `amem status` names the problem. Commands that open a store refuse until the file is fixed. Hooks and `amem ingest` use the built-in values.
+If the home `settings.json` is invalid, `amem status`, `amem projects` and `amem sync --status` keep working. `amem status` and the `amem doctor` refusal explain the eviction pause. Hooks and ingest still use built-in budgets. Commands that require valid settings, including `amem gc`, refuse until the file is fixed.
 
 ## Capture export
 
@@ -242,7 +242,11 @@ Older writers prune above 500 entries. Lowering the queue limit preserves unshow
 | `capture.cap_mb` | 512 | 1 to 1048576 | Capacity per shard in MiB |
 | `capture.age_out_notice_days` | 7 | 1 to 365 | Advance notice in days for authored rows nearing expiry |
 
-In `settings.json`, the tool window cannot exceed the authored window. The authored window must cover `candidates.age_days` plus `candidates.shown_grace_days` (37 days with the built-ins). If the settings file is invalid, capture ignores the whole file and `amem config show` refuses it.
+In `settings.json`, the tool window cannot exceed the authored window. The authored window must cover `candidates.age_days` plus `candidates.shown_grace_days` (37 days with the built-ins).
+
+**If amem refuses the home `settings.json`, capture continues and automatic eviction by age and size pauses.** A shard can grow past its cap. Reads still apply the windows from the other layers, so older rows can disappear from results while remaining on disk. Run `amem config show`, correct the file and check the effective windows again. Each capture store keeps the decision it made at open. Reopen it after repair to resume eviction.
+
+A missing file still allows eviction with the built-ins or any higher-priority overrides. A refused repository `.amem/settings.json` alone cannot pause eviction. Older writers sharing the home can still delete rows under fallback limits. Upgrade and restart all writers for the pause to protect the whole home.
 
 In the [capture file order](#which-value-wins), the first file with a window key determines whether there are two windows. A legacy file with only `retention_days`, or machine `capture.retentionDays`, keeps that single window for every row. A two-window file uses `tool_retention_days` alongside `retention_days`. Readers raise its authored window to the candidate floor if necessary without rewriting the file. A capacity change refuses to write a shorter two-window retention period. A cap-only update preserves stored windows.
 

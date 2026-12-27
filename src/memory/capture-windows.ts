@@ -5,7 +5,7 @@ import type { CaptureConfig } from "./capture.ts";
 import { captureOffloadHold, readCaptureConfigObject } from "./capture-internal.ts";
 import { loadAmemConfig } from "./config.ts";
 import { realPath } from "./platform.ts";
-import { authoredFloorDays, captureSetting, readCaptureSettings, strictAuthoredFloorDays, type CaptureSettings } from "./settings-file.ts";
+import { authoredFloorDays, captureSetting, readCaptureSettings, readCaptureSettingsSnapshot, strictAuthoredFloorDays, type CaptureSettings } from "./settings-file.ts";
 
 /**
  * #1104: capture is short-term memory with two age windows. Tool and other hook events age out on the tool window; authored
@@ -243,9 +243,11 @@ export function effectiveCaptureConfig(dir: string | undefined, base?: string, i
   const shardRaw = dir === undefined ? {} : readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
   const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
   // #1129 T5: the settings file sits below amem.config.json capture.* and above the built-ins.
-  const settings = snapshot ?? (base === undefined ? {} : readCaptureSettings(base, repoRoot));
+  // GC and doctor supply snapshots only after strict validation.
+  const { settings, homeRefused } = snapshot !== undefined || base === undefined
+    ? { settings: snapshot ?? {}, homeRefused: false } : readCaptureSettingsSnapshot(base, repoRoot);
   return {
-    settings,
+    settings, homeRefused,
     sources: { shard: shardRaw, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
     config: {
       capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? captureSetting(settings, "capMb"),

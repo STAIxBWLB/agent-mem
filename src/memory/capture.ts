@@ -254,6 +254,7 @@ export class CaptureStore {
   private readonly screen: (text: string) => boolean;
   /** The settings this open read once; every limit below comes from it. */
   private readonly settings: CaptureSettings;
+  private readonly homeRefused: boolean;
   private readonly caps: import("./capture-input.ts").CaptureCaps;
   private readonly capMb: number;
   private readonly retentionDays: number;
@@ -310,8 +311,9 @@ export class CaptureStore {
     }
     const snapshot = (opts as { [CAPTURE_SETTINGS]?: CaptureSettings })[CAPTURE_SETTINGS] ?? (this.readOnly ? (opts as DoctorInput)[DOCTOR_SETTINGS]?.capture : undefined);
     const repoRoot = opts.cwd === undefined ? undefined : repoConfigRoot(opts.cwd);
-    const { config, offloadHold, sources, settings } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly, repoRoot, snapshot);
+    const { config, offloadHold, sources, settings, homeRefused } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly, repoRoot, snapshot);
     this.settings = settings;
+    this.homeRefused = homeRefused;
     this.gcTiming = (opts as { [CAPTURE_HOLDS]?: HoldTiming })[CAPTURE_HOLDS];
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
@@ -886,7 +888,8 @@ export class CaptureStore {
 
   private evictCounting(keepCount: boolean): { expired: number; trimmed: number; failed?: true; heldTrimmed?: number } {
     this.writable();
-    if (this.contended) return { expired: 0, trimmed: 0 };
+    // A fallback window or cap can be smaller than the one the operator set. Wait for a valid reopen (#1249).
+    if (this.contended || this.homeRefused) return { expired: 0, trimmed: 0 };
     const keep = { budget: { batches: CAPTURE_EVICT_MAX_BATCHES }, ...(keepCount ? { keepCountOnLock: true as const } : {}) };
     const start = performance.now();
     const now = this.now(), cut = captureCutoffs(now, this.toolRetentionDays, this.authoredDays);

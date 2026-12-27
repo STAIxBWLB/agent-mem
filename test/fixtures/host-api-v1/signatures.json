@@ -1321,6 +1321,13 @@
       ],
       "constructors": []
     },
+    "checkCaptureSettings": {
+      "type": "(home: string) => { ok: true; } | { ok: false; message: string; }",
+      "calls": [
+        "(home: string): { ok: true; } | { ok: false; message: string; }"
+      ],
+      "constructors": []
+    },
     "BoundProfile": {
       "type": "BoundProfile",
       "calls": [],

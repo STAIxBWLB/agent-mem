@@ -15,6 +15,7 @@ export {
 export { withCliAttribution, cliAttribution, noteDisplayActor, type CliAttribution } from "./memory/cli-attribution.ts";
 export type { ScoreFactors } from "./memory/search-score.ts";
 export * from "./memory/capture.ts";
+export { checkCaptureSettings } from "./memory/settings-file.ts";
 export { fts5Available, ftsTerms, SearchIndex, captureSearch } from "./memory/search-fts.ts";
 export type { CuratedDoc, RankedRef } from "./memory/search-fts.ts";
 export {

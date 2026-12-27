@@ -4,8 +4,13 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Hosts can use `checkCaptureSettings(home)` to validate the home `settings.json` without creating files or scanning capture shards. Refs #1249.
+
 ### Fixed
 
+- When amem refuses the home `settings.json`, capture continues but automatic eviction by age and size pauses. A shard can exceed its cap until the file is corrected and the store reopens. `amem status` omits capture expiry notices during the pause. Refs #1249.
 - Sync-run checkpoints refuse a changed writer pin and report `pins` when a locally admitted install outside the sealed inventory disappears. Busy skips no longer evict the latest writer or size-bound refusal from `amem sync --status` and `amem doctor`. Refs #1217.
 
 ## 0.69.0

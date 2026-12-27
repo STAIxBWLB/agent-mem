@@ -94,7 +94,7 @@ import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
 import { builtinSet, evalSeeded, evalStore, FIXTURE_PATH, readEvalSet } from "./memory/eval-fixture.ts";
-import { candidateLifecycle, ignoredSettingsWarning, machineSettings, MemorySettingsError, readCaptureSettings, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
+import { CAPTURE_EVICTION_PAUSED, candidateLifecycle, captureSettingsFrom, ignoredSettingsWarning, machineSettings, MemorySettingsError, readCaptureSettings, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
 import { candidateDueWindow, markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
@@ -1221,12 +1221,15 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const where = resolveMemoryHome(), loaded = loadAmemConfig(where.home, repoConfigRoot(policyCwd));
     const { config, source } = loaded;
     // #1129: status works with an invalid settings file, on the built-in values, and says so.
-    let settingValues: ReadonlyMap<string, number> = new Map(), settingsWarning: string | undefined;
+    let settingValues: ReadonlyMap<string, number> | undefined, settingsWarning: string | undefined;
     try {
       settingValues = readSettingValues(where.home);
       settingsWarning = ignoredSettingsWarning([settingValues], actor === "person");
     }
-    catch (error) { if (!(error instanceof MemorySettingsError)) throw error; settingsWarning = `${error.clientText} Until then this report uses the built-in values, and commands that need the settings refuse.`; }
+    catch (error) {
+      if (!(error instanceof MemorySettingsError)) throw error;
+      settingsWarning = `${error.clientText} Until then this report uses the built-in values, and commands that need the settings refuse. ${CAPTURE_EVICTION_PAUSED}.`;
+    }
     const recordKindShadow = (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow");
     const { resolveStatusProject } = await import("./session-start-input.ts");
     const { sessionRecapStatus } = await import("./session-recap-status.ts");
@@ -1241,7 +1244,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         ...(config.briefBytes !== undefined ? { briefBytes: config.briefBytes } : {}), ...(config.excerptBytes !== undefined ? { excerptBytes: config.excerptBytes } : {}),
         ...(config.capturePaths !== undefined ? { capturePaths: config.capturePaths } : {}), ...(Object.keys(config.capture).length ? { capture: config.capture } : {}) },
       // F7: pending candidates, and a warning when any is within the warning window of its age expiry (a shown one is then deleted after its grace period; an unshown one is kept until it is shown).
-      candidates: (() => { const bound = boundProject(), summary = pendingSummary(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now(), true, undefined, candidateLifecycle(settingValues));
+      candidates: (() => { const bound = boundProject(), summary = pendingSummary(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now(), true, undefined, candidateLifecycle(settingValues ?? new Map()));
         if (summary === null) return { unavailable: "candidates.db exists but cannot be read" };
         return { ...summary, ...(summary.dueWithin7Days ? { warning: `${summary.dueWithin7Days} candidate${summary.dueWithin7Days === 1 ? "" : "s"} within ${candidateDueWindow(summary)} of expiry: run \`amem review walk\`` } : {}) }; })(),
       ...shardMigrationStatus(where.home),
@@ -1249,9 +1252,15 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })(),
       sessionRecap: sessionRecapStatus(where.home, recapProject, config.showSessionRecap === true),
-      // #1104: present only when authored capture rows of this project leave their window within 7 days, so the default shape is unchanged.
-      ...await (async () => { try { const bound = boundProject(), ageOut = (await import("./memory/capture-age-out.ts")).captureAgeOut(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now());
-        return ageOut?.authoredDueWithin7Days ? { captureAgeOut: ageOut } : {}; } catch { return {}; } })() };
+      ...await (async () => {
+        // A refused file pauses eviction. A missing file yields an empty map and still uses the default windows.
+        if (!settingValues) return {};
+        try {
+          const bound = boundProject(), { captureAgeOut } = await import("./memory/capture-age-out.ts");
+          const ageOut = captureAgeOut(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now(), undefined, captureSettingsFrom(settingValues));
+          return ageOut?.authoredDueWithin7Days ? { captureAgeOut: ageOut } : {};
+        } catch { return {}; }
+      })() };
     const human = { ...status, recordKindShadow } as unknown as StatusView;
     const rendered = options["--json"] ? JSON.stringify(status, null, 2) : statusText(human, outputStyle(context, options), reportOptions(context, options));
     // #1022: the report is administrative metadata, so a marked session is screened twice over the built report, never field by field.

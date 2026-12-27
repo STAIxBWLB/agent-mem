@@ -25,7 +25,7 @@ import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { discoverShards } from "./shard-discovery.ts";
 import { countEmptyShards } from "./empty-shards.ts";
 import { SESSION_BRIEF_TOKENS } from "../brief-result.ts";
-import { ignoredSettingsWarning, DOCTOR_SETTINGS, builtInSettings, candidateLifecycle, captureSettingsFrom, ingestSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
+import { CAPTURE_EVICTION_PAUSED, ignoredSettingsWarning, DOCTOR_SETTINGS, builtInSettings, candidateLifecycle, captureSettingsFrom, ingestSettingsFrom, MemorySettingsError, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
@@ -514,7 +514,14 @@ function captureSection(settings: ReturnType<typeof doctorSettings>, options: Do
  * It is built from the scratch copy of the curated logs and of the work logs; the capture section reads this machine's capture database read-only and only when it exists.
  */
 function doctorSettings(base: string) {
-  const values = readSettingValues(base);
+  let values;
+  try { values = readSettingValues(base); }
+  catch (error) {
+    if (!(error instanceof MemorySettingsError)) throw error;
+    // refusal-by-design: operator-knowledge Only the operator can correct the home file. Keep the scoped refusal intact.
+    throw new MemorySettingsError(`${error.message}. ${CAPTURE_EVICTION_PAUSED}. Run amem config show for details.`,
+      error.file, `${error.clientWhy}. ${CAPTURE_EVICTION_PAUSED}`);
+  }
   return { values, setting: settingsReader(values), timing: candidateLifecycle(values), capture: captureSettingsFrom(values) };
 }
 
