@@ -377,13 +377,19 @@ export function readPlacementJournal(home: string, epochHash: string): Placement
 }
 /** Writer history only needs the authoritative row prefix, including during owned publication-root writes.
  * Full transport/recovery still uses readPlacementJournal and its reservation proof. */
-export function placementWriterJournalToken(home:string,epochHash:string):string {
+export function placementWriterJournalToken(home: string, epochHash: string, profile?: ProfileJournalCheck): string {
   return protectedIO(()=>{
     const p=paths(home,epochHash),dir=state(p.dir,true);if(!dir)fail("changed");
     // #288: a checkpoint commit moves the live window, so the window's own identity is part of the anchor token.
     const rows:unknown[]=[["window",p.window.window,placementWindowToken(p.home,p.hash)],["directory",String(dir.dev),String(dir.ino),String(dir.mode),String(dir.uid)]];
     for(const name of names(p.dir,PLACEMENT_JOURNAL_MAX_OBJECTS-1))if(name.startsWith("records-")||name==="append-intent.json"){
-      const s=state(join(p.dir,name));if(!s)fail("changed");
+      const s = state(join(p.dir, name));
+      if (!s) {
+        // A writer may unlink its completed intent between enumeration and stat.
+        // Require the same inventory proof as a changed token before retrying.
+        if (name === "append-intent.json") profile?.recheck?.();
+        fail("changed");
+      }
       rows.push([name,String(s.dev),String(s.ino),String(s.mode),String(s.uid),String(s.nlink),String(s.size),String(s.mtimeNs),String(s.ctimeNs)]);
     }
     return canonicalJSON(rows);

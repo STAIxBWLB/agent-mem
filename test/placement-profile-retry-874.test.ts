@@ -25,6 +25,7 @@ mock.module("../src/memory/sync-placement-writer-history.ts", () => ({
 // Bun 1.5 evaluates modules again per test file once a file mocks one. Take the error class from the same
 // module instance the source under test loads, so its instanceof check sees the scripted `changed` (#1065).
 const { SharedWriterRevisionError } = await import("../src/memory/sync-placement-writer-revision-format.ts");
+const { acquireMutation } = await import("../src/memory/mutation.ts");
 const { applyRealmAdmission } = await import("../src/memory/sync-placement-realm-admission.ts");
 const storage = await import("../src/memory/sync-placement-journal-storage.ts");
 const { createPlacementRecord } = await import("../src/memory/sync-placement-journal-format.ts");
@@ -162,6 +163,52 @@ test("#1263: a late journal append retries only the sealed read, within the same
     if (mode === "mixed") expect(calls).toBe(PROFILE_CHANGED_ATTEMPTS);
     expect(storage.readPlacementJournal(home, epochHash).sequence).toBe(sequence);
     expect(resolveShardProfile(home, { project })).toEqual(expected);
+  }
+}, 60_000);
+
+test("#1263: intent cleanup during either late token scan retries only a verified sealed read", async () => {
+  const { home, project, epochHash, dir } = await admitted();
+  const expected = resolveShardProfile(home, { project });
+  const intent = join(dir, "append-intent.json"), layout = join(shardDir(home, project), "legacy-main", "log");
+  for (const mode of ["before", "after", "strict", "fence"] as const) {
+    // Pause a real append after the durable row and before the writer unlinks its intent.
+    const initial = storage.readPlacementJournal(home, epochHash), rowHash = digest(mode);
+    const mutation = acquireMutation(home, home);
+    if (!mutation) throw Error("fixture lock unavailable");
+    try {
+      expect(() => storage.appendPlacementEvent(home, epochHash, {
+        kind: "hold", reason: "person-local", sourcePlacement: "synced", requestId: digest("request " + mode),
+        effectHash: digest("effect " + mode), key: { realm: { scope: "user" }, id: rowHash.slice(0, 32), rowHash },
+      }, initial.headHash, { mutation, assertCurrent() {}, phase(at) {
+        if (at === "chunk-fsync") throw Error("pause before cleanup");
+      } })).toThrow();
+    } finally { mutation(); }
+    const sequence = initial.sequence + 1;
+    expect(storage.readPlacementJournal(home, epochHash)).toMatchObject({ pending: true, sequence });
+
+    const lstat = fs.lstatSync;
+    let anchored = false, scans = 0, visits = 0, removed = false;
+    calls = 0;
+    script = [() => { anchored = true; }];
+    const probe = spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+      if (file === layout) visits++;
+      // The first token after writer anchors finishes the inventory itself. The next precedes layout.
+      if (file === intent && !removed && (mode === "before" ? anchored && ++scans === 2 : visits > 0)) {
+        fs.unlinkSync(intent);
+        removed = true;
+        if (mode === "fence") utimesSync(join(home, "sync-placement", "active.json"), 2, 2);
+      }
+      return Reflect.apply(lstat, fs, [file, ...args]);
+    }) as typeof fs.lstatSync);
+    try {
+      if (mode === "strict") expect(() => resolveStrictShardProfile(home, { project })).toThrow();
+      else if (mode === "fence") expect(() => resolveShardProfile(home, { project })).toThrow();
+      else expect(resolveShardProfile(home, { project })).toEqual(expected);
+    } finally { probe.mockRestore(); }
+    expect(removed, mode).toBe(true);
+    expect(visits, mode).toBe(mode === "after" ? 2 : 1);
+    if (mode !== "strict") expect(calls, mode).toBe(mode === "fence" ? 1 : 2);
+    expect(storage.readPlacementJournal(home, epochHash)).toMatchObject({ pending: false, sequence });
   }
 }, 60_000);
 

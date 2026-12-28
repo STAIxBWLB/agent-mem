@@ -117,7 +117,7 @@ function inventoryOnce(home: string, binding: EffectiveRealmBinding, readAnchors
     const assertCurrent = () => {
       try {
         extensions.assertCurrent(); writers.assertCurrent();
-        if (placementWriterJournalToken(home, epochHash) !== token) {
+        if (placementWriterJournalToken(home, epochHash, profile) !== token) {
           profile?.recheck?.();
           fail();
         }
