@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.71.1
+
 ### Fixed
 
 - A sealed profile read now retries a concurrent journal append during shard layout checks. The entire read still has three attempts. Refs #1263.
