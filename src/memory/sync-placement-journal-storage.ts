@@ -215,12 +215,15 @@ function replayArchive(p: Paths, epoch: PlacementEpoch, seals?: string[]): { rec
 function epochMetadataStamp(p: Paths): string {
   const stat = state(join(p.epochDir, "epoch.json")); if (!stat) fail("changed"); return stamp(stat);
 }
+export interface ProfileJournalCheck { changed(): void; recheck?(): void }
 function snapshot(p: Paths): Snapshot;
-function snapshot(p: Paths, mode: "anchors", onProfileRowChange?: () => void): PlacementWriterJournalAnchors;
-function snapshot(p: Paths, mode: "full" | "anchors" = "full", onProfileRowChange?: () => void): Snapshot | PlacementWriterJournalAnchors {
+function snapshot(p: Paths, mode: "anchors", profile?: ProfileJournalCheck): PlacementWriterJournalAnchors;
+function snapshot(p: Paths, mode: "full" | "anchors" = "full", profile?: ProfileJournalCheck): Snapshot | PlacementWriterJournalAnchors {
   // #288: a started checkpoint owns the window until resume or abandon; no journal reader treats it as settled.
   if (p.window.pending) fail("checkpoint-pending");
   const before = inventory(p), token = canonicalJSON([p.dir, before.token]);
+  // Keep the original evidence even on a cache hit. Re-scan only if a later row token moved.
+  if (profile) profile.recheck = () => protectedIO(() => verifyMovement(inventory(p)));
   if (journalAnchors?.token !== token) journalAnchors = undefined;
   if (mode === "anchors" && journalAnchors) return journalAnchors.value;
   const fromFull = (full: Snapshot) => rememberAnchors(token, full, full.records.map(record => record.seal));
@@ -241,22 +244,22 @@ function snapshot(p: Paths, mode: "full" | "anchors" = "full", onProfileRowChang
   if (p.window.manifests.some(manifest => manifest.activationHash !== plan.seal)) fail("conflict");
   // #1223: only sealed profile lookups can tolerate concurrent publication. The inventory
   // has already checked every member's name, ownership, type, size and the total object cap.
-  const verifyMovement = (after: ReturnType<typeof inventory>) => {
+  function verifyMovement(after: ReturnType<typeof inventory>) {
     if (after.token === before.token) return;
-    if (!onProfileRowChange || after.profileToken(false) !== before.profileToken(false)) return fail("changed");
+    if (!profile || after.profileToken(false) !== before.profileToken(false)) return fail("changed");
     for (const [name, old] of before.files) if (name.startsWith("records-") || publicationName(name)) {
       const next = after.files.get(name);
       if (!next || next.dev !== old.dev || next.ino !== old.ino || next.size < old.size) return fail("changed");
       if (name.startsWith("records-") && next.size === old.size && !same(old, next)) return fail("changed");
     }
     if (after.profileToken(true) === before.profileToken(true)) return;
-    onProfileRowChange();
+    profile.changed();
     fail("changed");
-  };
+  }
   const readRowFile = (name: string, bound: number) => {
     try { return readOwned(join(p.dir, name), bound); }
     catch (error) {
-      if (onProfileRowChange && knownError(error) && error.code === "changed") verifyMovement(inventory(p));
+      if (profile && knownError(error) && error.code === "changed") verifyMovement(inventory(p));
       throw error;
     }
   };
@@ -386,9 +389,9 @@ export function placementWriterJournalToken(home:string,epochHash:string):string
     return canonicalJSON(rows);
   });
 }
-export function readPlacementWriterJournalAnchors(home: string, epochHash: string, onProfileRowChange?: () => void): PlacementWriterJournalAnchors {
+export function readPlacementWriterJournalAnchors(home: string, epochHash: string, profile?: ProfileJournalCheck): PlacementWriterJournalAnchors {
   return protectedIO(() => {
-    const read = snapshot(paths(home, epochHash), "anchors", onProfileRowChange);
+    const read = snapshot(paths(home, epochHash), "anchors", profile);
     return { ...read, epoch: structuredClone(read.epoch), activation: structuredClone(read.activation) };
   });
 }

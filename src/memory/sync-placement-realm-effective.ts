@@ -1,6 +1,6 @@
 /** Effective same-epoch realm inventory; serialized evidence is not fresh writer or policy authority. */
 import { canonicalJSON } from "./generation.ts";
-import { readPlacementWriterJournalAnchors, placementWriterJournalToken } from "./sync-placement-journal-storage.ts";
+import { readPlacementWriterJournalAnchors, placementWriterJournalToken, type ProfileJournalCheck } from "./sync-placement-journal-storage.ts";
 import { readProfileWriterAnchors, readWriterHistory } from "./sync-placement-writer-history.ts";
 import { SharedWriterRevisionError, writerInventoryGenesis } from "./sync-placement-writer-revision-format.ts";
 import { readRealmExtensionHistory } from "./sync-placement-realm-extension-storage.ts";
@@ -32,10 +32,10 @@ export function readEffectiveRealmInventory(home: string, active: ActivePlacemen
 }
 /** #874: a sealed-profile read may straddle a renewal phase change; retry a bounded number of times only on `changed`. */
 export const PROFILE_CHANGED_ATTEMPTS = 3;
-export function readSealedProfileRealmInventory(home: string, active: ActivePlacementBinding): EffectiveRealmInventory {
+export function readSealedProfileRealmInventory(home: string, active: ActivePlacementBinding, check: (inventory: EffectiveRealmInventory) => void): void {
   for (let attempt = 1; ; attempt++) {
-    const outcome = attemptInventory(home, bindingFor(active), readProfileWriterAnchors);
-    if (outcome.ok) return outcome.inventory;
+    const outcome = attemptInventory(home, bindingFor(active), readProfileWriterAnchors, check);
+    if (outcome.ok) return;
     if (outcome.cause !== "changed" || attempt >= PROFILE_CHANGED_ATTEMPTS) throw outcome.error;
   }
 }
@@ -60,11 +60,17 @@ function verifiedRenewalPending(home: string, binding: EffectiveRealmBinding): b
     return !!readWriterHistory(home, { epochHash, activationHash, homeHash, generation }, { allowPending: true }).pending;
   } catch { return false; }
 }
-function attemptInventory(home: string, binding: EffectiveRealmBinding, readAnchors: typeof readProfileWriterAnchors): Attempt {
+function attemptInventory(home: string, binding: EffectiveRealmBinding, readAnchors: typeof readProfileWriterAnchors, check?: (inventory: EffectiveRealmInventory) => void): Attempt {
   const seen: { cause: "changed" | "pending" | "other" } = { cause: "other" };
-  try { return { ok: true, inventory: inventoryOnce(home, binding, readAnchors, value => { seen.cause = value; }) }; }
-  catch {
+  let inventory: EffectiveRealmInventory | undefined;
+  try {
+    inventory = inventoryOnce(home, binding, readAnchors, value => { seen.cause = value; });
+    check?.(inventory);
+    return { ok: true, inventory };
+  } catch (error) {
     const cause = seen.cause;
+    // Membership and layout refusals retain their original errors. Only proven movement retries.
+    if (inventory && cause !== "changed") throw error;
     if (cause === "pending" && readAnchors === readWriterHistory && verifiedRenewalPending(home, binding))
       return { ok: false, error: new RealmExtensionFormatError("writer_renewal_pending"), cause: "other" };
     return { ok: false, error: new RealmExtensionFormatError(), cause: cause === "changed" ? "changed" : "other" };
@@ -89,7 +95,8 @@ function inventoryOnce(home: string, binding: EffectiveRealmBinding, readAnchors
         epochHash, activationHash, homeHash, generation, initialProjectHashes }, evidence) });
     if (!extensions.records.length) return { realms: activated, extensionHead: realmExtensionGenesis(epochHash, activationHash), assertCurrent: extensions.assertCurrent };
     const token = placementWriterJournalToken(home, epochHash);
-    const journal = readPlacementWriterJournalAnchors(home, epochHash, readAnchors === readProfileWriterAnchors ? () => note("changed") : undefined);
+    const profile: ProfileJournalCheck | undefined = readAnchors === readProfileWriterAnchors ? { changed: () => note("changed") } : undefined;
+    const journal = readPlacementWriterJournalAnchors(home, epochHash, profile);
     if (journal.epoch.homeHash !== homeHash || journal.activation.seal !== activationHash) return fail();
     const writers = anchorsFor({ epochHash, activationHash, homeHash, generation });
     const writerHeads = [writerInventoryGenesis(epochHash, activationHash), ...writers.commits.map(commit => commit.seal)];
@@ -110,7 +117,11 @@ function inventoryOnce(home: string, binding: EffectiveRealmBinding, readAnchors
     const assertCurrent = () => {
       try {
         extensions.assertCurrent(); writers.assertCurrent();
-        if (placementWriterJournalToken(home, epochHash) !== token || canonicalJSON(realms) !== snapshot) fail();
+        if (placementWriterJournalToken(home, epochHash) !== token) {
+          profile?.recheck?.();
+          fail();
+        }
+        if (canonicalJSON(realms) !== snapshot) fail();
       } catch { fail(); }
     };
     // A recheck that fails after a complete read means the evidence moved underneath it.

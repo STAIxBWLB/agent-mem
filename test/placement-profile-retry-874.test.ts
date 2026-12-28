@@ -28,7 +28,7 @@ const { SharedWriterRevisionError } = await import("../src/memory/sync-placement
 const { applyRealmAdmission } = await import("../src/memory/sync-placement-realm-admission.ts");
 const storage = await import("../src/memory/sync-placement-journal-storage.ts");
 const { createPlacementRecord } = await import("../src/memory/sync-placement-journal-format.ts");
-const { resolveShardProfile, resolveStrictShardProfile } = await import("../src/memory/shard.ts");
+const { PlacementRealmRefusal, resolveShardProfile, resolveStrictShardProfile, shardDir } = await import("../src/memory/shard.ts");
 const { PROFILE_CHANGED_ATTEMPTS } = await import("../src/memory/sync-placement-realm-effective.ts");
 
 afterEach(() => { script = []; calls = 0; closeInventoryFixtures(); });
@@ -102,12 +102,10 @@ test("#1223: only the sealed profile tolerates a publication slot changing durin
   }
 }, 60_000);
 
-test("#1223: a journal append retries the sealed read, continuous appends exhaust the existing bound", async () => {
-  const { home, project, epochHash, dir } = await admitted();
-  const expected = resolveShardProfile(home, { project });
+function journalAppender(home: string, epochHash: string, dir: string) {
   const initial = storage.readPlacementJournal(home, epochHash);
   let previous = initial.headHash, sequence = initial.sequence;
-  const append = () => {
+  return () => {
     const rowHash = digest(`row ${++sequence}`);
     const row = createPlacementRecord(epochHash, sequence, previous, {
       kind: "hold", reason: "person-local", sourcePlacement: "synced", requestId: digest(`request ${sequence}`),
@@ -115,9 +113,17 @@ test("#1223: a journal append retries the sealed read, continuous appends exhaus
     });
     appendFileSync(join(dir, "records-00000.jsonl"), canonicalJSON(row) + "\n", { mode: 0o600 });
     previous = row.seal;
+    return sequence;
   };
+}
+
+test("#1223: a journal append retries the sealed read, continuous appends exhaust the existing bound", async () => {
+  const { home, project, epochHash, dir } = await admitted();
+  const expected = resolveShardProfile(home, { project });
+  const append = journalAppender(home, epochHash, dir);
+  let sequence = 0;
   for (const continuous of [false, true]) {
-    const read = race(home, attempt => { if (continuous || attempt === 1) append(); });
+    const read = race(home, attempt => { if (continuous || attempt === 1) sequence = append(); });
     try {
       if (continuous) expect(() => resolveShardProfile(home, { project })).toThrow(/realm extension metadata is invalid/);
       else expect(resolveShardProfile(home, { project })).toEqual(expected);
@@ -125,6 +131,49 @@ test("#1223: a journal append retries the sealed read, continuous appends exhaus
     } finally { read.restore(); }
     expect(storage.readPlacementJournal(home, epochHash).sequence).toBe(sequence);
   }
+}, 60_000);
+
+// Append while assertCuratedShardLayout inspects the shard, after the anchor read.
+test("#1263: a late journal append retries only the sealed read, within the same attempt budget", async () => {
+  const { home, project, epochHash, dir } = await admitted();
+  const expected = resolveShardProfile(home, { project });
+  const append = journalAppender(home, epochHash, dir);
+  const lstat = fs.lstatSync, target = join(shardDir(home, project), "legacy-main", "log");
+  for (const [mode, expectedVisits] of [
+    ["once", 2], ["strict", 1], ["mixed", PROFILE_CHANGED_ATTEMPTS - 1], ["fence", 1],
+  ] as const) {
+    script = mode === "mixed" ? ["changed"] : [];
+    calls = 0;
+    let visits = 0, sequence = 0;
+    const probe = spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+      if (file === target) visits++;
+      if (file === target && (visits === 1 || mode === "mixed")) {
+        sequence = append();
+        if (mode === "fence") utimesSync(join(home, "sync-placement", "active.json"), 1, 1);
+      }
+      return Reflect.apply(lstat, fs, [file, ...args]);
+    }) as typeof fs.lstatSync);
+    try {
+      if (mode === "strict") expect(() => resolveStrictShardProfile(home, { project })).toThrow();
+      else if (mode === "once") expect(resolveShardProfile(home, { project })).toEqual(expected);
+      else expect(() => resolveShardProfile(home, { project })).toThrow(/realm extension metadata is invalid/);
+    } finally { probe.mockRestore(); }
+    expect(visits, mode).toBe(expectedVisits);
+    if (mode === "mixed") expect(calls).toBe(PROFILE_CHANGED_ATTEMPTS);
+    expect(storage.readPlacementJournal(home, epochHash).sequence).toBe(sequence);
+    expect(resolveShardProfile(home, { project })).toEqual(expected);
+  }
+}, 60_000);
+
+test("#1263: membership and unsafe layout refusals keep their errors without retrying", async () => {
+  const { home, project } = await admitted();
+  calls = 0;
+  expect(() => resolveShardProfile(home, { project: "example.test/placement/absent" })).toThrow(PlacementRealmRefusal);
+  expect(calls).toBe(1);
+  fs.symlinkSync("missing", join(shardDir(home, project), "mutation-lock.db-journal"));
+  calls = 0;
+  expect(() => resolveShardProfile(home, { project })).toThrow(/curated shard path is not a regular owned path/);
+  expect(calls).toBe(1);
 }, 60_000);
 
 test("#1223: identity changes and foreign files do not take the journal retry", async () => {

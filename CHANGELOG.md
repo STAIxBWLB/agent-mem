@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- A sealed profile read now retries a concurrent journal append during shard layout checks. The entire read still has three attempts. Refs #1263.
+
 ## 0.71.0
 
 ### Added
