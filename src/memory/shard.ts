@@ -233,21 +233,19 @@ function checkShardPaths(memoryDir: string, opts: { project?: string; user?: boo
     const active = scratch ?? placementActive().readActivePlacementBinding(memoryDir, selector, readShardMarker(join(memoryDir, "shards.json")));
     return { scratch, active };
   });
-  let recheckInventory: (() => void) | undefined;
-  if (binding) {
-    const { scratch, active } = binding;
-    const keyHash = opts.user ? undefined : createHash("sha256").update(opts.project!).digest("hex");
+  if (!binding) return assertCuratedShardLayout(memoryDir, opts);
+  const { scratch, active } = binding;
+  const keyHash = opts.user ? undefined : createHash("sha256").update(opts.project!).digest("hex");
+  const check = (inventory: RealmInventory | undefined) => {
     // An appended same-epoch extension is part of the inventory a curated write may open (#448); a realm it does not name stays refused.
-    const inventory = scratch ? doctorScratchInventory(memoryDir) : !active ? undefined
-      : purpose === "profile" ? realmEffective().readSealedProfileRealmInventory(memoryDir, active)
-      : realmEffective().readEffectiveRealmInventory(memoryDir, active);
     if (!inventory?.realms.some(realm => opts.user ? realm.scope === "user" : realm.scope === "project" && realm.keyHash === keyHash))
       throw new PlacementRealmRefusal(opts.user ? "user" : "project", keyHash, origin, opts.user ? undefined : placementRealmGap(memoryDir, opts.project!, inventoryView(inventory)));
     inventory.assertCurrent();
-    recheckInventory = inventory.assertCurrent;
-  }
-  assertCuratedShardLayout(memoryDir, opts);
-  recheckInventory?.();
+    assertCuratedShardLayout(memoryDir, opts);
+    inventory.assertCurrent();
+  };
+  if (!scratch && active && purpose === "profile") return realmEffective().readSealedProfileRealmInventory(memoryDir, active, check);
+  check(scratch ? doctorScratchInventory(memoryDir) : active && realmEffective().readEffectiveRealmInventory(memoryDir, active));
 }
 
 type RealmInventory = import("./sync-placement-realm-effective.ts").EffectiveRealmInventory;
