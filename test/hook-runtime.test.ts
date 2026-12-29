@@ -635,6 +635,8 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
         expect(calls).toHaveLength(compiled.length + jit.length - 2);
         expect(warned).toEqual([`${name} ${event} not compared: ${which} recorded deadline omissions`]);
         expect(last()).toMatchObject({ name, event, compared: false, side: "not-compared", reason, excepted: true });
+        // Every call of a cut arm is paired with every standing call of the other arm.
+        expect(last().pathDeltas).toHaveLength(reason === "both-deadline-twice" ? 4 : 2);
       }
       // Everything else about either arm still has to hold when the compiled arm is cut.
       const cut = [empty("compiled"), empty("compiled")] as const;
@@ -642,8 +644,18 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
       expect((await run(cut, [jit])).verdict).toBe("not-compared");
       for (const reference of [
         { ...jit, view: { ...jit.view, stdout: output("wrong p3-work-marker") } }, { ...jit, view: { ...jit.view, exit: 1 } },
-        { ...jit, view: { ...jit.view, stdout: "" } }, at(jit, ...lacking), at(jit, ...everyPath, "unexpected"),
-      ]) expect((await run(cut, [reference])).verdict).toBe("failed");
+        { ...jit, view: { ...jit.view, stdout: "" } }, at(jit, ...lacking),
+      ]) {
+        expect((await run(cut, [reference])).verdict).toBe("failed");
+        expect(last()).toMatchObject({ side: "jit", excepted: false });
+        expect(last().reason).toContain("the JIT call failed its own checks");
+      }
+      expect((await run(cut, [at(jit, ...everyPath, "unexpected")])).verdict).toBe("failed");
+      // Both first calls and both repeats agree. Only the pairs across them show the extra path.
+      const extra = "projects/<hex16>";
+      expect((await run([empty("compiled", extra), empty("compiled")], [empty("jit", extra), empty("jit")])).verdict).toBe("failed");
+      expect(last().pathDeltas.map((delta: { compiledOnly: { paths: string[] }; jitOnly: { paths: string[] } }) =>
+        [delta.compiledOnly.paths, delta.jitOnly.paths])).toEqual([[[], []], [[extra], []], [[], [extra]], [[], []]]);
       // The cut arm may lack an allowed path. It may not add one that the completed call lacks.
       expect((await run([empty("compiled", ...everyPath), empty("compiled")], [at(jit, ...cache)])).verdict).toBe("failed");
       expect(last().pathDeltas[0].compiledOnly.paths).toEqual(["roots.jsonl"]);

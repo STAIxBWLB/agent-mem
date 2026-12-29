@@ -838,12 +838,13 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
   if (valid && validReference && sameHostView(candidate, reference)) return "compared";
   const rssMB = candidate.metric.rssMB;
   const overLimit = !gemini && repeated.has(candidate) && typeof rssMB === "number" && rssMB >= R2_RSS_CEILING_MB;
-  const reason = candidate.view.stdout !== expected
-    ? "Compiled output differs from the pinned fixture output. For intentional changes, update expectedHostStdout in scripts/check-hook-runtime.ts."
+  // Past this point a cut compiled arm means that the JIT call did not hold on its own.
+  const reason = cut.compiled ? "The deadline cut both compiled calls and the JIT call failed its own checks. See the host event for arm jit."
+    : candidate.view.stdout !== expected ? "Compiled output differs from the pinned fixture output. For intentional changes, update expectedHostStdout in scripts/check-hook-runtime.ts."
     : overLimit ? `Compiled repeat failed the R2 memory check. RSS must be below ${R2_RSS_CEILING_MB} MB.` : "host-mismatch";
   const uncached = [cacheProblem(candidate, "compiled", gemini), cacheProblem(reference, "jit", gemini)].filter(Boolean);
   difference({ name, event, ...(uncached.length && { uncached }), ...(overLimit && { rssMB }), ...hostComparisonDiagnostics(candidate, reference) },
-    valid ? "unresolved" : "compiled", reason, false);
+    cut.compiled ? "jit" : valid ? "unresolved" : "compiled", reason, false);
   return "failed";
 }
 
