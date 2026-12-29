@@ -500,38 +500,55 @@ function changesBesidesCache(first: SessionObservation, next: SessionObservation
 function cacheProblem(row: SessionObservation, arm: string, gemini = false): string | undefined {
   const changed = repeated.get(row), event = `see the session-start-replacement event for arm ${arm}`;
   if (changed?.length) return `${arm} call skipped its project cache and its repeat changed ${changed.join(", ")}; ${event}`;
-  if (cacheSkipOf(row)) return `${arm} call records projectCacheSkip ` + (changed ? `after its one repeat; ${event}` : "and did not qualify for a repeat");
+  if (cacheSkipOf(row)) return `${arm} call records projectCacheSkip ` + (changed ? `even after a repeat; ${event}` : "and did not qualify for a repeat");
   // A deadline that cut the brief can also precede the cache write. The omission itself is what fails there.
   const stdout = "view" in row ? row.view.stdout : row.masked.stdout;
   if (stdout && !partialDeadline(stdout) && !pathsOf(row).includes(hookProjectBinding))
     return `${arm} call has no project cache file${gemini ? "" : " and recorded no projectCacheSkip"}. Check src/hook-project-cache.ts.`;
 }
 
-// Keep the original observation. Never replace a replacement.
-export function sessionStartCell(cell: string, gemini = false) {
+// Every call stays in the log. Repeats stop at the first call that did not record a deadline, or at the limit.
+export function sessionStartCell(cell: string, gemini = false, limit = 1, notices = warnings) {
   const counts = { compiled: 0, jit: 0 };
+  const timing = (row: SessionObservation) => ({
+    wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
+  });
   return async <T extends SessionObservation>(arm: SessionArm, first: T, take: () => Promise<T>): Promise<T> => {
-    const form = deadlineOnly(first, arm, gemini);
-    if (counts[arm] || !form) return first;
-    counts[arm]++;
-    if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted " + (gemini ? "BeforeAgent" : "SessionStart"), first.wallMs);
-    const next = await take();
-    const timing = (row: SessionObservation) => ({
-      wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
-    });
-    const changed = form === "cache-skip" ? changesBesidesCache(first, next) : [];
-    log(gemini ? "before-agent-replacement" : "session-start-replacement", { cell, arm,
-      reason: form === "cache-skip" ? "project-cache-skip" : "deadline", form, ...(changed.length && { changed }),
-      original: timing(first), replacement: timing(next), counts });
-    // A refused original still records its skip, so it fails.
-    const kept = changed.length ? first : next;
-    repeated.set(kept, changed);
+    const skips: { row: T; call: number }[] = [];
+    let kept = first, row = first, form = deadlineOnly(first, arm, gemini);
+    while (form && counts[arm] < limit) {
+      counts[arm]++;
+      const reason = form === "cache-skip" ? "project-cache-skip" : "deadline", original = timing(row);
+      // With several repeats, a pass can hide several slow calls. Warn for each one, not only above the wall target.
+      if (arm === "compiled" && limit > 1) notices.push(`compiled ${cell} SessionStart replaced for ${reason} (${form}), repeat ${counts[arm]} of ${limit}: `
+        + `call took ${original.wallMs.toFixed(2)} ms, handler ${Number(original.handlerMs).toFixed(2)} ms`);
+      else if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted " + (gemini ? "BeforeAgent" : "SessionStart"), original.wallMs, notices);
+      // A call that also lost its brief is an omission. It cannot match a complete call, so it is not compared.
+      if (form === "cache-skip") skips.push({ row, call: counts[arm] - 1 });
+      const next = await take();
+      // Every skip so far must match the newest call. A refused one still records its skip, so it fails if it stands.
+      const refused = skips.find(skip => changesBesidesCache(skip.row, next).length);
+      const changed = refused ? changesBesidesCache(refused.row, next) : [];
+      // `original` is the call this repeat replaces, which can itself be a repeat. `changedFrom` is the skipped call that
+      // `changed` compares with this repeat: 0 for the first call, n for repeat n.
+      log(gemini ? "before-agent-replacement" : "session-start-replacement", { cell, arm,
+        reason, form, ...(refused && { changed, changedFrom: refused.call }),
+        original, replacement: timing(next), counts, limit });
+      kept = refused?.row ?? next;
+      repeated.set(kept, changed);
+      row = next;
+      form = deadlineOnly(next, arm, gemini);
+    }
     return kept;
   };
 }
 
-export async function seededSessionStart(run: number, candidate: CallResult, reference: CallResult, take: (arm: SessionArm) => Promise<CallResult>) {
-  const replace = sessionStartCell(`seeded ${run}`);
+// #1146: a slow runner can cut the repeat as well. Only the seeded check repeats a repeat.
+// ponytail: three is an estimate from CI logs. Raise it only with replacement counts from later jobs.
+export const SEEDED_REPEATS = 3;
+
+export async function seededSessionStart(run: number, candidate: CallResult, reference: CallResult, take: (arm: SessionArm) => Promise<CallResult>, notices = warnings) {
+  const replace = sessionStartCell(`seeded ${run}`, false, SEEDED_REPEATS, notices);
   return [await replace("compiled", candidate, () => take("compiled")), await replace("jit", reference, () => take("jit"))] as const;
 }
 
