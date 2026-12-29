@@ -977,14 +977,14 @@ for (const arm of ["compiled", "jit"] as const) {
   const output = (stdout: string) => ({ ...good, masked: { stdout, stderr: "" }, stdoutBytes: stdout.length });
   const partial = output(sessionOutput(partialHeader("work")));
   // Take the listed repeats in order. An unlisted repeat fails the test.
-  const settle = async (first: CallResult, repeats: CallResult[]) => {
+  const settle = async (first: CallResult, repeats: CallResult[], warnings: string[] = []) => {
     const left = [...repeats], whole: CallResult = { ...sessionCall(other, false), home: cached };
     const [candidate, reference] = await seededSessionStart(0, arm === "compiled" ? first : whole, arm === "jit" ? first : whole, async taken => {
       expect(taken).toBe(arm);
       const next = left.shift();
       if (!next) throw Error("unexpected SessionStart retake");
       return next;
-    });
+    }, warnings);
     expect(left).toEqual([]);
     return { kept: arm === "compiled" ? candidate : reference, error: seededDifference("SessionStart", 0, reference, candidate) };
   };
@@ -993,7 +993,11 @@ for (const arm of ["compiled", "jit"] as const) {
     const logs = spyOn(console, "log").mockImplementation(() => {});
     try {
       expect(SEEDED_REPEATS).toBe(3);
-      expect(await settle(empty, [partial, skip, good])).toEqual({ kept: good, error: undefined });
+      const warnings: string[] = [];
+      expect(await settle(empty, [partial, skip, good], warnings)).toEqual({ kept: good, error: undefined });
+      // 150 ms is under the 300 ms wall target. Each replaced compiled call still warns.
+      expect(warnings).toEqual(arm === "jit" ? [] : ["deadline (empty), repeat 1", "deadline (partial), repeat 2", "project-cache-skip (cache-skip), repeat 3"]
+        .map(text => `compiled seeded 0 SessionStart replaced for ${text} of 3: call took 150.00 ms, handler 125.00 ms`));
       const events = logs.mock.calls.map(([line]) => JSON.parse(line)).filter(row => row.kind === "session-start-replacement");
       expect(events.map(row => [row.form, row.counts[arm], row.limit])).toEqual([["empty", 1, 3], ["partial", 2, 3], ["cache-skip", 3, 3]]);
       for (const last of [empty, partial, skip]) expect((await settle(empty, [empty, empty, last])).error).toBeDefined();
@@ -1021,6 +1025,18 @@ for (const arm of ["compiled", "jit"] as const) {
       expect(late.kept).toBe(skip);
       expect(late.error).toBeDefined();
       expect(cacheProblems(logs)).toEqual([`${arm} call skipped its project cache and its repeat changed stdout; see the session-start-replacement event for arm ${arm}`]);
+      // The log names the skipped call that the repeat disagrees with, not only the call it replaced.
+      logs.mockClear();
+      await settle(empty, [skip, empty, good]);
+      expect(logs.mock.calls.map(([line]) => JSON.parse(line)).filter(row => row.kind === "session-start-replacement")
+        .map(row => [row.form, row.changedFrom, row.changed])).toEqual([["empty", undefined, undefined], ["cache-skip", 1, expect.arrayContaining(["stdout"])], ["empty", undefined, undefined]]);
+      // A skip that also lost its brief is an omission. Its output and files are not compared.
+      for (const cut of [empty, partial]) {
+        const both = { ...cut, home: ["extra", "roots.jsonl"], projectCacheSkip: "deadline" as const };
+        expect(await settle(both, [good])).toEqual({ kept: good, error: undefined });
+        expect(await settle(empty, [both, good])).toEqual({ kept: good, error: undefined });
+      }
+      expect((await settle({ ...skip, home: ["extra", "roots.jsonl"] }, [good])).error).toBeDefined();
       // A later skip can disagree with the last repeat even when the first one agrees.
       const middle = { ...skip, masked: changed.masked, stdoutBytes: changed.stdoutBytes };
       expect((await settle(skip, [middle, good])).kept).toBe(middle);

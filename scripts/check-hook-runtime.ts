@@ -508,27 +508,33 @@ function cacheProblem(row: SessionObservation, arm: string, gemini = false): str
 }
 
 // Every call stays in the log. Repeats stop at the first call that did not record a deadline, or at the limit.
-export function sessionStartCell(cell: string, gemini = false, limit = 1) {
+export function sessionStartCell(cell: string, gemini = false, limit = 1, notices = warnings) {
   const counts = { compiled: 0, jit: 0 };
+  const timing = (row: SessionObservation) => ({
+    wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
+  });
   return async <T extends SessionObservation>(arm: SessionArm, first: T, take: () => Promise<T>): Promise<T> => {
-    const skips: T[] = [];
+    const skips: { row: T; call: number }[] = [];
     let kept = first, row = first, form = deadlineOnly(first, arm, gemini);
     while (form && counts[arm] < limit) {
       counts[arm]++;
-      if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted " + (gemini ? "BeforeAgent" : "SessionStart"), row.wallMs);
-      if (form === "cache-skip") skips.push(row);
+      const reason = form === "cache-skip" ? "project-cache-skip" : "deadline", original = timing(row);
+      // With several repeats, a pass can hide several slow calls. Warn for each one, not only above the wall target.
+      if (arm === "compiled" && limit > 1) notices.push(`compiled ${cell} SessionStart replaced for ${reason} (${form}), repeat ${counts[arm]} of ${limit}: `
+        + `call took ${original.wallMs.toFixed(2)} ms, handler ${Number(original.handlerMs).toFixed(2)} ms`);
+      else if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted " + (gemini ? "BeforeAgent" : "SessionStart"), original.wallMs, notices);
+      // A call that also lost its brief is an omission. It cannot match a complete call, so it is not compared.
+      if (form === "cache-skip") skips.push({ row, call: counts[arm] - 1 });
       const next = await take();
-      const timing = (row: SessionObservation) => ({
-        wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
-      });
       // Every skip so far must match the newest call. A refused one still records its skip, so it fails if it stands.
-      const refused = skips.find(skip => changesBesidesCache(skip, next).length);
-      const changed = refused ? changesBesidesCache(refused, next) : [];
-      // `original` is the call this repeat replaces, which can itself be a repeat.
+      const refused = skips.find(skip => changesBesidesCache(skip.row, next).length);
+      const changed = refused ? changesBesidesCache(refused.row, next) : [];
+      // `original` is the call this repeat replaces, which can itself be a repeat. `changedFrom` is the skipped call that
+      // `changed` compares with this repeat: 0 for the first call, n for repeat n.
       log(gemini ? "before-agent-replacement" : "session-start-replacement", { cell, arm,
-        reason: form === "cache-skip" ? "project-cache-skip" : "deadline", form, ...(changed.length && { changed }),
-        original: timing(row), replacement: timing(next), counts, limit });
-      kept = refused ?? next;
+        reason, form, ...(refused && { changed, changedFrom: refused.call }),
+        original, replacement: timing(next), counts, limit });
+      kept = refused?.row ?? next;
       repeated.set(kept, changed);
       row = next;
       form = deadlineOnly(next, arm, gemini);
@@ -541,8 +547,8 @@ export function sessionStartCell(cell: string, gemini = false, limit = 1) {
 // ponytail: three is an estimate from CI logs. Raise it only with replacement counts from later jobs.
 export const SEEDED_REPEATS = 3;
 
-export async function seededSessionStart(run: number, candidate: CallResult, reference: CallResult, take: (arm: SessionArm) => Promise<CallResult>) {
-  const replace = sessionStartCell(`seeded ${run}`, false, SEEDED_REPEATS);
+export async function seededSessionStart(run: number, candidate: CallResult, reference: CallResult, take: (arm: SessionArm) => Promise<CallResult>, notices = warnings) {
+  const replace = sessionStartCell(`seeded ${run}`, false, SEEDED_REPEATS, notices);
   return [await replace("compiled", candidate, () => take("compiled")), await replace("jit", reference, () => take("jit"))] as const;
 }
 
