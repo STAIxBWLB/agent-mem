@@ -595,13 +595,71 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
         expect(await compareManagedHost(name, call("compiled"), call("jit", first),
           async arm => { calls.push(arm); return call(arm, next); }, notices)).toBe("not-compared");
         expect(await compareManagedHost(name, call("compiled", first), call("jit"),
-          async arm => { calls.push(arm); return call(arm, next); }, notices)).toBe("failed");
+          async arm => { calls.push(arm); return call(arm, next); }, notices)).toBe("not-compared");
       }
       expect(calls).toHaveLength(8);
-      expect(notices.filter(line => line.includes("not compared"))).toHaveLength(3);
+      expect(notices.filter(line => line.includes("not compared"))).toHaveLength(6);
       const events = logs.mock.calls.map(([line]) => JSON.parse(line));
       expect(events.filter(row => row.kind.endsWith("-replacement"))).toHaveLength(8);
-      expect(events.filter(row => row.compared === false && row.side === "not-compared")).toHaveLength(3);
+      expect(events.filter(row => row.compared === false && row.side === "not-compared")).toHaveLength(6);
+    } finally { logs.mockRestore(); }
+  });
+
+  test(`#1268 ${name} ${event} reports an arm cut on every call as not compared`, async () => {
+    type Call = ReturnType<typeof call>;
+    const at = (row: Call, ...paths: string[]): Call => ({ ...row, view: { ...row.view, paths } });
+    const skip = (row: Call): Call => gemini ? row : { ...row, metric: { ...row.metric, projectCacheSkip: "deadline" } };
+    const run = async (compiled: readonly Call[], jit: readonly Call[]) => {
+      const calls: string[] = [], notices: string[] = [];
+      const verdict = await compareManagedHost(name, compiled[0]!, jit[0]!, async arm => {
+        calls.push(arm);
+        return (arm === "compiled" ? compiled : jit)[1] ?? noRetry();
+      }, notices);
+      return { verdict, calls, warned: notices.filter(line => line.includes("not compared")) };
+    };
+    const full = (arm: "compiled" | "jit") => at(call(arm), ...everyPath);
+    const empty = (arm: "compiled" | "jit", ...paths: string[]) => at(call(arm, "empty"), ...paths);
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    const last = () => JSON.parse(logs.mock.calls.at(-1)![0]);
+    try {
+      // The cell shapes of jobs 160255001214 and 160638184930, 160845593715, 160853059426, then 162248878373 twice.
+      for (const [compiled, jit, reason, which] of [
+        [[empty("compiled"), empty("compiled")], [empty("jit"), empty("jit")], "both-deadline-twice", "all compiled and JIT calls"],
+        [[empty("compiled"), empty("compiled", ...everyPath)], [empty("jit"), full("jit")], "compiled-deadline-twice", "both compiled calls"],
+        [[empty("compiled"), full("compiled")], [empty("jit"), skip(empty("jit", "roots.jsonl"))], "jit-deadline-twice", "both JIT calls"],
+        [[empty("compiled"), empty("compiled")], [empty("jit"), skip(empty("jit", "roots.jsonl"))], "both-deadline-twice", "all compiled and JIT calls"],
+        [[full("compiled")], [empty("jit"), skip(at(call("jit", "partial"), "roots.jsonl"))], "jit-deadline-twice", "both JIT calls"],
+      ] as const) {
+        const { verdict, calls, warned } = await run(compiled, jit);
+        expect(verdict).toBe("not-compared");
+        expect(calls).toHaveLength(compiled.length + jit.length - 2);
+        expect(warned).toEqual([`${name} ${event} not compared: ${which} recorded deadline omissions`]);
+        expect(last()).toMatchObject({ name, event, compared: false, side: "not-compared", reason, excepted: true });
+      }
+      // Everything else about either arm still has to hold when the compiled arm is cut.
+      const cut = [empty("compiled"), empty("compiled")] as const;
+      const jit = full("jit"), lacking = everyPath.filter(path => path !== "hook-project/<hex64>.json");
+      expect((await run(cut, [jit])).verdict).toBe("not-compared");
+      for (const reference of [
+        { ...jit, view: { ...jit.view, stdout: output("wrong p3-work-marker") } }, { ...jit, view: { ...jit.view, exit: 1 } },
+        { ...jit, view: { ...jit.view, stdout: "" } }, at(jit, ...lacking), at(jit, ...everyPath, "unexpected"),
+      ]) expect((await run(cut, [reference])).verdict).toBe("failed");
+      // The cut arm may lack an allowed path. It may not add one that the completed call lacks.
+      expect((await run([empty("compiled", ...everyPath), empty("compiled")], [at(jit, ...cache)])).verdict).toBe("failed");
+      expect(last().pathDeltas[0].compiledOnly.paths).toEqual(["roots.jsonl"]);
+      const { stdout: _, ...clean } = cut[1].view;
+      for (const second of [
+        { ...cut[1], view: { ...clean, stdout: "", spool: 1 } }, { ...cut[1], view: { ...clean, stdout: "", rows: [] } },
+        { ...cut[1], view: { ...clean, stdout: "", stderr: "error" } }, { ...cut[1], view: { ...clean, stdout: output("wrong") } },
+        { ...cut[1], beforeAgentOmission: undefined, metric: gemini ? {} : { ...cut[1].metric, sessionStartOmission: "policy" } },
+        ...(gemini ? [] : [{ captureDrops: 1 }, { abandonedChildren: 1 }, { rssMB: R2_RSS_CEILING_MB }]
+          .map(dirty => ({ ...cut[1], metric: { ...cut[1].metric, ...dirty } }))),
+      ]) for (const reference of [[jit], [empty("jit"), empty("jit")]])
+        expect((await run([cut[0], second], reference)).verdict).toBe("failed");
+      // Two completed calls whose output differs are compared, whether or not a repeat was needed.
+      const changed = { ...jit, view: { ...jit.view, stdout: output(coverage) } };
+      expect((await run([full("compiled")], [changed])).verdict).toBe("failed");
+      expect((await run([empty("compiled"), full("compiled")], [empty("jit"), changed])).verdict).toBe("failed");
     } finally { logs.mockRestore(); }
   });
 
@@ -671,10 +729,10 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
           expect(JSON.parse(logs.mock.calls.at(-1)![0]).uncached)
             .toEqual([`${arm} call skipped its project cache and its repeat changed paths; see the session-start-replacement event for arm ${arm}`]);
         }
-        // A repeat that still skips its cache never leaves a host uncompared, whatever it printed.
+        // #1268: a call that lost some or all of its brief is an omission, even if it also skipped its cache.
         for (const form of ["empty", "partial"] as const) {
           const omitted = call("jit", form), omittedSkip = { ...omitted, metric: { ...omitted.metric, projectCacheSkip: "deadline" } };
-          expect(await compareManagedHost(name, good("compiled"), omitted, async () => omittedSkip, [])).toBe("failed");
+          expect(await compareManagedHost(name, good("compiled"), omitted, async () => omittedSkip, [])).toBe("not-compared");
           expect(await compareManagedHost(name, good("compiled"), omittedSkip, async () => omitted, [])).toBe("not-compared");
         }
       }

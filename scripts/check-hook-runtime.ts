@@ -776,11 +776,11 @@ function completeHost(row: ManagedCall, arm: SessionArm, gemini: boolean, expect
     !cacheProblem(row, arm, gemini) && row.view.stdout === expected;
 }
 
-// #1209, Path check for part 2: a JIT deadline can precede project cache
-// publication or root observation. A completed reference gets no exception.
-const compiledOnlyAfterJitDeadlines = new Set(["hook-project", "hook-project/<hex64>.json", "roots.jsonl"]);
+// #1209, #1268: a deadline can precede project cache publication or root observation,
+// so a cut arm may lack these paths. A completed call gets no exception.
+const absentAfterDeadline = new Set(["hook-project", "hook-project/<hex64>.json", "roots.jsonl"]);
 
-function deadlinePaths(candidate: ManagedCall, reference: ManagedCall) {
+function deadlinePaths(candidate: ManagedCall, reference: ManagedCall, cut: Record<SessionArm, boolean>) {
   const compiled = hostComparisonView(candidate, reference).paths;
   const jit = hostComparisonView(reference, candidate).paths;
   // Multiple files can share a masked name. The diagnostic delta alone loses multiplicity.
@@ -795,7 +795,8 @@ function deadlinePaths(candidate: ManagedCall, reference: ManagedCall) {
   const delta = fixturePathDelta(jit, compiled);
   for (const [path, count] of counts) {
     if (count.compiled === count.jit) continue;
-    if (count.compiled === 1 && count.jit === 0 && compiledOnlyAfterJitDeadlines.has(path)) continue;
+    const lacking = count.compiled === 0 ? "compiled" : "jit";
+    if (count.compiled + count.jit === 1 && cut[lacking] && absentAfterDeadline.has(path)) continue;
     // Report the first mismatch. Shared names need the same redaction as one-sided names.
     const visible = count.compiled && count.jit ? fixturePathDelta([], [path]).compiledOnly.paths
       : count.compiled ? delta.compiledOnly.paths : delta.jitOnly.paths;
@@ -805,8 +806,8 @@ function deadlinePaths(candidate: ManagedCall, reference: ManagedCall) {
   return { valid: true, delta };
 }
 
-// Only a clean, complete candidate can stand on its own when both reference
-// observations were explicitly omitted. Never use this rule for seeded calls.
+// An arm that the deadline cut on its first call and on its repeat has no output to compare.
+// The host is then not compared, but every other observation must still hold. Never use this rule for seeded calls.
 export async function compareManagedHost(name: string, compiled: ManagedCall, jit: ManagedCall,
   repeat: (arm: SessionArm) => Promise<ManagedCall>, notices = warnings) {
   const gemini = name === "gemini", event = gemini ? "BeforeAgent" : "SessionStart";
@@ -815,24 +816,26 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
   const reference = await replace("jit", jit, () => repeat("jit"));
   const expected = expectedHostStdout(name);
   const valid = completeHost(candidate, "compiled", gemini, expected);
-  if (valid) {
-    warnSlowCall("compiled host " + name, candidate.wallMs, notices);
-    // A JIT call that only skipped its cache printed a whole brief. It never excuses the comparison,
-    // and neither does a repeat that omitted its brief and still records a skip.
-    const omitted = (row: ManagedCall) => ["empty", "partial"].includes(deadlineOnly(row, "jit", gemini) ?? "");
-    if (omitted(jit) && omitted(reference) && !cacheSkipOf(reference)) {
-      const checks = [deadlinePaths(candidate, jit), deadlinePaths(candidate, reference)];
-      const pathDeltas = checks.map(check => check.delta);
-      if (!checks.every(check => check.valid)) {
-        difference({ name, event, pathDeltas }, "unresolved", "host-mismatch", false);
-        return "failed";
-      }
-      notices.push(name + " " + event + " not compared: both JIT calls recorded deadline omissions");
-      difference({ name, event, compared: false, pathDeltas }, "not-compared", "jit-deadline-twice", true);
-      return "not-compared";
+  const validReference = completeHost(reference, "jit", gemini, expected);
+  // A call that only skipped its cache printed a whole brief, so it never excuses the comparison.
+  const omitted = (row: ManagedCall, arm: SessionArm) => ["empty", "partial"].includes(deadlineOnly(row, arm, gemini) ?? "");
+  const cut = { compiled: omitted(compiled, "compiled") && omitted(candidate, "compiled"), jit: omitted(jit, "jit") && omitted(reference, "jit") };
+  if (valid || cut.compiled) warnSlowCall("compiled host " + name, candidate.wallMs, notices);
+  if ((cut.compiled || cut.jit) && (cut.compiled || valid) && (cut.jit || validReference)) {
+    const checks = (cut.compiled ? [compiled, candidate] : [candidate]).flatMap(left =>
+      (cut.jit ? [jit, reference] : [reference]).map(right => deadlinePaths(left, right, cut)));
+    const pathDeltas = checks.map(check => check.delta);
+    if (!checks.every(check => check.valid)) {
+      difference({ name, event, pathDeltas }, "unresolved", "host-mismatch", false);
+      return "failed";
     }
-    if (completeHost(reference, "jit", gemini, expected) && sameHostView(candidate, reference)) return "compared";
+    const [which, reason] = cut.compiled && cut.jit ? ["all compiled and JIT calls", "both-deadline-twice"]
+      : cut.compiled ? ["both compiled calls", "compiled-deadline-twice"] : ["both JIT calls", "jit-deadline-twice"];
+    notices.push(`${name} ${event} not compared: ${which} recorded deadline omissions`);
+    difference({ name, event, compared: false, pathDeltas }, "not-compared", reason!, true);
+    return "not-compared";
   }
+  if (valid && validReference && sameHostView(candidate, reference)) return "compared";
   const rssMB = candidate.metric.rssMB;
   const overLimit = !gemini && repeated.has(candidate) && typeof rssMB === "number" && rssMB >= R2_RSS_CEILING_MB;
   const reason = candidate.view.stdout !== expected
