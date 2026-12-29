@@ -16,7 +16,7 @@ import { briefHeader } from "../src/brief-result.ts";
 import { RECORD_INSTRUCTION } from "../src/hook-record.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
-import { hostCallDiagnostics, qualificationLog, seededDifference, seededSessionStart, sessionStartCell, verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
+import { SEEDED_REPEATS, hostCallDiagnostics, qualificationLog, seededDifference, seededSessionStart, sessionStartCell, verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
 import { cacheSkipDiagnostic, comparableRow, omissionDiagnostic, runArm, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 const homes: string[] = [];
@@ -908,7 +908,7 @@ for (const arm of ["compiled", "jit"] as const) {
       expect(compare(again)).toBeDefined();
       expect(compare(again, skipped(other))).toBeDefined();
       expect(cacheProblems(logs)).toEqual(["compiled", "jit"].map(side => `${side} call records projectCacheSkip ` + (side === arm
-        ? `after its one repeat; see the session-start-replacement event for arm ${arm}` : "and did not qualify for a repeat")));
+        ? `even after a repeat; see the session-start-replacement event for arm ${arm}` : "and did not qualify for a repeat")));
     } finally { logs.mockRestore(); }
   });
 
@@ -953,7 +953,7 @@ for (const arm of ["compiled", "jit"] as const) {
   });
 }
 
-test("#1146 each seeded comparison has one independent SessionStart replacement per arm", async () => {
+test("#1146 each seeded comparison has its own SessionStart replacements per arm", async () => {
   const takes: string[] = [];
   for (const run of [0, 1, 2]) {
     const original = (arm: "compiled" | "jit") => ({ ...sessionCall(arm, true), run });
@@ -969,3 +969,65 @@ test("#1146 each seeded comparison has one independent SessionStart replacement 
     async arm => ({ ...sessionCall(arm, false), masked: { stdout, stderr: "" }, stdoutBytes: stdout.length }));
   expect(seededDifference("SessionStart", 0, reference, candidate)).toBeDefined();
 });
+
+for (const arm of ["compiled", "jit"] as const) {
+  const cached = [...sessionCache, "roots.jsonl"], other = arm === "jit" ? "compiled" : "jit";
+  const good: CallResult = { ...sessionCall(arm, false), home: cached }, empty = sessionCall(arm, true);
+  const skip: CallResult = { ...good, home: ["hook-project", "roots.jsonl"], projectCacheSkip: "deadline" };
+  const output = (stdout: string) => ({ ...good, masked: { stdout, stderr: "" }, stdoutBytes: stdout.length });
+  const partial = output(sessionOutput(partialHeader("work")));
+  // Take the listed repeats in order. An unlisted repeat fails the test.
+  const settle = async (first: CallResult, repeats: CallResult[]) => {
+    const left = [...repeats], whole: CallResult = { ...sessionCall(other, false), home: cached };
+    const [candidate, reference] = await seededSessionStart(0, arm === "compiled" ? first : whole, arm === "jit" ? first : whole, async taken => {
+      expect(taken).toBe(arm);
+      const next = left.shift();
+      if (!next) throw Error("unexpected SessionStart retake");
+      return next;
+    });
+    expect(left).toEqual([]);
+    return { kept: arm === "compiled" ? candidate : reference, error: seededDifference("SessionStart", 0, reference, candidate) };
+  };
+
+  test("#1146 a seeded SessionStart is repeated up to the limit for " + arm, async () => {
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      expect(SEEDED_REPEATS).toBe(3);
+      expect(await settle(empty, [partial, skip, good])).toEqual({ kept: good, error: undefined });
+      const events = logs.mock.calls.map(([line]) => JSON.parse(line)).filter(row => row.kind === "session-start-replacement");
+      expect(events.map(row => [row.form, row.counts[arm], row.limit])).toEqual([["empty", 1, 3], ["partial", 2, 3], ["cache-skip", 3, 3]]);
+      for (const last of [empty, partial, skip]) expect((await settle(empty, [empty, empty, last])).error).toBeDefined();
+      // The last call is compared strictly.
+      expect((await settle(empty, [empty, output(sessionOutput("p3-work-marker changed"))])).error).toBeDefined();
+    } finally { logs.mockRestore(); }
+  });
+
+  test("#1146 a repeat without a clean recorded deadline ends the repeats and fails for " + arm, async () => {
+    for (const patch of [{ sessionStartOmission: undefined }, { sessionStartOmission: "error" as const }, { exit: 1 }, { signal: "SIGTERM" },
+      { rows: [] }, { rows: [sessionSeed, sessionSeed] }, { metric: '[["captureDrops",1]]' }, { masked: { stdout: "", stderr: "error" } }]) {
+      const bad = { ...empty, ...patch }, { kept, error } = await settle(empty, [bad]);
+      expect(kept).toBe(bad);
+      expect(error).toBeDefined();
+    }
+  });
+
+  test("#1232 a project cache skip is compared with the last repeat for " + arm, async () => {
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      // An omitted repeat differs from the skip, but it is not the last one.
+      expect(await settle(skip, [empty, good])).toEqual({ kept: good, error: undefined });
+      const changed = output(sessionOutput("p3-work-marker changed"));
+      const late = await settle(skip, [empty, changed]);
+      expect(late.kept).toBe(skip);
+      expect(late.error).toBeDefined();
+      expect(cacheProblems(logs)).toEqual([`${arm} call skipped its project cache and its repeat changed stdout; see the session-start-replacement event for arm ${arm}`]);
+      // A later skip can disagree with the last repeat even when the first one agrees.
+      const middle = { ...skip, masked: changed.masked, stdoutBytes: changed.stdoutBytes };
+      expect((await settle(skip, [middle, good])).kept).toBe(middle);
+      // At the limit, a skip followed only by omissions stands and fails.
+      const spent = await settle(skip, [empty, empty, empty]);
+      expect(spent.kept).toBe(skip);
+      expect(spent.error).toBeDefined();
+    } finally { logs.mockRestore(); }
+  });
+}
