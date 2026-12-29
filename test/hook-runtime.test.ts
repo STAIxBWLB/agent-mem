@@ -650,6 +650,12 @@ for (const name of ["codex", "gemini", "kimi", "qwen"]) {
         expect(last()).toMatchObject({ side: "jit", excepted: false });
         expect(last().reason).toContain("the JIT call failed its own checks");
       }
+      // A cut arm's cache skip is accounted for, so the log does not name it as the cause of another arm's failure.
+      const failed = (arm: "compiled" | "jit") => ({ ...full(arm), view: { ...full(arm).view, exit: 1 } });
+      expect((await run([cut[0], skip(empty("compiled"))], [failed("jit")])).verdict).toBe("failed");
+      expect(last().uncached).toBeUndefined();
+      expect((await run([failed("compiled")], [empty("jit"), skip(empty("jit"))])).verdict).toBe("failed");
+      expect(last().uncached).toBeUndefined();
       expect((await run(cut, [at(jit, ...everyPath, "unexpected")])).verdict).toBe("failed");
       // Both first calls and both repeats agree. Only the pairs across them show the extra path.
       const extra = "projects/<hex16>";

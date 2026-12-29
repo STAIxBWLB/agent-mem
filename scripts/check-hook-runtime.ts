@@ -842,7 +842,8 @@ export async function compareManagedHost(name: string, compiled: ManagedCall, ji
   const reason = cut.compiled ? "The deadline cut both compiled calls and the JIT call failed its own checks. See the host event for arm jit."
     : candidate.view.stdout !== expected ? "Compiled output differs from the pinned fixture output. For intentional changes, update expectedHostStdout in scripts/check-hook-runtime.ts."
     : overLimit ? `Compiled repeat failed the R2 memory check. RSS must be below ${R2_RSS_CEILING_MB} MB.` : "host-mismatch";
-  const uncached = [cacheProblem(candidate, "compiled", gemini), cacheProblem(reference, "jit", gemini)].filter(Boolean);
+  // The deadline already accounts for a cut arm's cache, so it is not the cause here.
+  const uncached = [!cut.compiled && cacheProblem(candidate, "compiled", gemini), !cut.jit && cacheProblem(reference, "jit", gemini)].filter(Boolean);
   difference({ name, event, ...(uncached.length && { uncached }), ...(overLimit && { rssMB }), ...hostComparisonDiagnostics(candidate, reference) },
     cut.compiled ? "jit" : valid ? "unresolved" : "compiled", reason, false);
   return "failed";
