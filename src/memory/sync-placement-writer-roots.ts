@@ -28,9 +28,16 @@ const hash=(text:string)=>createHash("sha256").update(text).digest("hex");
 const hex=(value:unknown):value is string=>typeof value==="string"&&value.length===64&&/^[a-f0-9]+$/.test(value);
 const stamp=(s:BigIntStats)=>[s.dev,s.ino,s.mode,s.uid,s.nlink,s.size,s.mtimeNs,s.ctimeNs].map(String).join(":");
 function fail():never {throw new SyncPlacementWriterError("unavailable");}
-function protectedCall<T>(work:()=>T):T {try{return work();}catch(error){
-  if(error&&typeof error==="object"&&!types.isProxy(error)&&error instanceof SyncPlacementWriterError){const code=Object.getOwnPropertyDescriptor(error,"code");if(code&&"value"in code&&code.value==="bound")throw new SyncPlacementWriterError("bound");}
-  return fail();
+type FencePhase="start"|"before-write"|"after-write";
+/** #1269: where a locator write refused. Fixed names only, so a log shows the step without a path or a caught error's text. */
+export type SyncPlacementWriterRootsStep="home"|`mutation-${FencePhase}`|`current-${FencePhase}`|"input"|"measurement"|"measurement-match"|"journal"|"writer-match"|"plan"
+  |"existing-file"|"staged-file"|"write"|"home-after-write"|"readback";
+function protectedCall<T>(work:()=>T,step?:()=>SyncPlacementWriterRootsStep):T {try{return work();}catch(error){
+  let bound=false;
+  if(error&&typeof error==="object"&&!types.isProxy(error)&&error instanceof SyncPlacementWriterError){const code=Object.getOwnPropertyDescriptor(error,"code");bound=!!code&&"value"in code&&code.value==="bound";}
+  const refusal=new SyncPlacementWriterError(bound?"bound":"unavailable");
+  if(step)Object.defineProperty(refusal,"step",{value:step(),enumerable:true});
+  throw refusal;
 }}
 function directory(home:string):BigIntStats {
   const s=lstatSync(home,{bigint:true});
@@ -123,33 +130,37 @@ export function planSyncPlacementWriterRoots(input:SyncPlacementWriterRootsInput
 export interface SyncPlacementWriterRootsWriteOptions {mutation:MutationHandle;assertCurrent():void}
 /** Called only under activation's live fences. Initial bytes are immutable; renewal belongs to its own reviewed protocol. */
 export function writeSyncPlacementWriterRoots(homeInput:string,input:SyncPlacementWriterRootsInput,expectedWriters:readonly SyncPlacementWriterAttestation[],options:SyncPlacementWriterRootsWriteOptions):void {
+  let step:SyncPlacementWriterRootsStep="home";
   protectedCall(()=>{
-    const home=realPath(homeInput),before=directory(home);assertMutationHandle(options.mutation,home);options.assertCurrent();
-    const copied=copiedInput(input),roots=copied.roots;
-    const measured=measureSyncPlacementWriters(roots.map(root=>root.root));
-    if(canonicalJSON(measured.roots)!==canonicalJSON(roots.sort((a,b)=>a.root<b.root?-1:a.root>b.root?1:0)))fail();
-    const journal=readPlacementJournal(home,copied.epochHash),expected=memoryPolicySnapshot(expectedWriters);
+    const home=realPath(homeInput),before=directory(home);
+    const fence=(phase:FencePhase)=>{step=`mutation-${phase}`;assertMutationHandle(options.mutation,home);step=`current-${phase}`;options.assertCurrent();};
+    fence("start");
+    step="input";const copied=copiedInput(input),roots=copied.roots;
+    step="measurement";const measured=measureSyncPlacementWriters(roots.map(root=>root.root));
+    step="measurement-match";if(canonicalJSON(measured.roots)!==canonicalJSON(roots.sort((a,b)=>a.root<b.root?-1:a.root>b.root?1:0)))fail();
+    step="journal";const journal=readPlacementJournal(home,copied.epochHash);
+    step="writer-match";const expected=memoryPolicySnapshot(expectedWriters);
     if(!expected||!Array.isArray(expected))fail();idSet(expected);
     const sorted=(writers:readonly SyncPlacementWriterAttestation[])=>[...writers].sort((a,b)=>a.writerId.localeCompare(b.writerId));
     if(canonicalJSON(sorted(measured.writers))!==canonicalJSON(sorted(expected))||canonicalJSON(sorted(measured.writers))!==canonicalJSON(sorted(journal.activation.writers)))fail();
-    const value=planSyncPlacementWriterRoots({...copied,roots:measured.roots},{homeHash:journal.epoch.homeHash,epochHash:hashJSON(journal.epoch),activationHash:journal.activation.seal,writers:journal.activation.writers});
+    step="plan";const value=planSyncPlacementWriterRoots({...copied,roots:measured.roots},{homeHash:journal.epoch.homeHash,epochHash:hashJSON(journal.epoch),activationHash:journal.activation.seal,writers:journal.activation.writers});
     if(canonicalJSON(idSet(expected))!==canonicalJSON(idSet(journal.activation.writers)))fail();
-    assertMutationHandle(options.mutation,home);options.assertCurrent();
-    const file=join(home,SYNC_PLACEMENT_WRITER_ROOTS_FILE),text=canonicalJSON(value)+"\n";
+    fence("before-write");
+    step="existing-file";const file=join(home,SYNC_PLACEMENT_WRITER_ROOTS_FILE),text=canonicalJSON(value)+"\n";
     const existing=lstatSync(file,{throwIfNoEntry:false});if(existing){const read=readOwned(file);if(read.text!==text)fail();read.check();}
     // The shared writer reads a crash-left orphan before its own content check. Bound that read here,
     // after the final caller proof; only its exact deterministic staging name can be resumed.
-    const staging=lstatSync(`${file}.pending-${hash(text)}`,{bigint:true,throwIfNoEntry:false});
+    step="staged-file";const staging=lstatSync(`${file}.pending-${hash(text)}`,{bigint:true,throwIfNoEntry:false});
     if(staging){
       if(!staging.isFile()||staging.isSymbolicLink()||staging.uid!==BigInt(process.getuid?.()??-1)||(staging.mode&0o777n)!==0o600n||staging.size>BigInt(MAX_BYTES))fail();
       if(existing){const final=fileState(file);if(final.nlink!==2n||staging.nlink!==2n||stamp(staging)!==stamp(final))fail();}
       else if(staging.nlink!==1n)fail();
     }
-    writeImmutableActivationMetadata(file,text);
-    assertMutationHandle(options.mutation,home);options.assertCurrent();
-    const after=directory(home);if(after.dev!==before.dev||after.ino!==before.ino)fail();
-    const read=readOwned(file);if(read.text!==text)fail();read.check();
-  });
+    step="write";writeImmutableActivationMetadata(file,text);
+    fence("after-write");
+    step="home-after-write";const after=directory(home);if(after.dev!==before.dev||after.ino!==before.ino)fail();
+    step="readback";const read=readOwned(file);if(read.text!==text)fail();read.check();
+  },()=>step);
 }
 /** Returns only initial locator paths; the caller must independently remeasure their actual bytes at each attestation. */
 export function readInitialSyncPlacementWriterLocator(homeInput:string):InitialSyncPlacementWriterLocator {
