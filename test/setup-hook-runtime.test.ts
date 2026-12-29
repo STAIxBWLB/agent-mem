@@ -1027,9 +1027,9 @@ for (const arm of ["compiled", "jit"] as const) {
       expect(cacheProblems(logs)).toEqual([`${arm} call skipped its project cache and its repeat changed stdout; see the session-start-replacement event for arm ${arm}`]);
       // The log names the skipped call that the repeat disagrees with, not only the call it replaced.
       logs.mockClear();
-      await settle(empty, [skip, empty, good]);
+      await settle(empty, [skip, empty, changed]);
       expect(logs.mock.calls.map(([line]) => JSON.parse(line)).filter(row => row.kind === "session-start-replacement")
-        .map(row => [row.form, row.changedFrom, row.changed])).toEqual([["empty", undefined, undefined], ["cache-skip", 1, expect.arrayContaining(["stdout"])], ["empty", undefined, undefined]]);
+        .map(row => [row.form, row.changedFrom, row.changed])).toEqual([["empty", undefined, undefined], ["cache-skip", 1, expect.arrayContaining(["stdout"])], ["empty", 1, ["stdout"]]]);
       // A skip that also lost its brief is an omission. Its output and files are not compared.
       for (const cut of [empty, partial]) {
         const both = { ...cut, home: ["extra", "roots.jsonl"], projectCacheSkip: "deadline" as const };
