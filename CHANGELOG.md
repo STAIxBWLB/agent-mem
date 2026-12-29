@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- A refused placement writer locator write now carries a fixed `step` name on its error, without a path or the caught error's text. The message and code are unchanged. Refs #1269.
+
 ## 0.71.1
 
 ### Fixed

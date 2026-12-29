@@ -1,6 +1,8 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as immutableActivation from "../src/memory/public-prune-activation.ts";
+import * as journalStorage from "../src/memory/sync-placement-journal-storage.ts";
+import * as writerMeasurement from "../src/memory/sync-placement-writers.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,7 +18,7 @@ import { captureSyncPlacementContext } from "../src/memory/sync-placement-captur
 import { ensurePlacementFence } from "../src/memory/sync-placement-journal-storage.ts";
 import { PLACEMENT_FORMAT, PLACEMENT_SHARDS_SCHEMA } from "../src/memory/sync-placement-format.ts";
 import { measureSyncPlacementWriters, SyncPlacementWriterError } from "../src/memory/sync-placement-writers.ts";
-import { readSyncPlacementWriterRoots, writeSyncPlacementWriterRoots, planSyncPlacementWriterRoots, SYNC_PLACEMENT_WRITER_ROOTS_FILE } from "../src/memory/sync-placement-writer-roots.ts";
+import { readSyncPlacementWriterRoots, writeSyncPlacementWriterRoots, planSyncPlacementWriterRoots, SYNC_PLACEMENT_WRITER_ROOTS_FILE, type SyncPlacementWriterRootsStep } from "../src/memory/sync-placement-writer-roots.ts";
 import { inspectionFilesystemSnapshot, inspectionNote } from "./fakes/sync-placement-inspection.ts";
 
 const cleanup:(()=>void)[]=[];
@@ -35,9 +37,9 @@ async function fixture(){
   const port:PlacementJournalPort={attest:()=>({writers:measureSyncPlacementWriters([install]).writers,legacySyncQuiesced:true}),authorize:()=>true};
   const preview=planPlacementJournal(home,port),prepared=preparePlacementJournal(home,preview,port);
   const input={epochHash:prepared.epochHash,homeHash:preview.epoch.homeHash,activationHash:preview.plan.seal,roots:measured.roots};
-  const write=(change:Partial<typeof input>={},writers=measured.writers)=>{
+  const write=(change:Partial<typeof input>={},writers=measured.writers,options:{ready?(release:()=>void):void;current?(release:()=>void):void}={})=>{
     const proof=captureSyncPlacementContext(home,port),mutation=acquireMutation(home, home);if(!mutation)throw Error("isolated writer-root mutation unavailable");
-    try{writeSyncPlacementWriterRoots(home,{...input,...change},writers,{mutation,assertCurrent:proof.assertCurrent});}finally{mutation();}
+    try{options.ready?.(mutation);writeSyncPlacementWriterRoots(home,{...input,...change},writers,{mutation,assertCurrent:()=>options.current?options.current(mutation):proof.assertCurrent()});}finally{mutation();}
   };
   const activate=()=>{
     const shards=JSON.parse(readFileSync(join(home,"shards.json"),"utf8")),profile=preview.plan.targetProfile;
@@ -128,6 +130,47 @@ test("oversized and unsafe deterministic orphans refuse before the shared writer
     expect(()=>f.write()).toThrow(SyncPlacementWriterError);expect(invoked).toBe(0);expect(fs.statSync(elsewhere).nlink).toBe(2);
   }finally{fault.mockRestore();}
   expect(fs.existsSync(f.file)).toBe(false);
+},20_000);
+
+test("a refused locator write names its failed step in the error output, never a path or a caught message",async()=>{
+  const f=await fixture(),canary="PRIVATE_ERROR_CANARY "+f.root,thrown=()=>{throw Error(canary);};
+  const refusedAt=(step:SyncPlacementWriterRootsStep,work:()=>void)=>{
+    let failure:unknown;try{work();}catch(error){failure=error;}
+    expect(failure).toBeInstanceOf(SyncPlacementWriterError);const error=failure as SyncPlacementWriterError;
+    expect(Object.getOwnPropertyDescriptor(error,"step")?.value).toBe(step);expect(error.code).toBe("unavailable");
+    expect(error.message).toBe(new SyncPlacementWriterError("unavailable").message);expect(error.cause).toBeUndefined();
+    // Bun prints these fields for an uncaught error in an async test, which every caller of this fixture is; a sync test drops them.
+    const printed=Bun.inspect(error);expect(printed).toContain(`step: "${step}"`);expect(printed).not.toContain("PRIVATE_ERROR_CANARY");expect(printed).not.toContain(f.root);
+  };
+  const atCall=(call:number,effect:(release:()=>void)=>void)=>{let calls=0;return(release:()=>void)=>{if(++calls===call)effect(release);};};
+  const currentFailsAt=(call:number)=>atCall(call,thrown),releasedAt=(call:number)=>atCall(call,release=>release());
+  const text=canonicalJSON(planSyncPlacementWriterRoots(f.input,{homeHash:f.input.homeHash,epochHash:f.input.epochHash,activationHash:f.input.activationHash,writers:f.measured.writers}))+"\n";
+  const pending=f.file+".pending-"+createHash("sha256").update(text).digest("hex");
+
+  refusedAt("home",()=>f.write({},undefined,{ready:()=>chmodSync(f.home,0o755)}));chmodSync(f.home,0o700);
+  refusedAt("mutation-start",()=>f.write({},undefined,{ready:release=>release()}));
+  refusedAt("current-start",()=>f.write({},undefined,{current:currentFailsAt(1)}));
+  refusedAt("input",()=>f.write({homeHash:"not a hash"}));
+  refusedAt("measurement-match",()=>f.write({roots:f.measured.roots.map(root=>({...root,pin:"f".repeat(64)}))}));
+  refusedAt("writer-match",()=>f.write({},[{...f.measured.writers[0]!,writerId:"4".repeat(64)}]));
+  refusedAt("plan",()=>f.write({activationHash:"3".repeat(64)}));
+  refusedAt("mutation-before-write",()=>f.write({},undefined,{current:releasedAt(1)}));
+  refusedAt("current-before-write",()=>f.write({},undefined,{current:currentFailsAt(2)}));
+  // Installed after the capture proof, so only the writer's own call meets the fault.
+  const faulted=(step:SyncPlacementWriterRootsStep,install:()=>{mock:{calls:unknown[]};mockRestore():void})=>{
+    let fault:ReturnType<typeof install>|undefined;
+    try{refusedAt(step,()=>f.write({},undefined,{ready:()=>{fault=install();},current:()=>{}}));expect(fault!.mock.calls).toHaveLength(1);}finally{fault?.mockRestore();}
+  };
+  faulted("measurement",()=>spyOn(writerMeasurement,"measureSyncPlacementWriters").mockImplementation(thrown));
+  faulted("journal",()=>spyOn(journalStorage,"readPlacementJournal").mockImplementation(thrown));
+  faulted("write",()=>spyOn(immutableActivation,"writeImmutableActivationMetadata").mockImplementation(thrown));
+  faulted("home-after-write",()=>spyOn(immutableActivation,"writeImmutableActivationMetadata").mockImplementation(()=>chmodSync(f.home,0o755)));chmodSync(f.home,0o700);
+  faulted("readback",()=>spyOn(immutableActivation,"writeImmutableActivationMetadata").mockImplementation(()=>{}));
+  writeFileSync(pending,"",{mode:0o600});chmodSync(pending,0o644);refusedAt("staged-file",()=>f.write());unlinkSync(pending);
+  writeFileSync(f.file,"{}",{mode:0o600});refusedAt("existing-file",()=>f.write());unlinkSync(f.file);
+  refusedAt("mutation-after-write",()=>f.write({},undefined,{current:releasedAt(2)}));
+  refusedAt("current-after-write",()=>f.write({},undefined,{current:currentFailsAt(3)}));
+  f.write();expect(readFileSync(f.file,"utf8")).toBe(text);
 },20_000);
 
 test("empty and partial private one-link staging prefixes resume only the immutable expected locator",async()=>{
