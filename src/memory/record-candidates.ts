@@ -48,10 +48,22 @@ export interface RecordCandidateCounts {
 export interface RecordCandidateResult { proposals: RecordProposal[]; counts: RecordCandidateCounts }
 
 const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+/** The left group of a `symptom/cause -> fix/retry-when` text. */
+const symptomOf = (text: string): string => { const split = text.indexOf(" -> "); return split < 0 ? text : text.slice(0, split).trim(); };
+/** #1197: a fail is one lesson per anchors and recorded symptom, so two different failures on one path stay two candidates. */
+// ponytail: the symptom text stands in for a failure class, which no capture row carries, so a reworded repeat stays
+// separate. A screened class (with task, revision and verifier) from the host is the upgrade path.
+const failKey = (anchors: readonly string[], symptom: string): string => digest({ schema: "agent-mem.record-group/v2", kind: "fail", anchors,
+  symptom: symptom.replace(/^\?\s*/, "").replace(/\s+/g, " ").trim() });
 /** Kind plus anchors, or kind plus text when the Record carries none, so the same lesson is not queued twice. */
-const groupKey = (record: ParsedRecord): string => digest(record.anchors.length
+const groupKey = (record: ParsedRecord): string => record.kind === "fail" ? failKey(record.anchors, symptomOf(record.text)) : digest(record.anchors.length
   ? { schema: "agent-mem.record-group/v1", kind: record.kind, anchors: record.anchors }
   : { schema: "agent-mem.record-group/v1", kind: record.kind, text: record.text });
+/** The group a stored candidate answers for. A fail queued before #1197 holds a v1 key, so its key is derived from what it quotes. */
+export function recordGroupKey(input: CandidateInput): string | undefined {
+  if (input.kind === "fail") return input.record && failKey(input.record.anchors, input.symptom);
+  return input.kind === "memory" ? input.record?.key : undefined;
+}
 
 /** One row is one canonical line: a re-parse that drops anything or rewrites the line is not a whole Record. */
 function parses(row: CaptureRow): ParsedRecord | undefined {
@@ -60,6 +72,15 @@ function parses(row: CaptureRow): ParsedRecord | undefined {
   const turn = parseRecordLines(row.excerpt), record = turn.records[0];
   if (!record || turn.records.length !== 1 || Object.keys(turn.drops).length || record.line !== row.excerpt) return undefined;
   return record.anchors.length <= ANCHOR_LIMIT && record.anchors.every(anchor => anchor.length <= ANCHOR_MAX) ? record : undefined;
+}
+
+const sourceOf = (record: ParsedRecord): RecordCandidateSource => ({ event: "Record", paths: [...record.anchors], excerpt: record.line });
+/** The fail rows of one window with the content the policy screens, so a withheld one never enters a group. */
+export function failRecordSources(window: RecordCandidateWindow, project: string): { row: CaptureRow; source: RecordCandidateSource }[] {
+  return window.rows.flatMap(row => {
+    const record = row.project === project ? parses(row) : undefined;
+    return record?.kind === "fail" ? [{ row, source: sourceOf(record) }] : [];
+  });
 }
 
 /** A Record anchor is a repository path, optionally with one `#symbol`; the curated store keeps them as two node kinds. */
@@ -87,7 +108,7 @@ function propose(project: string, key: string, record: ParsedRecord, sources: Re
     // The approach and the cause have no source in a Record, so those two are the reviewer's, and `amem review walk`
     // opens them in the labelled template the person edits.
     const split = record.text.indexOf(" -> ");
-    return { kind: "fail", project, approach: "", symptom: split < 0 ? record.text : record.text.slice(0, split).trim(), cause: "",
+    return { kind: "fail", project, approach: "", symptom: symptomOf(record.text), cause: "",
       retryWhen: split < 0 ? "" : record.text.slice(split + 4).trim(), evidenceRefs: record.anchors.slice(0, EVIDENCE_LIMIT),
       ...(about.length ? { about } : {}), record: binding };
   }
@@ -98,8 +119,9 @@ function propose(project: string, key: string, record: ParsedRecord, sources: Re
 /**
  * Deterministic proposals over one already-read window; no store, capture read, model or network work. Grouping uses the
  * window's newest-first order, so the candidate quotes the most recent text of its group and cites the rows behind it.
+ * A `withheld` row is found but neither grouped nor cited; the caller counts it as refused.
  */
-export function recordCandidates(window: RecordCandidateWindow, project: string, index: RecordQueueIndex): RecordCandidateResult {
+export function recordCandidates(window: RecordCandidateWindow, project: string, index: RecordQueueIndex, withheld?: ReadonlySet<CaptureRow>): RecordCandidateResult {
   if (typeof project !== "string" || !project.trim()) throw new Error("record candidates need a project key");
   const counts: RecordCandidateCounts = { found: 0, grouped: 0, alreadyQueued: 0, alreadyReviewed: 0, excluded: 0, truncated: window.partial === true };
   const groups = new Map<string, { record: ParsedRecord; sources: RecordSource[] }>();
@@ -107,11 +129,13 @@ export function recordCandidates(window: RecordCandidateWindow, project: string,
     const record = row.project === project ? parses(row) : undefined;
     if (!record) { counts.excluded++; continue; }
     counts.found++;
+    if (withheld?.has(row)) continue;
     const key = groupKey(record), source: RecordSource = { session: row.session!, at: row.at, textHash: recordTextHash(record.line) };
     const group = groups.get(key);
     if (group === undefined) { groups.set(key, { record, sources: [source] }); continue; }
     // One turn may emit two Records, so a source is distinguished by its text as well as its session and time.
-    if (group.sources.length < RECORD_SOURCE_LIMIT && !group.sources.some(cited => cited.session === source.session && cited.at === source.at && cited.textHash === source.textHash)) group.sources.push(source);
+    // #1197: a fail source is one attempt, and the same message copied under another session hash is not another one.
+    if (group.sources.length < RECORD_SOURCE_LIMIT && !group.sources.some(cited => (record.kind === "fail" || cited.session === source.session) && cited.at === source.at && cited.textHash === source.textHash)) group.sources.push(source);
   }
   const proposals: RecordProposal[] = [];
   for (const [key, group] of groups) {
@@ -119,7 +143,7 @@ export function recordCandidates(window: RecordCandidateWindow, project: string,
     if (index.queued.has(key)) { counts.alreadyQueued++; continue; }
     if (group.sources.length > 1) counts.grouped++;
     proposals.push({ input: propose(project, key, group.record, group.sources),
-      source: { event: "Record", paths: [...group.record.anchors], excerpt: group.record.line },
+      source: sourceOf(group.record),
       shadow: { kind: group.record.kind, text: group.record.text } });
   }
   return { proposals, counts };

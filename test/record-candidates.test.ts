@@ -1,11 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { CaptureStore, type CaptureRow } from "../src/memory/capture.ts";
-import { CandidateStore } from "../src/memory/candidates.ts";
+import { CandidateStore, candidateInputId } from "../src/memory/candidates.ts";
 import { proposeConsolidation, type ConsolidationOptions } from "../src/memory/consolidate.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { recordCandidates, recordCaptureLookup, recordSourceCheck, type RecordCandidateWindow } from "../src/memory/record-candidates.ts";
@@ -24,6 +25,8 @@ function row(id: number, excerpt: string, extra: Partial<CaptureRow> = {}): Capt
     paths: anchors === "-" ? [] : anchors.split(",").map(anchor => anchor.trim()), excerpt, session: session(id), ...extra };
 }
 const empty = { queued: new Set<string>(), reviewed: new Set<string>() };
+/** The v1 key as amem 0.71.1 and older stored it, spelled out so a change to the shipped schema fails here. */
+const oldGroupKey = (kind: string, anchors: string[]) => createHash("sha256").update(JSON.stringify({ schema: "agent-mem.record-group/v1", kind, anchors })).digest("hex");
 const window = (rows: CaptureRow[], partial = false): RecordCandidateWindow => ({ rows, partial });
 
 test("one candidate per eligible Record; subagent, malformed and rewritten rows yield none", () => {
@@ -90,6 +93,86 @@ test("a fail Record fills the symptom and the retry condition it recorded, leavi
   const result = recordCandidates(window([row(1, "amem: fail | src/capture.ts | writer starved under load -> retry after the queue drains")]), "project", empty);
   expect(result.proposals[0]!.input).toMatchObject({ kind: "fail", approach: "", symptom: "writer starved under load", cause: "",
     retryWhen: "retry after the queue drains", evidenceRefs: ["src/capture.ts"], about: ["path:src/capture.ts"] });
+});
+
+test("#1197 fail attempts: a repeat adds a source, a redelivered or copied row does not", () => {
+  const line = "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync";
+  const sources = (rows: CaptureRow[]) => {
+    const result = recordCandidates(window(rows), "project", empty);
+    expect(result.proposals).toHaveLength(1);
+    return result.proposals[0]!.input.record!.sources;
+  };
+  // One fail Record still reaches review (#368 AC1).
+  expect(sources([row(1, line)])).toHaveLength(1);
+  // Another session, or a later time in the same session, is another attempt.
+  expect(sources([row(2, line), row(1, line)])).toHaveLength(2);
+  expect(sources([row(2, line, { session: session(1) }), row(1, line)])).toHaveLength(2);
+  // The same row again, or the same message copied under another session hash, is the same attempt.
+  expect(sources([row(2, line, { at: at(1), session: session(1) }), row(1, line)])).toHaveLength(1);
+  expect(sources([row(2, line, { at: at(1) }), row(1, line)])).toHaveLength(1);
+  // The retry condition, the unverified mark and spacing do not separate one symptom into two.
+  expect(sources([row(2, "amem: fail | src/sync.ts | ? checksum  mismatch -> retry with a new cursor"), row(1, line)])).toHaveLength(2);
+});
+
+test("#1197 different symptoms on the same anchors stay separate; other kinds keep grouping by anchors", () => {
+  const result = recordCandidates(window([
+    row(4, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync"),
+    row(3, "amem: fail | src/sync.ts | lease deadline exceeded -> retry when the queue is idle"),
+    row(2, "amem: finding | src/sync.ts | the cursor is per machine"),
+    row(1, "amem: finding | src/sync.ts | the cursor survives a restart"),
+  ]), "project", empty);
+  expect(result.proposals.map(proposal => proposal.input.kind === "fail" ? proposal.input.symptom : proposal.input.text))
+    .toEqual(["checksum mismatch", "lease deadline exceeded", "the cursor is per machine"]);
+  expect(result.proposals.map(proposal => proposal.input.record!.sources.length)).toEqual([1, 1, 2]);
+  expect(result.counts).toMatchObject({ found: 4, grouped: 1 });
+  // The stored key of every other kind is unchanged.
+  expect(result.proposals[2]!.input.record!.key).toBe(oldGroupKey("finding", ["src/sync.ts"]));
+});
+
+test("#1197 a withheld fail row is counted as refused and never cited or counted as an attempt", async () => {
+  const f = fixture();
+  f.stage(1, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync");
+  f.stage(2, "amem: fail | src/sync.ts | checksum mismatch -> ask person@example.com before a retry");
+  const policy = { async screen(value: unknown) { return !JSON.stringify(value).includes("person@example.com"); }, screenStandalone() { return true; }, declinesPersonal() { return false; } };
+  const report = await f.run({ policy: () => policy });
+  expect(report.records).toMatchObject({ found: 2, queued: 1, grouped: 0, refused: 1, excluded: 0 });
+  const [candidate] = f.candidates.list({ project: f.project });
+  expect(candidate!.input).toMatchObject({ kind: "fail", retryWhen: "retry after a full resync", record: { sources: [{ session: session(1), at: at(1) }] } });
+  expect(JSON.stringify(f.candidates.list({ project: f.project }))).not.toContain("person@example.com");
+});
+
+for (const state of ["pending", "rejected", "accepted"] as const) test(`#1197 fail candidate (${state}) stored under the old key is not proposed again, a different symptom is`, async () => {
+  const f = fixture();
+  f.stage(1, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync");
+  const current = recordCandidates(f.capture.readBriefRecords(), f.project, empty).proposals[0]!.input;
+  const old = { ...current, record: { ...current.record!, key: oldGroupKey("fail", ["src/sync.ts"]) } };
+  f.candidates.put(old, "public");
+  const id = candidateInputId(old);
+  if (state === "rejected") f.candidates.reject(id, { project: f.project, actor: "person", verdict: "public" });
+  if (state === "accepted") f.candidates.accept(id, f.acceptance);
+  const same = await f.run();
+  expect(same.records).toMatchObject({ found: 1, queued: 0, alreadyQueued: state === "pending" ? 1 : 0, alreadyReviewed: state === "pending" ? 0 : 1 });
+
+  f.stage(2, "amem: fail | src/sync.ts | lease deadline exceeded -> retry when the queue is idle");
+  const other = await f.run();
+  expect(other.records).toMatchObject({ found: 2, queued: 1 });
+  expect(f.candidates.get(other.candidates[0]!.id, f.project)!.input).toMatchObject({ symptom: "lease deadline exceeded" });
+  expect(f.candidates.get(id, f.project)).toMatchObject({ status: state, input: old });
+  expect((await f.run()).records).toMatchObject({ queued: 0 });
+});
+
+test("#1197 an old-key candidate that already cites another symptom does not block it, and both still accept", async () => {
+  const f = fixture();
+  f.stage(1, "amem: fail | src/sync.ts | lease deadline exceeded -> retry when the queue is idle");
+  f.stage(2, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync");
+  const [newest, other] = recordCandidates(f.capture.readBriefRecords(), f.project, empty).proposals.map(proposal => proposal.input);
+  // What 0.71.1 stored: one candidate quoting the newest symptom and citing the rows of both.
+  const old = { ...newest!, record: { ...newest!.record!, key: oldGroupKey("fail", ["src/sync.ts"]), sources: [...newest!.record!.sources, ...other!.record!.sources] } };
+  f.candidates.put(old, "public");
+  const report = await f.run();
+  expect(report.records).toMatchObject({ found: 2, queued: 1, alreadyQueued: 1, refused: 0 });
+  expect(f.candidates.get(report.candidates[0]!.id, f.project)!.input).toMatchObject({ symptom: "lease deadline exceeded", record: { sources: [{ session: session(1), at: at(1) }] } });
+  for (const id of [candidateInputId(old), report.candidates[0]!.id]) expect(f.candidates.accept(id, f.acceptance).alreadyAccepted).toBe(false);
 });
 
 test("a group key already queued or already decided is not proposed again, and a partial window is reported", () => {

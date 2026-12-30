@@ -8,6 +8,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - A refused placement writer locator write now carries a fixed `step` name on its error, without a path or the caught error's text. The message and code are unchanged. Refs #1269.
 
+### Changed
+
+- `amem consolidate` now groups `fail` Records by anchors and recorded symptom, so different failures on one path become separate candidates and a new failure is proposed after an earlier one was decided. A redelivered or copied row is not another attempt, and a row withheld by policy is no longer cited. Other kinds, stored candidates and formats are unchanged. After a downgrade, an older version can propose a decided `fail` again. Refs #1197.
+
 ## 0.71.1
 
 ### Fixed
