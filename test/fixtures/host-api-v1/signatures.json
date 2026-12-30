@@ -58,6 +58,13 @@
           ],
           "constructors": []
         },
+        "listRetained": {
+          "type": "(project: string) => Candidate[]",
+          "calls": [
+            "(project: string): Candidate[]"
+          ],
+          "constructors": []
+        },
         "path": {
           "type": "string",
           "calls": [],
