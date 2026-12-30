@@ -44,6 +44,9 @@ export class ConsolidationProposalError extends Error {
     this.name = "ConsolidationProposalError";
   }
 }
+/** #1273: every field is named, because a spread drops what a host row keeps on its prototype, and is read once. */
+const recordRow = ({ id, at, project, agent, event, tool, paths, status, excerpt, session, subagent }: CaptureRow): CaptureRow =>
+  ({ id, at, project, agent, event, tool, paths, status, excerpt, session, subagent });
 const modelAnswer = (row: View) => row.peer === "amem-model" || row.text.startsWith("Model answer:");
 /** On-demand candidate writes only. Every source is screened once under one policy and source revision. */
 export async function proposeConsolidation(store: MemoryStore, candidates: CandidateStore, options: ConsolidationOptions): Promise<ConsolidationReport> {
@@ -112,17 +115,18 @@ export async function proposeConsolidation(store: MemoryStore, candidates: Candi
     // second run over the same window writes nothing; the row and the built input are both screened before it is stored.
     if (options.records !== undefined) {
       check();
+      const read = options.records(), window: RecordCandidateWindow = { rows: read.rows.map(recordRow), partial: read.partial };
       const queued = new Set<string>(), reviewed = new Set<string>();
-      for (const known of candidates.listRetained(project)) {
+      if (window.rows.length) candidates.visitRetained(project, known => {
         const key = recordGroupKey(known.input);
         if (key !== undefined) (known.status === "pending" || known.status === "accepting" ? queued : reviewed).add(key);
-      }
+      });
       // #1197: a fail row counts as an attempt, so each one is screened before grouping, not only the line its group quotes.
-      // The rows are copied once, one object per row, so a host that rebuilds them on each read cannot separate a row from its verdict.
-      const read = options.records(), window: RecordCandidateWindow = { rows: read.rows.map(row => ({ ...row })), partial: read.partial }, withheld = new Set<CaptureRow>();
-      for (const { row, source } of failRecordSources(window, project)) { check(); if (!await policy.screen(source)) withheld.add(row); }
+      const fails = failRecordSources(window, project), withheld = new Set<string>();
+      for (const source of fails) { check(); if (!await policy.screen(source)) withheld.add(source.excerpt); }
       check();
-      const proposed = recordCandidates(window, project, { queued, reviewed }, withheld), counts: RecordConsolidationReport = { ...proposed.counts, queued: 0, refused: withheld.size };
+      const proposed = recordCandidates(window, project, { queued, reviewed }, withheld);
+      const counts: RecordConsolidationReport = { ...proposed.counts, queued: 0, refused: fails.filter(source => withheld.has(source.excerpt)).length };
       for (const proposal of proposed.proposals) {
         // A fail source already passed above; its verdict holds while check() does.
         check(); if (proposal.input.kind !== "fail" && !await policy.screen(proposal.source)) { counts.refused++; continue; }

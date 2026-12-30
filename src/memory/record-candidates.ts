@@ -75,11 +75,11 @@ function parses(row: CaptureRow): ParsedRecord | undefined {
 }
 
 const sourceOf = (record: ParsedRecord): RecordCandidateSource => ({ event: "Record", paths: [...record.anchors], excerpt: record.line });
-/** The fail rows of one window with the content the policy screens, so a withheld one never enters a group. */
-export function failRecordSources(window: RecordCandidateWindow, project: string): { row: CaptureRow; source: RecordCandidateSource }[] {
+/** What the policy screens for each fail row of one window. The `excerpt` of a denied one goes into `withheld` of `recordCandidates`. */
+export function failRecordSources(window: RecordCandidateWindow, project: string): RecordCandidateSource[] {
   return window.rows.flatMap(row => {
     const record = row.project === project ? parses(row) : undefined;
-    return record?.kind === "fail" ? [{ row, source: sourceOf(record) }] : [];
+    return record?.kind === "fail" ? [sourceOf(record)] : [];
   });
 }
 
@@ -119,9 +119,10 @@ function propose(project: string, key: string, record: ParsedRecord, sources: Re
 /**
  * Deterministic proposals over one already-read window; no store, capture read, model or network work. Grouping uses the
  * window's newest-first order, so the candidate quotes the most recent text of its group and cites the rows behind it.
- * A `withheld` row is found but neither grouped nor cited; the caller counts it as refused.
+ * `withheld` holds the lines the policy denied. A row quoting one is found but neither grouped nor cited, and the caller
+ * counts it as refused. The line is what was screened, so a window that is read again or reordered cannot free the row.
  */
-export function recordCandidates(window: RecordCandidateWindow, project: string, index: RecordQueueIndex, withheld?: ReadonlySet<CaptureRow>): RecordCandidateResult {
+export function recordCandidates(window: RecordCandidateWindow, project: string, index: RecordQueueIndex, withheld?: ReadonlySet<string>): RecordCandidateResult {
   if (typeof project !== "string" || !project.trim()) throw new Error("record candidates need a project key");
   const counts: RecordCandidateCounts = { found: 0, grouped: 0, alreadyQueued: 0, alreadyReviewed: 0, excluded: 0, truncated: window.partial === true };
   const groups = new Map<string, { record: ParsedRecord; sources: RecordSource[] }>();
@@ -129,7 +130,7 @@ export function recordCandidates(window: RecordCandidateWindow, project: string,
     const record = row.project === project ? parses(row) : undefined;
     if (!record) { counts.excluded++; continue; }
     counts.found++;
-    if (withheld?.has(row)) continue;
+    if (withheld?.has(record.line)) continue;
     const key = groupKey(record), source: RecordSource = { session: row.session!, at: row.at, textHash: recordTextHash(record.line) };
     const group = groups.get(key);
     if (group === undefined) { groups.set(key, { record, sources: [source] }); continue; }

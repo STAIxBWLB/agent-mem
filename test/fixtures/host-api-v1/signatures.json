@@ -58,13 +58,6 @@
           ],
           "constructors": []
         },
-        "listRetained": {
-          "type": "(project: string) => Candidate[]",
-          "calls": [
-            "(project: string): Candidate[]"
-          ],
-          "constructors": []
-        },
         "path": {
           "type": "string",
           "calls": [],
@@ -129,6 +122,13 @@
         "skippedUnknownKinds": {
           "type": "number",
           "calls": [],
+          "constructors": []
+        },
+        "visitRetained": {
+          "type": "(project: string, visit: (candidate: Candidate) => void) => void",
+          "calls": [
+            "(project: string, visit: (candidate: Candidate) => void): void"
+          ],
           "constructors": []
         }
       }
