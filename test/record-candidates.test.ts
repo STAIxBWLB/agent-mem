@@ -175,6 +175,47 @@ test("#1197 an old-key candidate that already cites another symptom does not blo
   for (const id of [candidateInputId(old), report.candidates[0]!.id]) expect(f.candidates.accept(id, f.acceptance).alreadyAccepted).toBe(false);
 });
 
+test("#1197 a decision under the old key holds when newer candidates of joined project keys fill the 500-row listing", async () => {
+  const f = fixture();
+  f.stage(1, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync");
+  const current = recordCandidates(f.capture.readBriefRecords(), f.project, empty).proposals[0]!.input;
+  const old = { ...current, record: { ...current.record!, key: oldGroupKey("fail", ["src/sync.ts"]) } }, id = candidateInputId(old);
+  let now = Date.now() - 3_600_000;
+  const joined = new CandidateStore({ memoryDir: f.root, now: () => now, reconcile: { canonical: f.project, aliases: ["alias"] } });
+  cleanup.push(() => joined.close());
+  joined.put(old, "public");
+  joined.reject(id, { project: f.project, actor: "person", verdict: "public" });
+  now += 1000;
+  for (let n = 0; n < 250; n++) for (const project of [f.project, "alias"]) joined.put({ kind: "memory", project, noteKind: "finding", text: `newer ${n}` }, "public");
+  // The listing no longer shows the decision, and the store still holds it.
+  expect(joined.list({ project: f.project, status: "all" }).some(candidate => candidate.id === id)).toBe(false);
+  expect(joined.get(id, f.project)).toMatchObject({ status: "rejected" });
+  const report = await proposeConsolidation(f.store, joined, { project: f.project, actor: "person", policy: () => createStandalonePolicy(), policyVersion: () => "fixed", records: () => f.capture.readBriefRecords() });
+  expect(report.records).toMatchObject({ found: 1, queued: 0, alreadyReviewed: 1 });
+});
+
+test("#1197 a host that rebuilds its rows on every read still has its withheld fail kept out", async () => {
+  const f = fixture();
+  f.stage(1, "amem: fail | src/sync.ts | checksum mismatch -> ask person@example.com before a retry");
+  f.stage(2, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync");
+  const read = f.capture.readBriefRecords(), denied = read.rows.find(value => value.excerpt.includes("person@example.com"))!;
+  const policy = { async screen(value: unknown) { return !JSON.stringify(value).includes("person@example.com"); }, screenStandalone() { return true; }, declinesPersonal() { return false; } };
+  // Fresh objects per read, and one denied object listed twice: both rows are refused.
+  const records = () => ({ partial: false, get rows() { return [...structuredClone([...read.rows]), denied, denied]; } });
+  const report = await f.run({ policy: () => policy, records });
+  expect(report.records).toMatchObject({ found: 4, queued: 1, grouped: 0, refused: 3 });
+  expect(f.candidates.list({ project: f.project })[0]!.input).toMatchObject({ record: { sources: [{ session: session(2), at: at(2) }] } });
+});
+
+test("#1197 each Record source is screened once", async () => {
+  const f = fixture(), screened: string[] = [];
+  f.stage(1, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync");
+  f.stage(2, "amem: finding | src/sync.ts | the cursor is per machine");
+  const policy = { async screen(value: unknown) { const source = value as { event?: string; excerpt?: string }; if (source.event === "Record") screened.push(source.excerpt!); return true; }, screenStandalone() { return true; }, declinesPersonal() { return false; } };
+  expect((await f.run({ policy: () => policy })).records).toMatchObject({ found: 2, queued: 2 });
+  expect(screened.sort()).toEqual(["amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync", "amem: finding | src/sync.ts | the cursor is per machine"]);
+});
+
 test("a group key already queued or already decided is not proposed again, and a partial window is reported", () => {
   const rows = [row(1, "amem: decision | src/writer.ts | bounded writer lease"), row(2, "amem: decision | src/other.ts | bounded reader lease")];
   const queued = recordCandidates(window(rows), "project", { queued: new Set([recordCandidates(window(rows), "project", empty).proposals[0]!.input.record!.key]), reviewed: new Set() });
