@@ -6,7 +6,8 @@ import type { MemoryStore, View } from "./store.ts";
 import { realPath } from "./platform.ts";
 import { validOrigin, type CandidateOrigin } from "./candidate-origin.ts";
 import { proposeModelConsolidations, type ModelConsolidationOptions, type ModelConsolidationReport } from "./consolidation-model.ts";
-import { recordCandidates, type RecordCandidateCounts, type RecordCandidateWindow } from "./record-candidates.ts";
+import type { CaptureRow } from "./capture.ts";
+import { failRecordSources, recordCandidates, recordGroupKey, type RecordCandidateCounts, type RecordCandidateWindow } from "./record-candidates.ts";
 
 export interface ConsolidationOptions {
   project: string; actor: "person" | "agent"; policy: () => StandalonePolicy; policyVersion: () => string;
@@ -112,13 +113,19 @@ export async function proposeConsolidation(store: MemoryStore, candidates: Candi
     if (options.records !== undefined) {
       check();
       const queued = new Set<string>(), reviewed = new Set<string>();
-      for (const known of candidates.list({ project, status: "all" })) {
-        const key = known.input.kind === "memory" || known.input.kind === "fail" ? known.input.record?.key : undefined;
+      for (const known of candidates.listRetained(project)) {
+        const key = recordGroupKey(known.input);
         if (key !== undefined) (known.status === "pending" || known.status === "accepting" ? queued : reviewed).add(key);
       }
-      const proposed = recordCandidates(options.records(), project, { queued, reviewed }), counts: RecordConsolidationReport = { ...proposed.counts, queued: 0, refused: 0 };
+      // #1197: a fail row counts as an attempt, so each one is screened before grouping, not only the line its group quotes.
+      // The rows are copied once, one object per row, so a host that rebuilds them on each read cannot separate a row from its verdict.
+      const read = options.records(), window: RecordCandidateWindow = { rows: read.rows.map(row => ({ ...row })), partial: read.partial }, withheld = new Set<CaptureRow>();
+      for (const { row, source } of failRecordSources(window, project)) { check(); if (!await policy.screen(source)) withheld.add(row); }
+      check();
+      const proposed = recordCandidates(window, project, { queued, reviewed }, withheld), counts: RecordConsolidationReport = { ...proposed.counts, queued: 0, refused: withheld.size };
       for (const proposal of proposed.proposals) {
-        check(); if (!await policy.screen(proposal.source)) { counts.refused++; continue; }
+        // A fail source already passed above; its verdict holds while check() does.
+        check(); if (proposal.input.kind !== "fail" && !await policy.screen(proposal.source)) { counts.refused++; continue; }
         check(); if (!await policy.screen(proposal.input)) { counts.refused++; continue; }
         check();
         // #323: the proposer's origin only. The Record's own capture sessions stay in its bound sources; none is promoted to origin.

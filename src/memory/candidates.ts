@@ -437,6 +437,16 @@ export class CandidateStore {
     if (!text(filter.project, 400) || filter.status !== undefined && !["pending", "accepting", "accepted", "rejected", "all"].includes(filter.status) || filter.kind !== undefined && !KINDS.includes(filter.kind)) throw new Error("invalid candidate filter");
     const limit = filter.limit ?? LIST_LIMIT;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_LIMIT) throw new Error("candidate limit must be 1..500");
+    return this.select(filter, limit);
+  }
+  /** #1197: every candidate retention keeps for the project and its aliases. `list` stops at 500 rows over all of them together, so an earlier decision can fall outside it. */
+  listRetained(project: string): Candidate[] {
+    assertNoPendingPurge(this.dir);
+    if (!text(project, 400)) throw new Error("invalid candidate filter");
+    return this.select({ project, status: "all" }, -1);
+  }
+  /** SQLite reads a negative limit as none; retention still bounds the rows per project key. */
+  private select(filter: CandidateFilter, limit: number): Candidate[] {
     this.prune();
     const where = ["project IN (SELECT value FROM json_each(?))"], bind: (string | number)[] = [this.scope(filter.project)];
     if (filter.status === undefined) where.push("status IN ('pending', 'accepting')"); else if (filter.status !== "all") { where.push("status = ?"); bind.push(filter.status); }
