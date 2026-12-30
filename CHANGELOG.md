@@ -10,7 +10,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
-- `amem consolidate` now groups `fail` Records by anchors and recorded symptom, so different failures on one path become separate candidates and a new failure is proposed after an earlier one was decided. A redelivered or copied row is not another attempt, and a row withheld by policy is no longer cited. Other kinds, stored candidates and formats are unchanged. After a downgrade, an older version can propose a decided `fail` again. Refs #1197.
+- `amem consolidate` now groups `fail` Records by anchors and recorded symptom, so different failures on one path become separate candidates and a new failure is proposed after an earlier one was decided. A redelivered or copied row is not another attempt, and a row withheld by policy is no longer cited. Other kinds keep their grouping, and stored candidates and formats are unchanged. For every Record kind, an earlier decision now also stops a repeat when more than 500 newer candidates are retained across joined project keys. After a downgrade, an older version can propose a decided `fail` again. Refs #1197, #1273.
 
 ## 0.71.1
 

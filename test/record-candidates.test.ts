@@ -9,7 +9,7 @@ import { CaptureStore, type CaptureRow } from "../src/memory/capture.ts";
 import { CandidateStore, candidateInputId } from "../src/memory/candidates.ts";
 import { proposeConsolidation, type ConsolidationOptions } from "../src/memory/consolidate.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
-import { recordCandidates, recordCaptureLookup, recordSourceCheck, type RecordCandidateWindow } from "../src/memory/record-candidates.ts";
+import { failRecordSources, recordCandidates, recordCaptureLookup, recordSourceCheck, type RecordCandidateWindow } from "../src/memory/record-candidates.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { readRecordKindShadowStatus, recordKindShadow } from "../src/memory/record-kind-shadow.ts";
 
@@ -175,23 +175,24 @@ test("#1197 an old-key candidate that already cites another symptom does not blo
   for (const id of [candidateInputId(old), report.candidates[0]!.id]) expect(f.candidates.accept(id, f.acceptance).alreadyAccepted).toBe(false);
 });
 
-test("#1197 a decision under the old key holds when newer candidates of joined project keys fill the 500-row listing", async () => {
+test("#1197 a decision under the old key, and one of another kind, holds when newer candidates of joined project keys fill the 500-row listing", async () => {
   const f = fixture();
   f.stage(1, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync");
-  const current = recordCandidates(f.capture.readBriefRecords(), f.project, empty).proposals[0]!.input;
-  const old = { ...current, record: { ...current.record!, key: oldGroupKey("fail", ["src/sync.ts"]) } }, id = candidateInputId(old);
+  f.stage(2, "amem: finding | src/sync.ts | the cursor is per machine");
+  const [finding, current] = recordCandidates(f.capture.readBriefRecords(), f.project, empty).proposals.map(proposal => proposal.input);
+  const old = { ...current!, record: { ...current!.record!, key: oldGroupKey("fail", ["src/sync.ts"]) } }, decided = [old, finding!].map(candidateInputId);
   let now = Date.now() - 3_600_000;
   const joined = new CandidateStore({ memoryDir: f.root, now: () => now, reconcile: { canonical: f.project, aliases: ["alias"] } });
   cleanup.push(() => joined.close());
-  joined.put(old, "public");
-  joined.reject(id, { project: f.project, actor: "person", verdict: "public" });
+  for (const input of [old, finding!]) joined.put(input, "public");
+  for (const id of decided) joined.reject(id, { project: f.project, actor: "person", verdict: "public" });
   now += 1000;
   for (let n = 0; n < 250; n++) for (const project of [f.project, "alias"]) joined.put({ kind: "memory", project, noteKind: "finding", text: `newer ${n}` }, "public");
-  // The listing no longer shows the decision, and the store still holds it.
-  expect(joined.list({ project: f.project, status: "all" }).some(candidate => candidate.id === id)).toBe(false);
-  expect(joined.get(id, f.project)).toMatchObject({ status: "rejected" });
+  // The listing no longer shows either decision, and the store still holds both.
+  expect(joined.list({ project: f.project, status: "all" }).some(candidate => decided.includes(candidate.id))).toBe(false);
+  for (const id of decided) expect(joined.get(id, f.project)).toMatchObject({ status: "rejected" });
   const report = await proposeConsolidation(f.store, joined, { project: f.project, actor: "person", policy: () => createStandalonePolicy(), policyVersion: () => "fixed", records: () => f.capture.readBriefRecords() });
-  expect(report.records).toMatchObject({ found: 1, queued: 0, alreadyReviewed: 1 });
+  expect(report.records).toMatchObject({ found: 2, queued: 0, alreadyReviewed: 2 });
 });
 
 test("#1197 a host that rebuilds its rows on every read still has its withheld fail kept out", async () => {
@@ -205,6 +206,43 @@ test("#1197 a host that rebuilds its rows on every read still has its withheld f
   const report = await f.run({ policy: () => policy, records });
   expect(report.records).toMatchObject({ found: 4, queued: 1, grouped: 0, refused: 3 });
   expect(f.candidates.list({ project: f.project })[0]!.input).toMatchObject({ record: { sources: [{ session: session(2), at: at(2) }] } });
+});
+
+test("#1273 a withheld line stays out through the public helpers when the window returns fresh or reordered rows", () => {
+  const denied = "amem: fail | src/sync.ts | checksum mismatch -> ask person@example.com before a retry";
+  const rows = [row(3, denied), row(2, "amem: fail | src/sync.ts | checksum mismatch -> retry after a full resync"), row(1, denied)];
+  let reads = 0;
+  const host: RecordCandidateWindow = { partial: false, get rows() { const fresh = structuredClone(rows); return reads++ ? fresh.reverse() : fresh; } };
+  const withheld = new Set(failRecordSources(host, "project").map(source => source.excerpt).filter(line => line.includes("person@example.com")));
+  const result = recordCandidates(host, "project", empty, withheld);
+  expect(reads).toBe(2);
+  expect(result.counts).toMatchObject({ found: 3, grouped: 0 });
+  expect(result.proposals.map(proposal => proposal.input.record!.sources)).toEqual([[{ session: session(2), at: at(2), textHash: expect.any(String) }]]);
+  expect(JSON.stringify(result.proposals)).not.toContain("person@example.com");
+});
+
+test("#1273 a row whose subagent mark is a prototype getter is excluded and never reaches the shadow observer", async () => {
+  const f = fixture(), observed: string[] = [];
+  f.stage(1, "amem: decision | src/writer.ts | bounded writer lease avoids contention");
+  f.stage(2, "amem: finding | src/sync.ts | a subagent said this");
+  // Only the mark sits on the prototype: a copy that drops it still looks like an eligible main-session row.
+  class SubagentRow { constructor(value: CaptureRow) { Object.assign(this, value); } get subagent() { return true as const; } }
+  const records = () => window(f.capture.readBriefRecords().rows.map(value => value.excerpt.includes("a subagent") ? new SubagentRow(value) as unknown as CaptureRow : value));
+  const report = await f.run({ records, recordKindShadow: { async observe(_id, record) { observed.push(record.text); }, finish() {} } });
+  expect(report.records).toMatchObject({ found: 1, queued: 1, excluded: 1 });
+  expect(observed).toEqual(["bounded writer lease avoids contention"]);
+});
+
+test("#1273 the retained lookup is skipped for an empty window and leaves the store usable when a visit throws", async () => {
+  const f = fixture(), visits = spyOn(f.candidates, "visitRetained");
+  expect((await f.run({ records: () => window([]) })).records).toMatchObject({ found: 0, queued: 0 });
+  expect(visits).not.toHaveBeenCalled();
+  for (const n of [1, 2]) f.candidates.put({ kind: "memory", project: f.project, noteKind: "finding", text: `kept ${n}` }, "public");
+  expect(() => f.candidates.visitRetained(f.project, () => { throw new Error("stop"); })).toThrow("stop");
+  f.candidates.put({ kind: "memory", project: f.project, noteKind: "finding", text: "kept 3" }, "public");
+  const seen: string[] = [];
+  f.candidates.visitRetained(f.project, candidate => { if (candidate.input.kind === "memory") seen.push(candidate.input.text); });
+  expect(seen.sort()).toEqual(["kept 1", "kept 2", "kept 3"]);
 });
 
 test("#1197 each Record source is screened once", async () => {

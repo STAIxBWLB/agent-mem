@@ -40,8 +40,9 @@ export interface CandidateTarget { id: string; revision: string }
 export interface RecordSource { session: string; at: string; textHash: string }
 /**
  * #368 binds a Record-derived candidate to the capture rows it quotes, so acceptance can prove they are still present and
- * unchanged. `key` is the grouping identity (kind plus anchors, or kind plus text when the Record carries no anchor), so a
- * later `amem consolidate` over the same sources does not queue the same lesson twice.
+ * unchanged. `key` is the group it was stored under (kind plus anchors, or kind plus text when the Record carries no anchor),
+ * so a later `amem consolidate` over the same sources does not queue the same lesson twice. A `fail` groups by anchors and
+ * symptom, and one queued before #1197 still holds the older key: ask `recordGroupKey(input)` for a group, not this field.
  */
 export interface RecordSourceBinding { key: string; anchors: string[]; sources: RecordSource[] }
 export type CandidateInput = { project: string } & (
@@ -437,16 +438,6 @@ export class CandidateStore {
     if (!text(filter.project, 400) || filter.status !== undefined && !["pending", "accepting", "accepted", "rejected", "all"].includes(filter.status) || filter.kind !== undefined && !KINDS.includes(filter.kind)) throw new Error("invalid candidate filter");
     const limit = filter.limit ?? LIST_LIMIT;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_LIMIT) throw new Error("candidate limit must be 1..500");
-    return this.select(filter, limit);
-  }
-  /** #1197: every candidate retention keeps for the project and its aliases. `list` stops at 500 rows over all of them together, so an earlier decision can fall outside it. */
-  listRetained(project: string): Candidate[] {
-    assertNoPendingPurge(this.dir);
-    if (!text(project, 400)) throw new Error("invalid candidate filter");
-    return this.select({ project, status: "all" }, -1);
-  }
-  /** SQLite reads a negative limit as none; retention still bounds the rows per project key. */
-  private select(filter: CandidateFilter, limit: number): Candidate[] {
     this.prune();
     const where = ["project IN (SELECT value FROM json_each(?))"], bind: (string | number)[] = [this.scope(filter.project)];
     if (filter.status === undefined) where.push("status IN ('pending', 'accepting')"); else if (filter.status !== "all") { where.push("status = ?"); bind.push(filter.status); }
@@ -456,6 +447,22 @@ export class CandidateStore {
       .get(...bind, JSON.stringify(KINDS))) as { n: number }).n;
     return (withReadWait(this.db, () => this.db.query(`SELECT * FROM candidates WHERE ${where.join(" AND ")} AND kind IN (SELECT value FROM json_each(?)) ORDER BY at DESC, rowid DESC LIMIT ?`)
       .all(...bind, JSON.stringify(KINDS), limit)) as Parameters<CandidateStore["decode"]>[0][]).flatMap(row => this.decode(row) ?? []);
+  }
+  /**
+   * #1197: visits every candidate retention keeps for the project and its aliases, in no set order. `list` stops at 500 rows
+   * over all of them together, so an earlier decision can fall outside it. One row is read and decoded at a time.
+   */
+  visitRetained(project: string, visit: (candidate: Candidate) => void): void {
+    assertNoPendingPurge(this.dir);
+    if (!text(project, 400)) throw new Error("invalid candidate filter");
+    this.prune();
+    withReadWait(this.db, () => {
+      const rows = this.db.query("SELECT * FROM candidates WHERE project IN (SELECT value FROM json_each(?))").iterate(this.scope(project));
+      for (const row of rows as Iterable<Parameters<CandidateStore["decode"]>[0]>) {
+        const candidate = this.decode(row);
+        if (candidate) visit(candidate);
+      }
+    });
   }
   recordCounter(key: CounterKey, values: CounterValues, verdict: CandidateVerdict): string {
     assertNoPendingPurge(this.dir);
