@@ -470,8 +470,12 @@ async function markedMigrateRefusal(error: unknown): Promise<string | undefined>
   if (error instanceof Error && error.name === "PlacementSourceBoundError") {
     const { PlacementSourceBoundError } = await import("./memory/sync-placement-capture.ts");
     if (!(error instanceof PlacementSourceBoundError)) return undefined;
-    const bound = inspectionBoundReceipt(error), fixed = bound ? new PlacementSourceBoundError(bound) : undefined;
-    return fixed && error.message === fixed.message && error.nextStep === fixed.nextStep ? fixed.message : undefined;
+    const bound = inspectionBoundReceipt(error);
+    if (!bound) return undefined;
+    const realm = Object.getOwnPropertyDescriptor(error, "purgeRealm");
+    if (realm && (bound.kind !== "rows" || (realm.value !== "user" && realm.value !== "project"))) return undefined;
+    const fixed = new PlacementSourceBoundError(bound, realm?.value);
+    return error.message === fixed.message && error.nextStep === fixed.nextStep ? fixed.message : undefined;
   }
   if (error instanceof Error && error.name === "WriterRenewalError") {
     const { WriterRenewalError } = await import("./memory/sync-placement-writer-renewal.ts");

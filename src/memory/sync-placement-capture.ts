@@ -12,7 +12,7 @@ import { realPath, DENY_NAMES, DENY_SEGMENTS } from "./platform.ts";
 import { profileLockRefusal } from "./profile-lock-diagnostic.ts";
 import { loadAmemConfig } from "./config.ts";
 import { memoryPolicySnapshot } from "./policy.ts";
-import { SegmentReader, SegmentReadBudgetError, checkedEntry, completeLines } from "./bridge.ts";
+import { SegmentReader, SegmentReadBudgetError, checkedEntry, completeLines, type LegacySegment } from "./bridge.ts";
 import { shardLegacySnapshotSteps } from "./shard-bridge.ts";
 import { coalesceGenerationSource } from "./generation-index.ts";
 import { validatePruneRow, type PruneSourceRow, type PruneRow } from "./prune.ts";
@@ -36,9 +36,18 @@ export const PLACEMENT_CAPTURE_MAX_SOURCE_BYTES = PLACEMENT_SOURCE_MAX_BYTES, PL
 export class PlacementSourceBoundError extends SyncPlacementJournalError {
   readonly bound?: InspectionBound;
   readonly nextStep: string;
-  constructor(bound?: InspectionBound) {
+  declare readonly purgeRealm?: PlacementRealm["scope"];
+  constructor(bound?: InspectionBound, purgeRealm?: PlacementRealm["scope"]) {
     super("bound");
+    this.name = "PlacementSourceBoundError";
     this.bound = bound && { kind: bound.kind, limit: bound.limit, observed: bound.observed };
+    if (bound?.kind === "rows" && (purgeRealm === "user" || purgeRealm === "project")) {
+      this.purgeRealm = purgeRealm;
+      const realm = purgeRealm === "user" ? "the user" : "a project";
+      this.nextStep = 'Keep the home intact and see "Size limits and recovery" in docs/purge.md.';
+      this.message = `Purge stopped in ${realm} realm after reading ${bound.observed} rows. The limit is ${bound.limit} rows for the user realm and each project realm. No journal, marker or source was changed. ${this.nextStep}`;
+      return;
+    }
     const detail = bound ? `${bound.kind} bound (observed ${bound.observed}, limit ${bound.limit})` : "read bound";
     this.nextStep = bound?.kind === "source-files" && bound.limit === PLACEMENT_PROJECT_ENTRY_LIMIT
       ? "Review the project inventory, preview eligible empty shards with amem gc --empty-shards, then rerun amem migrate --sync-placement --dry-run; retain every other input."
@@ -50,7 +59,6 @@ export class PlacementSourceBoundError extends SyncPlacementJournalError {
       : bound.limit === 4096 ? " The home-wide metadata-object cap is 4096."
       : "";
     this.message = `Sync placement source capture exceeds its supported ${detail}; no journal, marker or source was changed. This is not journal corruption.${scope} ${this.nextStep}`;
-    this.name = "PlacementSourceBoundError";
   }
 }
 
@@ -291,20 +299,29 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
         sourceChecks.push(sourceFolderCheck(file, s));
       }
     }
-    // #462: the legacy halves are read as steps, so this collector yields between their segments.
-    const segments = yield* shardLegacySnapshotSteps(profile, { reader });
-    for (const folder of ["log", "local"]) {
-      yield;
-      directoryFact(join(dir, folder));
-      const folderPath=join(dir,folder), folderStamp=lstatSync(folderPath,{bigint:true});
-      sourceChecks.push(sourceFolderCheck(folderPath, folderStamp));
-      if(folder === "local") bytes(join(dir,folder,`publisher-boundary-${machine.id}.json`),true);
-      for (const name of reader.listFiles(join(dir, folder))) {
+    let segments: LegacySegment[];
+    try {
+      // #462: the legacy halves are read as steps, so this collector yields between their segments.
+      segments = yield* shardLegacySnapshotSteps(profile, { reader });
+      for (const folder of ["log", "local"]) {
         yield;
-        if (!name.endsWith(".jsonl")) continue;
-        if ( !/^[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/.test(name)) fail();
-        segments.push({ ...reader.read(join(dir, folder, name), undefined, true), source: "generation", path: `${folder}/${name}`, local: folder === "local" });
+        directoryFact(join(dir, folder));
+        const folderPath=join(dir,folder), folderStamp=lstatSync(folderPath,{bigint:true});
+        sourceChecks.push(sourceFolderCheck(folderPath, folderStamp));
+        if(folder === "local") bytes(join(dir,folder,`publisher-boundary-${machine.id}.json`),true);
+        for (const name of reader.listFiles(join(dir, folder))) {
+          yield;
+          if (!name.endsWith(".jsonl")) continue;
+          if ( !/^[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/.test(name)) fail();
+          segments.push({ ...reader.read(join(dir, folder, name), undefined, true), source: "generation", path: `${folder}/${name}`, local: folder === "local" });
+        }
       }
+    } catch (error) {
+      if (purge && !types.isProxy(error) && error instanceof SegmentReadBudgetError) {
+        const bound = inspectionBoundReceipt(error);
+        if (bound?.kind === "rows") throw new PlacementSourceBoundError(bound, identity.scope);
+      }
+      throw error;
     }
     const presence = new Map<string, PruneSourceRow>();
     const special = new Map<string, PlacementSpecialSourceRow>();

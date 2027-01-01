@@ -1,9 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { appendFileSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { applyPurge, readFinishedRemotePurge } from "../src/memory/purge-generation.ts";
+import * as purgePlan from "../src/memory/purge-plan.ts";
 import { planPeerLocalPurge, planPurge, revalidatePurgePlan, type PurgePreview } from "../src/memory/purge-plan.ts";
 import { shardDir } from "../src/memory/shard.ts";
 import { entryId } from "../src/memory/store.ts";
@@ -37,6 +39,38 @@ function expectRowRefusal(home: string, run: () => unknown) {
   expect(failure).toMatchObject({ bound: { kind: "rows", observed: 20_001, limit: 20_000 } });
   expect(inspectionFilesystemSnapshot(home)).toEqual(before);
 }
+
+async function expectPurgeRowRefusal(home: string, entryId: string, scope: "user" | "project") {
+  const previous = process.env.AMEM_HOME, before = inspectionFilesystemSnapshot(home);
+  const nextStep = 'Keep the home intact and see "Size limits and recovery" in docs/purge.md.';
+  const realm = scope === "user" ? "the user" : "a project";
+  const message = `Purge stopped in ${realm} realm after reading 20001 rows. The limit is 20000 rows for the user realm and each project realm. No journal, marker or source was changed. ${nextStep}`;
+  try {
+    process.env.AMEM_HOME = home;
+    for (const env of [{ PATH: "" }, { PATH: "", CLAUDECODE: "1" }]) {
+      const error = await runCli(["purge", entryId], { cwd: home, env }).then(() => undefined, caught => caught as Error);
+      expect(error?.message).toBe(message);
+      if (!env.CLAUDECODE) {
+        expect(error).toMatchObject({ code: "bound", purgeRealm: scope, nextStep });
+        expect((error as PlacementSourceBoundError).bound).toEqual({ kind: "rows", observed: 20_001, limit: 20_000 });
+      }
+      expect(inspectionFilesystemSnapshot(home)).toEqual(before);
+    }
+  } finally { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; }
+}
+
+test("#1294 marked purge masks an invalid realm even when the ordinary bound text matches", async () => {
+  const plan = spyOn(purgePlan, "planPurge");
+  try {
+    for (const descriptor of [{ value: "PRIVATE_PROJECT" }, { get() { throw Error("must not read a realm getter"); } }]) {
+      const error = new PlacementSourceBoundError({ kind: "rows", observed: 20_001, limit: 20_000 });
+      Object.defineProperty(error, "purgeRealm", descriptor);
+      plan.mockImplementation(() => { throw error; });
+      await expect(runCli(["purge", "a".repeat(32)], { env: { CLAUDECODE: "1" } }))
+        .rejects.toThrow("Memory operation unavailable or refused; no partial result is shown.");
+    }
+  } finally { plan.mockRestore(); }
+});
 
 async function expectNoCut(home: string, approved: PurgePreview, bound: { kind: "rows" | "bytes"; limit: number; observed?: number }) {
   const before = inspectionFilesystemSnapshot(home), points: string[] = [];
@@ -111,6 +145,8 @@ test("#1277 purge preserves the five-project plan and refuses row 20,001 within 
       expectRowRefusal(f.base, () => revalidatePurgePlan(f.base, plan, owner));
     });
     await expectNoCut(f.base, plan, { kind: "rows", observed: 20_001, limit: 20_000 });
+    // The current generation takes the project's combined count to 20,001.
+    await expectPurgeRowRefusal(f.base, f.allowed, "project");
   } finally { f.close(); }
 }, 120_000);
 
@@ -191,5 +227,9 @@ test("purge follows cross-realm promotions once and checks peer hashes before mi
     expect(() => planPeerLocalPurge(f.home, [parent, promotion])).toThrow("amem purge " + suggestion);
     const conflict = { ...promotion, rowHash: parent.rowHash };
     expect(() => planPeerLocalPurge(f.home, [parent, promotion, conflict])).toThrow("local row hash differs");
+    // Cross the user limit inside the legacy snapshot, before the current generation is read.
+    const row = [...rows.values()].find(item => item.row.id === shared)!.row;
+    appendFileSync(join(f.home, "user", "legacy-main", "log", row.machine + ".jsonl"), (canonicalJSON(row) + "\n").repeat(20_001), { mode: 0o600 });
+    await expectPurgeRowRefusal(f.home, target, "user");
   } finally { f.close(); }
 }, 30_000);
