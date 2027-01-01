@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.73.0
 
 ### Changed
 
@@ -13,6 +13,15 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - When a realm exceeds 20,000 rows, `amem purge` now says whether the user realm or a project exceeded the limit and points to [Size limits and recovery](docs/purge.md#size-limits-and-recovery). Refs #1294.
 
 - `amem project import` now warns in preview when a new preference needs a higher format floor. In that case `--confirm` stops before writing any notes. Preferences already stored do not block the import. Refs #1291.
+
+### Compatibility with N-1 (0.72.0)
+
+- **Runtime and setup.** The npm package still requires Bun 1.5.0 or later. Runtime dependencies are unchanged. Upgrade paired npm and executable installs together.
+- **Storage, capture and sync.** Both versions can share a memory home and a placement remote. No index version, table, format floor or wire format changes.
+- **Purge.** 0.72.0 still refuses to purge a home with more than 20,000 source rows in total. The existing rule still applies: `amem purge --confirm --plan <file>` needs the curated and sync format floors to equal the running version. A plan saved with `--match-file` needs the same for capture and candidates. A home at floor 0.72.0 must be raised to 0.73.0 before 0.73.0 can confirm a purge, and 0.72.0 then refuses that home. Finish an interrupted purge with the version that started it before upgrading.
+- **Settings, MCP, hooks and plugin.** No changes.
+- **CLI and JSON.** `amem project import --json` can add a format floor warning to `warnings` in preview. If a new preference needs a higher floor, `--confirm` still exits 1, but 0.73.0 writes nothing while 0.72.0 can store the notes that come before it. Raise the floor and repeat the import. Notes already stored are not added again.
+- **Host API.** `HOST_API_VERSION` stays at 1. The root and `./platform` export names are unchanged. The dependency ranges in agent-hub 0.75.0, vault-mem 0.26.4 and agent-review 0.39.0 accept 0.73.0.
 
 ## 0.72.0
 
