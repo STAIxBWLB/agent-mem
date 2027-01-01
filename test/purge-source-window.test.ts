@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { amemReaderVersion } from "../src/memory/formats.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { applyPurge, readFinishedRemotePurge } from "../src/memory/purge-generation.ts";
-import { planPeerLocalPurge, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
+import { planPeerLocalPurge, planPurge, revalidatePurgePlan, type PurgePreview } from "../src/memory/purge-plan.ts";
 import { shardDir } from "../src/memory/shard.ts";
 import { entryId } from "../src/memory/store.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
@@ -35,6 +35,14 @@ function expectRowRefusal(home: string, run: () => unknown) {
   try { run(); } catch (error) { failure = error; }
   expect(failure).toBeInstanceOf(PlacementSourceBoundError);
   expect(failure).toMatchObject({ bound: { kind: "rows", observed: 20_001, limit: 20_000 } });
+  expect(inspectionFilesystemSnapshot(home)).toEqual(before);
+}
+
+async function expectNoCut(home: string, approved: PurgePreview, bound: { kind: "rows" | "bytes"; limit: number; observed?: number }) {
+  const before = inspectionFilesystemSnapshot(home), points: string[] = [];
+  await expect(applyPurge(home, approved, { checkpoint(at) { points.push(at); } })).rejects.toMatchObject({ bound });
+  expect(points).toEqual([]);
+  expect(readdirSync(home).some(name => name === "purge-intent.json" || name.startsWith("purge-stage-"))).toBe(false);
   expect(inspectionFilesystemSnapshot(home)).toEqual(before);
 }
 
@@ -102,10 +110,7 @@ test("#1277 purge preserves the five-project plan and refuses row 20,001 within 
       // Snapshot inside the fences so acquisition and release of the locks are outside the comparison.
       expectRowRefusal(f.base, () => revalidatePurgePlan(f.base, plan, owner));
     });
-    const before = inspectionFilesystemSnapshot(f.base);
-    await expect(applyPurge(f.base, plan)).rejects.toMatchObject({ bound: { kind: "rows", observed: 20_001, limit: 20_000 } });
-    expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
-    expect(readdirSync(f.base).some(name => name === "purge-intent.json" || name.startsWith("purge-stage-"))).toBe(false);
+    await expectNoCut(f.base, plan, { kind: "rows", observed: 20_001, limit: 20_000 });
   } finally { f.close(); }
 }, 120_000);
 
@@ -156,12 +161,8 @@ test("#1277 a confirmed cut keeps 20,001 survivors in order and the source byte 
     // Each realm still fits separately. The project alone adds 60 MiB in 15,360 nonblank rows.
     const next = planPurge(home, { entryId: id });
     writeFileSync(join(project, "log", "bulk.jsonl"), (survivor.padStart(4095) + "\n").repeat(15_360), { mode: 0o600 });
-    const before = inspectionFilesystemSnapshot(home);
-    const bound = { bound: { kind: "bytes", limit: 64 * 1024 * 1024 } };
     expect(() => planPurge(home, { entryId: id })).toThrow(PlacementSourceBoundError);
-    await expect(applyPurge(home, next)).rejects.toMatchObject(bound);
-    expect(inspectionFilesystemSnapshot(home)).toEqual(before);
-    expect(readdirSync(home).some(name => name === "purge-intent.json" || name.startsWith("purge-stage-"))).toBe(false);
+    await expectNoCut(home, next, { kind: "bytes", limit: 64 * 1024 * 1024 });
   } finally { f.close(); }
 }, 120_000);
 
