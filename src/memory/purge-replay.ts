@@ -80,17 +80,18 @@ interface ReplaySelection {
 
 /** Replay every verified physical occurrence, including duplicated rows in legacy bridge segments. */
 function visitSurvivors(segments: readonly PlacementReplaySegment[], selection: ReplaySelection,
-  visit: (segment: PlacementReplaySegment, index: number) => void) {
+  visit: (segment: PlacementReplaySegment, index: number, rows: number) => void) {
   const { hashes, witnesses, successor } = selection;
   const seen = new Set<string>(), minted = new Set<string>();
   for (const [index, segment] of segments.entries()) {
     const retained: Buffer[] = [];
-    let start = 0, retainedStart = 0;
+    let start = 0, retainedStart = 0, rows = 0;
     for (const line of completeLines(segment.bytes)) {
       const end = start + line.length + 1;
       if (line.length) {
         const row = JSON.parse(line.toString("utf8")) as { id: string; op: string; machine: string; placement: string };
         const hash = hashes.get(row.id);
+        if (hash === undefined) rows++;
         if (hash !== undefined) {
           if (hashJSON(row) !== hash) changed();
           seen.add(row.id);
@@ -109,10 +110,10 @@ function visitSurvivors(segments: readonly PlacementReplaySegment[], selection: 
       }
       start = end;
     }
-    if (!retained.length) visit(segment, index);
+    if (!retained.length) visit(segment, index, rows);
     else {
       retained.push(segment.bytes.subarray(retainedStart));
-      visit({ ...segment, bytes: Buffer.concat(retained) }, index);
+      visit({ ...segment, bytes: Buffer.concat(retained) }, index, rows);
     }
   }
   if (seen.size !== hashes.size || minted.size !== witnesses.size) changed();
@@ -142,8 +143,8 @@ export function preparePurgeReplay(segments: readonly PlacementReplaySegment[], 
     start = end;
   }
   const selection = { hashes, witnesses, successor };
-  const files: { bytes: number; hash: string }[] = [];
-  visitSurvivors(segments, selection, ({ bytes }) => files.push({ bytes: bytes.length, hash: digest(bytes) }));
+  const files: { bytes: number; hash: string; rows: number }[] = [];
+  visitSurvivors(segments, selection, ({ bytes }, _index, rows) => files.push({ bytes: bytes.length, hash: digest(bytes), rows }));
   return { segments, selection, files };
 }
 

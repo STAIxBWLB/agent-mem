@@ -120,7 +120,7 @@ function collectPurgeSources(source: ReturnType<typeof previewPurgeSources>, evi
   };
   const sealed = { ...body, seal: hashJSON(body) };
   if (Buffer.byteLength(JSON.stringify(sealed, null, 2)) + 1 > PURGE_PLAN_MAX_BYTES || !HASH.test(sealed.source.writerRevision)) return unavailable();
-  return { plan: sealed, source, journal, writers };
+  return { plan: sealed, source, journal, journalToken, writers };
 }
 
 export function planPurge(home: string, input: { entryId: string; matchFile?: string; savedHandleProof?: PurgeHandleOptions }): PurgePreview {
@@ -142,7 +142,7 @@ type LockedPlan = ReturnType<typeof collectPurgeSources>;
 export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner,
   announced?: readonly PurgeRow[]): LockedPlan & { survivors: PlacementReplaySegment[] };
 export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner,
-  announced: readonly PurgeRow[] | undefined, successorGeneration: string): LockedPlan & { replay: ReturnType<typeof preparePurgeReplay> };
+  announced: readonly PurgeRow[] | undefined, successorGeneration: string): LockedPlan & { replay: ReturnType<typeof preparePurgeReplay>; projectBytes: Map<string, number> };
 export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner, announced?: readonly PurgeRow[], successorGeneration?: string) {
   const segments: PlacementReplaySegment[] = [];
   const evidence = purgeEvidence(), witnessRealms = new Set<string>();
@@ -155,7 +155,7 @@ export function revalidatePurgePlan(home: string, approved: PurgePreview, owner:
     throw new Error("Purge sources or placement evidence changed after preview; run amem purge <full-entry-id> to review the current plan.");
   }
   if (successorGeneration === undefined) return { ...current, survivors: purgeSurvivorSegments(segments, current.plan.remove) };
-  return { ...current, replay: preparePurgeReplay(segments, current.plan, successorGeneration, witnessRealms) };
+  return { ...current, projectBytes: source.projectBytes, replay: preparePurgeReplay(segments, current.plan, successorGeneration, witnessRealms) };
 }
 
 /** Decode only the closed, content-free preview envelope. A valid seal is integrity, not authorization. */

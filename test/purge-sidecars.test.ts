@@ -23,11 +23,45 @@ import { CandidateStore } from "../src/memory/candidates.ts";
 import { machineId } from "../src/memory/machine.ts";
 import { appendAlias, shardDir } from "../src/memory/shard.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
-import { buildPurgeSidecar } from "../src/memory/purge-sidecars.ts";
+import { buildPurgeSidecar, purgeSidecarRowsFit } from "../src/memory/purge-sidecars.ts";
 import { confirmCaptureOffload, previewCaptureOffload } from "../src/memory/capture-offload.ts";
 import { confirmCaptureMaintenance, previewCaptureMaintenance } from "../src/memory/capture-prune.ts";
 import { importClaudeMemCapture } from "../src/memory/import.ts";
 import { previewPurgeMatches, revalidatePurgeSidecars } from "../src/memory/purge-matcher.ts";
+
+test("#1277 counts auxiliary candidate rows against the per-table copy cap before intent", async () => {
+  const f = await placementActivationFixture();
+  const helper = spyOn(handleHelper, "runLinuxHandleHelper").mockReturnValue("no-match");
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const file = join(f.base, "candidates.db"), value = "synthetic candidate match", matchFile = join(f.root, "match");
+    const store = new CandidateStore({ memoryDir: f.base });
+    try { store.put({ project: f.project, kind: "memory", text: value }, "public"); }
+    finally { store.close(); }
+    writeFileSync(matchFile, value, { mode: 0o600 });
+    writeFileSync(join(f.base, "formats.json"), JSON.stringify(["curated", "sync", "capture", "candidates"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-04",
+    }))), { mode: 0o600 });
+    function insert(sql: string) {
+      const db = new Database(file, { create: false });
+      try { db.run("PRAGMA journal_mode = DELETE"); db.run(sql); }
+      finally { db.close(); }
+    }
+    insert(`WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n<4000000)
+      INSERT INTO consolidation_reviews(id,project,status) SELECT printf('%07d', n), 'p', 'ok' FROM seq`);
+    const machine = machineId(f.base).id;
+    const verified = revalidatePurgeSidecars(f.base, machine, previewPurgeMatches(f.base, machine, value));
+    expect(verified).toHaveLength(1);
+    expect(purgeSidecarRowsFit(verified[0]!)).toBe(true);
+    insert("INSERT INTO consolidation_reviews(id,project,status) VALUES ('4000001','p','ok')");
+    const plan = planPurge(f.base, { entryId: f.allowed, matchFile });
+    const stamp = fs.statSync(file, { bigint: true });
+    await expect(applyPurge(f.base, plan)).rejects.toThrow("exceeds a size limit");
+    expect(readPurgeState(f.base)).toBeUndefined();
+    expect(fs.readdirSync(f.base).some(name => name.startsWith("purge-stage-"))).toBe(false);
+    expect(fs.statSync(file, { bigint: true }).ctimeNs).toBe(stamp.ctimeNs);
+  } finally { helper.mockRestore(); f.close(); }
+}, 120_000);
 
 test("matcher cuts remove host-only proposal bytes while preserving idempotency keys", () => {
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-host-proposal-cut-")));

@@ -1,10 +1,13 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { openShardStore } from "../src/memory/store.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
-import { readPurgeState, applyPurge } from "../src/memory/purge-generation.ts";
+import * as admission from "../src/memory/reader-lease.ts";
+import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
+import { previewPurgeSources } from "../src/memory/sync-placement-capture.ts";
+import { readPurgeState, applyPurge, resumePurge, stagePurgeReplay } from "../src/memory/purge-generation.ts";
 import { listPlacementWriters } from "../src/memory/sync-placement-writer-listing.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
@@ -117,6 +120,34 @@ test("after the named writer renewal a fresh purge preview confirms", async () =
     expect(readPurgeState(f.base)).toBeUndefined();
   } finally { f.close(); }
 }, 300_000);
+
+test("#1277 a crash or source change at the intent fence cannot install a priced cut", async () => {
+  const { f, saved } = await fixture();
+  const approved = JSON.parse(readFileSync(saved, "utf8"));
+  await withPlacementActivationFences(f.base, previewPurgeSources(f.base).directories, async (_mutation, owner) => {
+    const stage = () => stagePurgeReplay(f.base, approved, { generation: "e".repeat(32) }, owner);
+    const original = admission.withNoLiveReaderAdmission;
+    let crash = true;
+    const fence = spyOn(admission, "withNoLiveReaderAdmission").mockImplementation((home, work, options) =>
+      original(home, counts => {
+        if (crash) throw new Error("interrupted before intent");
+        // Change only the stamp. File names, widths and content are identical.
+        const machine = join(home, "user", "machine.json");
+        writeFileSync(machine, readFileSync(machine));
+        return work(counts);
+      }, options));
+    try {
+      expect(stage).toThrow("interrupted before intent");
+      expect(readPurgeState(f.base)).toBeUndefined();
+      crash = false;
+      expect(stage).toThrow("source bindings changed");
+      expect(fence).toHaveBeenCalledTimes(2);
+      expect(readPurgeState(f.base)).toBeUndefined();
+      expect(readdirSync(f.base).some(name => name.startsWith("purge-stage-"))).toBe(false);
+    } finally { fence.mockRestore(); }
+  });
+  await expect(resumePurge(f.base)).rejects.toThrow("Local purge intent");
+}, 120_000);
 
 test("an incomplete stage resumes by discarding it, and a post-cut refusal resumes when the exact writer returns", async () => {
   const { f, extra, saved } = await fixture();

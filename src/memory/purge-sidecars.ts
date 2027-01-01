@@ -11,6 +11,21 @@ import { createModelReviewSchema, MODEL_REVIEW_TABLE } from "./model-review-sche
 import { shardDir } from "./shard.ts";
 
 const maximumRows = 4_000_000;
+const candidateAuxiliaryTables = ["consolidation_reviews", "counters", "consolidation_budget", "model_review_seen"];
+
+/** The matcher already counts every row of the match tables. Each other copy has its own cap. */
+export function purgeSidecarRowsFit(source: VerifiedPurgeSidecar): boolean {
+  if (source.store !== "candidate") return true;
+  const db = openImmutablePurgeSidecar(source.file);
+  try {
+    const present = db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+    return candidateAuxiliaryTables.every(name => !present.get(name) ||
+      !db.query(`SELECT 1 FROM ${identifier(name)} LIMIT 1 OFFSET ?`).get(maximumRows));
+  } finally {
+    db.close();
+    assertPurgeSidecarUnchanged(source);
+  }
+}
 const unavailable = (): never => {
   throw new Error("Purge sidecar schema, source or rebuilt data could not be verified; close its readers and run amem purge <full-entry-id> for a fresh preview.");
 };
@@ -152,7 +167,7 @@ export function buildPurgeSidecar(stage: string, source: VerifiedPurgeSidecar): 
             if (names.has("fts")) next.run("INSERT INTO fts(fts) VALUES('integrity-check')");
             if (names.has("mcp_fts")) next.run("INSERT INTO mcp_fts(mcp_fts) VALUES('integrity-check')");
           } else {
-            for (const aux of ["consolidation_reviews", "counters", "consolidation_budget", "model_review_seen"]) {
+            for (const aux of candidateAuxiliaryTables) {
               if (names.has(aux)) copyRows(old, next, aux, new Map());
             }
           }

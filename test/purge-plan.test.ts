@@ -402,6 +402,23 @@ test("purge replay stages verified survivors under the pending barrier and prese
     expect(escaped).toThrow("local purge is pending");
     expect(() => acquireMutation(f.home, f.home)).toThrow("local purge is pending");
     const root = join(f.home, `purge-stage-${successor.generation}`);
+    // captureStage measures the tree before the replacement receipt itself is added.
+    expect(staged.price.stageEntries).toBe(readdirSync(root, { recursive: true }).length);
+    expect(staged.price.manifestBytes).toBe(lstatSync(join(root, "replay.json")).size);
+    const actual = lstatSync(join(root, "replacement.json")).size;
+    expect(staged.price.minimumReplacementBytes).toBeLessThanOrEqual(actual);
+    // Compare the whole price after normalizing just the two runtime-dependent widths in this fixture.
+    const artifacts = staged.replacement.artifacts.map(file => {
+      if (file.path.endsWith(".db")) return { ...file, bytes: 0 };
+      if (!file.path.endsWith("/migration-sources.json")) return file;
+      const inventory = JSON.parse(readFileSync(join(root, file.path), "utf8"));
+      for (const source of inventory.sources) {
+        const [dev, , size] = JSON.parse(source.stamp);
+        source.stamp = JSON.stringify([dev, "0", size, "0", "0"]);
+      }
+      return { ...file, bytes: Buffer.byteLength(canonicalJSON(inventory)) + 1 };
+    });
+    expect(staged.price.minimumReplacementBytes).toBe(Buffer.byteLength(canonicalJSON({ ...staged.replacement, artifacts })) + 1);
     const projectShard = join(root, "projects", createHash("sha256").update(f.project).digest("hex").slice(0, 16));
     const db = new Database(join(projectShard, indexFileName(true)), { readonly: true });
     try {
@@ -462,6 +479,7 @@ test("#1277 stage size counts the root and all directories", () => {
     mkdirSync(dir, { mode: 0o700 });
     for (let i = 0; i < 4094; i++) writeFileSync(join(dir, String(i)), "", { mode: 0o600 });
     const stage = captureStage(root);
+    expect(stage.entries).toBe(4096);
     expect(stage.artifacts).toHaveLength(4094);
     stage.assertCurrent();
     writeFileSync(join(dir, "overflow"), "", { mode: 0o600 });
@@ -480,7 +498,21 @@ async function sizeFixture() {
   } catch (error) { f.close(); throw error; }
 }
 
-test("#1277 local cut with 4,097 stage entries", async () => {
+function fileBytes(home: string) {
+  const bytes = new Map<string, string>();
+  for (const [path, node] of Object.entries(inspectionFilesystemSnapshot(home))) {
+    if (node && typeof node === "object" && "bytes" in node) bytes.set(path, String(node.bytes));
+  }
+  return bytes;
+}
+
+function assertNoStage(home: string, before: ReturnType<typeof fileBytes>) {
+  expect(readPurgeState(home)).toBeUndefined();
+  expect(readdirSync(home).some(name => name.startsWith("purge-stage-"))).toBe(false);
+  expect(fileBytes(home)).toEqual(before);
+}
+
+test("#1277 refuses 4,097 stage entries before intent", async () => {
   const f = await sizeFixture();
   try {
     const user = join(f.base, "user");
@@ -495,20 +527,33 @@ test("#1277 local cut with 4,097 stage entries", async () => {
     }
     // The two original and 254 empty realms with their indexes and install tree consume 3,860 stamps.
     for (let i = 0; i < 4097 - 3860; i++) writeFileSync(join(user, "log", i + ".jsonl"), "", { mode: 0o600 });
+    // The new empty projects have never acquired their mutation locks.
+    await withPlacementActivationFences(f.base, previewSyncPlacementSources(f.base).directories, async () => {});
     const approved = planPurge(f.base, { entryId: f.allowed });
-    const points: string[] = [];
-    await expect(applyPurge(f.base, approved, { checkpoint(at) { points.push(at); } })).rejects.toThrow("Local purge intent");
-    const state = readPurgeState(f.base)!;
-    const stage = join(f.base, "purge-stage-" + state.successor.generation);
-    expect(readdirSync(stage, { recursive: true }).length + 1).toBe(4097);
-    expect(points).toEqual(["intent"]);
-    expect(await resumePurge(f.base)).toMatchObject({ discarded: true });
+    const before = fileBytes(f.base), points: string[] = [];
+    await expect(applyPurge(f.base, approved, { checkpoint(at) { points.push(at); } })).rejects.toThrow("exceeds a size limit");
+    expect(points).toEqual([]);
+    assertNoStage(f.base, before);
+  } finally { f.close(); }
+}, 120_000);
+
+test("#1277 reserves the intent, stage and publication block in the installation inventory", async () => {
+  const f = await sizeFixture();
+  try {
+    const approved = planPurge(f.base, { entryId: f.allowed });
+    await withPlacementActivationFences(f.base, previewSyncPlacementSources(f.base).directories, async (_mutation, owner) => {
+      for (let i = readdirSync(f.base).length; i < 19_998; i++)
+        writeFileSync(join(f.base, "item-" + i), "", { flag: "wx", mode: 0o600 });
+      expect(() => stagePurgeReplay(f.base, approved, { generation: "d".repeat(32) }, owner)).toThrow("exceeds a size limit");
+      expect(readPurgeState(f.base)).toBeUndefined();
+      expect(readdirSync(f.base)).toHaveLength(19_998);
+    });
   } finally { f.close(); }
 }, 120_000);
 
 test("#1277 replacement receipt byte boundary", async () => {
   let base = 0;
-  for (const target of [0, LOCAL_METADATA_MAX_BYTES, LOCAL_METADATA_MAX_BYTES + 1]) {
+  for (const target of [0, LOCAL_METADATA_MAX_BYTES, LOCAL_METADATA_MAX_BYTES + 1, LOCAL_METADATA_MAX_BYTES + 256]) {
     const f = await sizeFixture();
     try {
       // Retired index names grow only the predecessor list. The last name tunes one byte at a time.
@@ -525,15 +570,22 @@ test("#1277 replacement receipt byte boundary", async () => {
       }
       const approved = planPurge(f.base, { entryId: f.allowed });
       const points: string[] = [];
+      const before = fileBytes(f.base);
       let actual = 0;
       const run = applyPurge(f.base, approved, { checkpoint(at) {
         points.push(at);
         if (at === "after-seal") actual = Buffer.byteLength(canonicalJSON(readPurgeReplacement(f.base))) + 1;
       } });
-      if (target > LOCAL_METADATA_MAX_BYTES) {
+      if (target === LOCAL_METADATA_MAX_BYTES + 256) {
+        await expect(run).rejects.toThrow("exceeds a size limit");
+        expect(points).toEqual([]);
+        assertNoStage(f.base, before);
+      } else if (target > LOCAL_METADATA_MAX_BYTES) {
+        // A one-byte overrun is undecidable until SQLite has produced the actual files.
         await expect(run).rejects.toThrow("memory profile metadata unavailable");
         expect(points).toEqual(["intent", "before-seal"]);
         expect(await resumePurge(f.base)).toMatchObject({ discarded: true });
+        assertNoStage(f.base, before);
       } else {
         expect(await run).toMatchObject({ removed: approved.remove });
         if (!target) base = actual;
