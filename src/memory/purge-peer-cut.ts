@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { previewOwnedPurgeSources, previewPurgeSources } from "./sync-placement-capture.ts";
 import { withPlacementActivationFences } from "./sync-placement-activation-locks.ts";
 import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 import { canonicalJSON, hashJSON, writeProfileJSON } from "./generation.ts";
@@ -89,11 +89,11 @@ export async function confirmPeerPurgeChain(home: string, bytes: Uint8Array, rea
     result = await applyPurge(home, plan, {}, pending.announcement.removed);
   }
   if (!result) return unavailable();
-  const cut = readFinishedRemotePurge(home), source = previewSyncPlacementSources(home);
+  const cut = readFinishedRemotePurge(home), source = previewPurgeSources(home);
   if (source.activeHead !== cut.successor.epoch) return unavailable();
   await withPlacementActivationFences(home, source.directories, async (_mutation, owner) => {
     await compare();
-    const verified = previewOwnedSyncPlacementSources(home, owner);
+    const verified = previewOwnedPurgeSources(home, owner);
     if (verified.activeHead !== cut.successor.epoch || readFinishedRemotePurge(home).localReceipt !== cut.localReceipt) return unavailable();
     const body = { schema: "agent-mem.peer-purge-chain-receipt/v1", commits, localReceipt: cut.localReceipt };
     writeProfileJSON(join(home, chainReceiptFile), { ...body, seal: hashJSON(body) });

@@ -478,10 +478,10 @@ function purgeSourceProof({ home, base, activeHead, markerHash, directories, ass
 export function previewPurgeSources(home: string, visit: PurgeVisitor = () => {}) {
   return purgeSourceProof(previewSources(home, undefined, undefined, { purge: visit }));
 }
-export function previewOwnedPurgeSources(home: string, owner: PlacementActivationOwner, visit: PurgeVisitor, retain: RetainReplaySegment) {
+export function previewOwnedPurgeSources(home: string, owner: PlacementActivationOwner, visit: PurgeVisitor = () => {}, retain?: RetainReplaySegment) {
   assertPlacementActivationOwner(owner, home);
   const projectBytes = new Map<string, number>();
-  return { ...purgeSourceProof(previewSources(home, owner, retain, { purge: visit, projectBytes })), projectBytes };
+  return { ...purgeSourceProof(previewSources(home, owner, retain, { purge: visit, projectBytes: retain && projectBytes })), projectBytes };
 }
 /** Read-only selected source facts for an offline prospective checkpoint preview; no writer authority. */
 export function previewSelectedSyncPlacementSources(home: string, selected: readonly PlacementRealm[]): PlacementSourcePreview {

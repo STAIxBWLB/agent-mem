@@ -124,7 +124,9 @@ for (const competitor of [false, true]) test(competitor
         get() { touched = true; return detail; },
       });
       const nested = Object.defineProperty({ ...detail }, "kind", { get() { touched = true; return detail.kind; } });
+      const inherited = Object.create(new Proxy({}, { getPrototypeOf() { throw Error("unreadable prototype"); } }));
       for (const error of [new Error(historyMessage), { code: "bound", bound: detail }, accessor, new ShardHistoryError("bound", nested),
+        inherited, new ShardHistoryError("bound", Object.create(detail)),
         new Proxy(typed, {}), new ShardHistoryError("bound", new Proxy(detail, {})), new ShardHistoryError("bound"),
         ...["object-bytes", "graph-objects", "graph-bytes"].map(kind => new ShardHistoryError("bound", { ...detail, kind }))]) {
         await expect(previewRemotePurge({ ...port, history: async () => { throw error; } })).rejects.toThrow("coverage or policy unverified");
@@ -168,7 +170,7 @@ for (const competitor of [false, true]) test(competitor
   } finally { fixture.close(); rmSync(root, { recursive: true, force: true }); }
 }, 60_000);
 
-const historyMessage = "Remote purge refused (coverage or policy unverified); reconcile the remote and run amem purge remote --out with a new plan file.";
+const historyMessage = "Remote purge refused (published history exceeds the 20,000-row limit). Use the manual remote move in docs/purge.md.";
 
 test("#1277 configured remote counts physical history across realms before any publication", async () => {
   const f = await placementActivationFixture(1, 0);
