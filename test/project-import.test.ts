@@ -373,6 +373,19 @@ test("JSONL uses authored rows so task, demotion, supersession and alias state c
   expect(restored.portableNotes(project).map(note => note.id).sort()).toEqual([task, old, replacement, demoted, aliased, original.list({ includeSuperseded: true }).find(view => view.title === "Portable decision")!.id].sort());
 });
 
+test("#1291 a preference matching an earlier legacy import does not require a floor", async () => {
+  const { dir, store } = await portableHome("legacy");
+  const first = noteBody({ at: "2024-12-31T00:00:00.000Z", source: "claude-mem", kind: "decision" });
+  const preference = { ...first, kind: "preference", peer: "person" };
+  const opts = { project, from: await craftedFile(dir, "matched.jsonl", [first, preference]), policy: () => true };
+  const preview = await importProject(store, opts);
+  expect(preview).toMatchObject({ read: 2, wouldAdd: 1, skipped: { invalid: 0 } });
+  expect(preview.warnings.join(" ")).not.toContain(raisePreference);
+  expect((await importProject(store, { ...opts, confirm: true })).added).toBe(1);
+  expect(store.portableNotes(project).map(row => row.id)).toEqual([craftedId(first)]);
+  expect((await importProject(store, opts)).warnings.join(" ")).not.toContain(raisePreference);
+});
+
 test("#1291 split CLI checks shared preferences before writing to either store", async () => {
   const { dir, base } = home("split-preference"), previous = process.env.AMEM_HOME;
   new MemoryStore({ memoryDir: base, deferPromotions: true }).close();
@@ -391,7 +404,9 @@ test("#1291 split CLI checks shared preferences before writing to either store",
     expect(filtered.warnings.join(" ")).not.toContain(raisePreference);
     args.push("--allow-shared");
     expect((await runCli(args, ctx)).replace(/\s+/g, " ")).toContain(raisePreference);
-    expect(JSON.parse(await runCli([...args, "--json"], ctx))).toMatchObject({ wouldAdd: 2 });
+    const preview = JSON.parse(await runCli([...args, "--json"], ctx));
+    expect(preview.wouldAdd).toBe(2);
+    expect(preview.warnings).toContainEqual(expect.stringContaining(raisePreference + " --confirm"));
     await expect(runCli([...args, "--confirm"], ctx)).rejects.toThrow(preferenceRefusal);
     expect(logs()).toEqual(before);
     preferenceFloor(base, "curated");

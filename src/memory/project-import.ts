@@ -3,10 +3,11 @@ import { constants, createReadStream, fstatSync, openSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 import { legacyEntries } from "./bridge.ts";
+import { PREFERENCE_MIN_READER } from "./formats.ts";
 import { stripPrivateDeep, stripPrivateSpans } from "./private-spans.ts";
 import { EXPORT_SCHEMA } from "./project-export.ts";
 import { aliasedKeys } from "./shard.ts";
-import { looksSecret, STORED_NOTES, type MemoryStore, type NoteInput } from "./store.ts";
+import { IMPORT_PREFERENCE_ERROR, looksSecret, STORED_NOTES, type MemoryStore, type NoteInput } from "./store.ts";
 
 export const PROJECT_IMPORT_MAX_BYTES = 64 * 1024 * 1024;
 export const PROJECT_IMPORT_MAX_LINE_BYTES = 64 * 1024;
@@ -227,8 +228,17 @@ export async function importProject(store: MemoryStore, opts: {
       additions.push(row);
     }
     result.wouldAdd = additions.length;
+    if (opts.confirm === true) store.assertImportable([...accepted.values()].map(imported => imported.note));
+    for (const { note } of additions) {
+      const error = store[IMPORT_PREFERENCE_ERROR](note);
+      if (!error) continue;
+      if (opts.confirm === true) throw error;
+      // The write refusal names the home. Keep the preview warning independent of local paths.
+      const raise = `amem formats raise curated ${PREFERENCE_MIN_READER}`;
+      result.warnings.push(`A new preference needs a curated or home format floor of at least ${PREFERENCE_MIN_READER}. Import with --confirm would stop before writing any notes. Upgrade every host sharing this home, preview ${raise}, then run ${raise} --confirm.`);
+      break;
+    }
     if (opts.confirm === true) {
-      store.assertImportable([...accepted.values()].map(imported => imported.note));
       for (const imported of additions) {
         const written = store.importNote(imported.note, imported.at, { machine: imported.machine, expectedId: imported.id });
         if (written.added) result.added++;

@@ -386,6 +386,7 @@ function readLeaseAdmission(waitMs: number, deadline = readDeadline()): { busyTi
 
 /** Internal to project transfer. Hidden authored rows must never become portable by default. */
 export const STORED_NOTES = Symbol("stored note lookup");
+export const IMPORT_PREFERENCE_ERROR = Symbol("import preference floor check");
 
 export class MemoryStore {
   private curatedParent?: MemoryStore;
@@ -925,8 +926,13 @@ export class MemoryStore {
    */
   private assertPreferenceWritable(body: Omit<Entry, "id">): void {
     if (body.op !== "note" || (body as { kind?: unknown }).kind !== "preference") return;
+    const error = this.preferenceFloorError();
+    if (error) throw error;
+  }
+
+  private preferenceFloorError(): Error | undefined {
     if (formatFloorAtLeast(this.profile.home, "curated", PREFERENCE_MIN_READER)) return;
-    throw new Error(`a preference note needs a curated or home format floor of at least ${PREFERENCE_MIN_READER} on this memory home: an older amem reader sharing it drops the row and refuses its whole sync publish over one. Upgrade every host that shares this home, then ${floorRaiseHint(this.profile.home, "curated", PREFERENCE_MIN_READER)}; see docs/contracts.md, "Versions on one machine (#199)".`);
+    return new Error(`a preference note needs a curated or home format floor of at least ${PREFERENCE_MIN_READER} on this memory home: an older amem reader sharing it drops the row and refuses its whole sync publish over one. Upgrade every host that shares this home, then ${floorRaiseHint(this.profile.home, "curated", PREFERENCE_MIN_READER)}; see docs/contracts.md, "Versions on one machine (#199)".`);
   }
 
   private appendBody(body: Omit<Entry, "id">, local: boolean, beforeWrite?: () => void): string {
@@ -993,6 +999,11 @@ export class MemoryStore {
   /** Check every import route before a multi-row caller appends; never creates a missing alias shard. */
   assertImportable(notes: Iterable<NoteInput>): void {
     for (const note of notes) this.importOwner(note);
+  }
+
+  /** Only for pending additions. The actual owner checks the floor again in importNote. */
+  [IMPORT_PREFERENCE_ERROR](note: NoteInput): Error | undefined {
+    if (note.kind === "preference") return this.importOwner(note).preferenceFloorError();
   }
 
   /**
