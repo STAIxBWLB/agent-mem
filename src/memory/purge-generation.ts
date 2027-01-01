@@ -658,7 +658,7 @@ function pricePurgeCut({ current, generation, manifest, view, machine, measured,
   json("shards.json", scratchShards, 1);
 
   const descriptor = generationDescriptor(generation), dev = String(lstatSync(home, { bigint: true }).dev);
-  let totalRows = 0, totalBytes = 0, index = 0;
+  let totalBytes = 0, index = 0;
   for (const realm of manifest.realms) {
     const dir = replayRealmPath(realm);
     scopeObjects = 0;
@@ -674,7 +674,6 @@ function pricePurgeCut({ current, generation, manifest, view, machine, measured,
       if (segment.source !== "generation") sources.push({ source: segment.source, path: segment.path,
         offset: file.bytes, hash: file.hash, tailBytes: 0, stamp: JSON.stringify([dev, "0", String(file.bytes), "0", "0"]) });
     }
-    totalRows += rows;
     totalBytes += bytes;
     requireSize(rows <= PLACEMENT_CAPTURE_MAX_ROWS && bytes <= PLACEMENT_CAPTURE_MAX_SOURCE_BYTES);
     if (realm.scope === "project") add(dir + "/project.json", current.projectBytes.get(join(home, dir)) ?? unavailable(), 2);
@@ -686,7 +685,7 @@ function pricePurgeCut({ current, generation, manifest, view, machine, measured,
   }
   if (index !== manifest.files.length) return unavailable();
   // A fresh walk reads at most twice the admitted bytes. No publisher boundary is copied.
-  requireSize(index <= PLACEMENT_CAPTURE_MAX_FILES && totalRows <= PLACEMENT_CAPTURE_MAX_ROWS && totalBytes <= PLACEMENT_CAPTURE_MAX_SOURCE_BYTES);
+  requireSize(index <= PLACEMENT_CAPTURE_MAX_FILES && totalBytes <= PLACEMENT_CAPTURE_MAX_SOURCE_BYTES);
 
   const epochHash = widthHash, homeHash = base.homeHash;
   const plan = planSyncPlacementActivation({ ...base, profile, shards: scratchShards, writers: measured.writers, legacySyncQuiesced: true }, epochHash);

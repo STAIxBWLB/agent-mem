@@ -30,7 +30,7 @@ import { PLACEMENT_SOURCE_MAX_BYTES, PLACEMENT_SOURCE_MAX_ROWS } from "./sync-pl
 import { cooperativeYield } from "./sync-placement-yield.ts";
 import { projectDirectorySnapshot, projectDirectorySourceFacts, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, ProjectDirectoryBoundError } from "./sync-placement-project-directories.ts";
 
-/** Home-wide source capture ceilings. Every file is read twice (bytes, then a stable recheck), so the read budget is 2x. */
+/** The byte ceiling spans the home. Each file is read twice (bytes, then a stable recheck). */
 export const PLACEMENT_CAPTURE_MAX_SOURCE_BYTES = PLACEMENT_SOURCE_MAX_BYTES, PLACEMENT_CAPTURE_MAX_ROWS = PLACEMENT_SOURCE_MAX_ROWS;
 /** Source capture refusal before any effect. Code stays "bound" for existing callers; the message names the phase and bound. */
 export class PlacementSourceBoundError extends SyncPlacementJournalError {
@@ -174,11 +174,12 @@ function sourceRecheck(home: string, root: BigIntStats, checks: readonly (() => 
   };
 }
 
-/** ponytail: capture holds the whole home in memory, capped at 16 metadata objects per scope, 4096 and 8 MiB of
- * metadata across the home, 2048 project directory entries, 256 captured/selected realms and 64 MiB/20000 source
- * rows across all realms (#414 raised 8 MiB; a 23 MB/10,248-row home was refused).
+/** ponytail: ordinary previews retain up to 20,000 physical nonblank source rows across all captured realms.
+ * Writer renewal and purge count 20,000 rows per complete realm. All walks keep the 64 MiB source limit across
+ * realms (#414 raised it from 8 MiB after a 23 MB/10,248-row home was refused). Capture allows 16 metadata
+ * objects per scope, 4,096 objects and 8 MiB of metadata per home, 2,048 project directory entries and 256 realms.
  * #550 measured 250 activated realms (about 2,250 objects) at 257 ms and +15 MB RSS. Larger homes need a reviewed
- * chunked/streaming activation proof; no input is silently omitted at this ceiling. */
+ * streaming activation proof. Capture refuses incomplete coverage. */
 function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment, consumer?: SourceConsumer): Generator<void, PlacementSourcePreview, void> {
   const { renewal, purge } = consumer ?? {};
   let selection: PlacementRealm[] | undefined;
@@ -379,7 +380,6 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     }
     if (renewal) {
       special.clear();
-      reader.resetRealmRows();
     } else {
       if (!purge) sourceRowsByRealm.set(canonicalJSON(identity), [...presence.values()]);
       for (const source of presence.values()) {
@@ -391,9 +391,9 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
         } else rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
           intrinsicLocal: source.row.op === "settle" || source.row.op === "note" && source.row.tier === "short" });
       }
-      // Purge counts every physical line across the home, even after releasing this realm.
-      if (purge) reader.clearPrefixes();
     }
+    // The generation and both legacy folders share one physical row allowance.
+    if (renewal || purge) reader.resetRealmRows();
     const bindingHash = hashJSON(facts.slice(beforeFacts));
     realms.push({ ...identity, bindingHash });
   };

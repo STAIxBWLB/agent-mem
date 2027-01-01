@@ -233,18 +233,16 @@ test("#1277 configured remote counts physical history across realms before any p
   } finally { f.close(); }
 }, 120_000);
 
-// The cut in the configured fixture leaves one project row. Exercise the same
-// operation with 20,000 physical rows across two realms and one additional row.
+// One project row survives the cut. With a full user realm, publication and deletion
+// must admit 20,001 local rows and still refuse the next row in that user realm.
 async function atSourceWindow<T>(home: string, note: NoteEntry, inside: () => Promise<T>, ownedOverflow: () => Promise<void>, outside: () => Promise<void>) {
   const { id: _id, ...body } = note;
   const shared = { ...body, scope: "shared" as const };
-  const project = join(home, "projects", shardKeyHash(note.project), "log", "window.jsonl");
   const user = join(home, "user", "log", "window.jsonl"), overflow = join(home, "user", "log", "overflow.jsonl");
   const line = canonicalJSON({ ...shared, id: entryId(shared) }) + "\n";
   const create = { flag: "wx", mode: 0o600 };
   try {
-    writeFileSync(project, (canonicalJSON(note) + "\n").repeat(9999), create);
-    writeFileSync(user, line.repeat(10_000), create);
+    writeFileSync(user, line.repeat(20_000), create);
     const result = await inside();
     const enter = locks.withPlacementActivationFences;
     const fence = spyOn(locks, "withPlacementActivationFences").mockImplementationOnce((root, dirs, work) => {
@@ -258,7 +256,7 @@ async function atSourceWindow<T>(home: string, note: NoteEntry, inside: () => Pr
     await outside();
     return result;
   } finally {
-    for (const file of [overflow, user, project]) rmSync(file, { force: true });
+    for (const file of [overflow, user]) rmSync(file, { force: true });
   }
 }
 

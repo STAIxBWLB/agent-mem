@@ -58,7 +58,7 @@ test("purge preview seals the exact target and promotion closure without modifyi
 }, 30_000);
 
 test("compact closure links earlier and later projects across more than 20,000 entries", () => {
-  // Exercise only the graph. The home-wide source walk must still refuse at physical row 20,001.
+  // Exercise the global graph independently of the per-realm source windows.
   const evidence = purgeEvidence();
   const note = (project: string, text: string, promotedFrom?: string) => {
     const body: Omit<NoteEntry, "id"> = { ...inspectionNote(text, project), schema: MEMORY_SCHEMA,
