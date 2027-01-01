@@ -20,6 +20,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - `amem purge remote --rebind --confirm` now checks again under lock for local entries that depend on a removed row. If a writer added one after preview, confirmation reports its full ID and leaves the binding files unchanged. See [rebind recovery](docs/purge.md#confirm-a-peer-cut-and-rebind-to-the-successor). Part of #1277.
 
+- `amem project import` now restores notes whose original or superseded note was left out of a portable JSONL file. It reports unresolved links, rejects dependents of refused rows and checks promotion chains for local forgets. JSONL export withholds a promoted copy if its stored original fails the screen. Refs #1285.
+
 - Same-epoch writer renewal on an active, sealed home can now verify more than 20,000 nonblank source rows in total. The 20,000-row limit applies to each complete realm (the user realm or one project) and the check reads one realm at a time. The whole home must still fit within 64 MiB of source data and 20,000 file entries. Initial activation, admission, publication and purge keep their limits, and storage and wire formats are unchanged. Refs #1276.
 
 ## 0.71.1

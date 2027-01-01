@@ -2,14 +2,17 @@ import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
 import { checkedEntry } from "../src/memory/bridge.ts";
+import { migrate } from "../src/memory/migrate.ts";
+import { decodeShardPack, encodeShardPacks } from "../src/memory/shard-sync-format.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { syncOutboundContent } from "../src/memory/sync-screen.ts";
 import { exportProject } from "../src/memory/project-export.ts";
 import { importProject } from "../src/memory/project-import.ts";
 import { appendAlias, ensureShardDescriptor, shardDir } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
-import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteEntry } from "../src/memory/store.ts";
+import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteEntry, type NoteInput } from "../src/memory/store.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -25,6 +28,115 @@ function populate(dir: string, base: string): MemoryStore {
   cleanup.push(() => store.close());
   store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "kimi", source: "person", title: "Portable decision", text: "Keep the original entry identity.", about: ["path:src/memory/store.ts"] });
   return store;
+}
+
+type Storage = "legacy" | "generation";
+async function portableHome(storage: Storage) {
+  const { dir, base } = home("portable-relations");
+  ensureShardDescriptor(base, project);
+  if (storage === "generation") {
+    new MemoryStore({ memoryDir: base, deferPromotions: true }).close();
+    await migrate({ memoryDir: base, mode: "apply", generation: "a".repeat(32), authorizedPerson: true, tty: true });
+  }
+  let now = Date.parse("2025-01-01T00:00:00.000Z");
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true, now: () => now });
+  cleanup.push(() => store.close());
+  expect(store.profile.kind).toBe(storage === "legacy" ? "shared-v1" : "generation");
+  const note = (text: string, extra: Partial<NoteInput> = {}) => store.note({ op: "note", project, scope: "project",
+    tier: "short", kind: "decision", peer: "person", source: "person", text, about: [], ...extra });
+  const file = join(dir, "portable.jsonl");
+  return { store, note, file, dir, base, advance() { now += 2000; } };
+}
+
+function seedStored(store: MemoryStore, row: NoteEntry) {
+  const { schema: _schema, id, at, machine, ...note } = row;
+  expect(store.importNote(note, at, { machine, expectedId: id })).toEqual({ id, added: true });
+  store.refresh();
+}
+
+for (const storage of ["legacy", "generation"] as const) {
+  test(`#1285 ${storage} preserves a forgotten origin across two promotions`, async () => {
+    const source = await portableHome(storage);
+    const a = source.note("Twice promoted");
+    const original = source.store.portableNotes(project)[0]!;
+    const b = source.store.promote(a, "person", project)!;
+    const middle = source.store.portableNotes(project)[0]!;
+    source.store.demote(b, "person", project);
+    const c = source.store.promote(b, "person", project)!;
+    const last = source.store.portableNotes(project)[0]!;
+    const identity = { at: original.at, machine: original.machine, text: original.text };
+    expect(original.id).toBe(a);
+    expect(middle).toMatchObject({ id: b, promotedFrom: a, ...identity });
+    expect(last).toMatchObject({ id: c, promotedFrom: b, ...identity });
+    expect(new Set([a, b, c]).size).toBe(3);
+    expect((await exportProject(source.base, project, { to: source.file, format: "jsonl" })).counts.curated).toBe(1);
+    const { id: _b, ...bBody } = middle, { id: _c, ...cBody } = last;
+    const withMiddle = await craftedFile(source.dir, "with-middle.jsonl", [cBody, bBody]);
+    const options = { project, policy: () => true, confirm: true };
+    const outcomes = [];
+    for (const where of ["absent", "stored", "file"] as const) {
+      const { store } = await portableHome(storage);
+      seedStored(store, original);
+      expect(store.forget(a, "person", project)?.id).toBe(a);
+      if (where === "stored") seedStored(store, middle);
+      expect(store.list()).toEqual([]);
+      const result = await importProject(store, { ...options, from: where === "file" ? withMiddle : source.file });
+      expect(store.list({ includeSuperseded: true }), where).toEqual([]);
+      store.rebuild();
+      expect(store.get(c, project), where).toBeUndefined();
+      outcomes.push([where, result.added, result.skipped.invalid, result.unresolvedTargets]);
+    }
+    // The direct copy B can be stored because the existing forget already hides it.
+    expect(outcomes).toEqual([["absent", 0, 1, 0], ["stored", 0, 1, 0], ["file", 1, 1, 0]]);
+    const empty = await portableHome(storage);
+    expect(await importProject(empty.store, { ...options, from: source.file })).toMatchObject({ added: 1, unresolvedTargets: 1 });
+    expect(empty.store.portableNotes(project)).toEqual([last]);
+  }, 30_000);
+
+  test(`#1285 ${storage} screens the stored original of a promoted JSONL copy`, async () => {
+    const source = await portableHome(storage);
+    const hidden = source.note("A denied original"), allowed = source.note("An allowed original");
+    const deniedCopy = source.store.promote(hidden, "person")!, allowedCopy = source.store.promote(allowed, "person")!;
+    const policy = { screen: async (value: unknown) => (value as { id?: string }).id !== hidden };
+    expect(await exportProject(source.base, project, { to: source.file, format: "jsonl", policy }))
+      .toMatchObject({ counts: { curated: 1 }, withheld: 1 });
+    const rows = readFileSync(source.file, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(rows.filter(row => row.type === "curated").map(row => row.value.id)).toEqual([allowedCopy]);
+    expect(rows.at(-1)).toMatchObject({ type: "counts", withheld: 1 });
+    expect(JSON.stringify(rows)).not.toContain(deniedCopy);
+    expect(JSON.stringify(rows)).not.toContain("A denied original");
+  });
+
+  test(`#1285 ${storage} round-trips all five live notes without their hidden or expired originals`, async () => {
+    const source = await portableHome(storage), target = await portableHome(storage);
+    const expires = "2025-01-01T00:00:01.000Z";
+    const hidden = source.note("Promoted"), expiring = source.note("Promoted before expiry", { expires });
+    const replaced = source.note("Promoted and superseded"), expired = source.note("Expired", { expires });
+    const first = source.store.promote(hidden, "person")!, second = source.store.promote(expiring, "person")!;
+    const third = source.store.promote(replaced, "person")!;
+    const fourth = source.note("Replaces a copy", { tier: "long", supersedes: third });
+    const fifth = source.note("Replaces an expired note", { tier: "long", supersedes: expired });
+    const forgotten = source.store.promote(source.note("Forgotten copy"), "person")!;
+    expect(source.store.forget(forgotten, "person")?.id).toBe(forgotten);
+    source.advance();
+    const expected = source.store.portableNotes(project);
+    expect(expected.map(row => row.id).sort()).toEqual([first, second, third, fourth, fifth].sort());
+    expect(source.store.get(third, project)?.supersededBy).toBe(fourth);
+    expect(await exportProject(source.base, project, { to: source.file, format: "jsonl" })).toMatchObject({ counts: { curated: 5 }, withheld: 0 });
+    expect(readFileSync(source.file, "utf8")).not.toContain("Forgotten copy");
+    const options = { project, from: source.file, policy: () => true, confirm: true };
+    // The original home still stores all four targets, including the expired row outside the live index.
+    expect(await importProject(source.store, { ...options, confirm: false })).toMatchObject({ unresolvedTargets: 0 });
+    expect(await importProject(target.store, options)).toMatchObject({ read: 5, added: 5, skipped: { invalid: 0 }, unresolvedTargets: 4 });
+    target.store.rebuild();
+    expect(target.store.portableNotes(project)).toEqual(expected);
+    expect(target.store.get(forgotten, project)).toBeUndefined();
+    const packs = encodeShardPacks(expected);
+    const decoded = [...packs].flatMap(([name, bytes]) => decodeShardPack(name, bytes, { scope: "project", key: project }, "a".repeat(32)));
+    expect(decoded).toHaveLength(5);
+    expect(decoded).toEqual(expect.arrayContaining(expected));
+    expect(await importProject(target.store, options)).toMatchObject({ added: 0, unresolvedTargets: 4 });
+  }, 30_000);
 }
 
 test("JSONL export re-imports curated notes with the same entry ids and is idempotent", async () => {
@@ -231,7 +343,7 @@ async function craftedFile(dir: string, name: string, bodies: Record<string, unk
   return file;
 }
 
-test("preview reports provenance and validation refuses external relations, future rows, unknown fields and normalized identities before any append", async () => {
+test("preview accepts a stored external target and refuses future rows, unknown fields and normalized identities before any append", async () => {
   const target = home("security-target"), restored = new MemoryStore({ home: target.dir, deferPromotions: true });
   cleanup.push(() => restored.close());
   const existing = restored.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", text: "Existing person note", about: [] });
@@ -246,13 +358,13 @@ test("preview reports provenance and validation refuses external relations, futu
     noteBody({ text: "x".repeat(5000) }),
   ]);
   const preview = await importProject(restored, { from: file, project, policy: () => true });
-  expect(preview).toMatchObject({ applied: false, read: 8, added: 0, wouldAdd: 2, skipped: { invalid: 6 },
-    provenance: { source: { person: 1, hub: 1 }, peer: { legacy: 1, agent: 1 }, scope: { project: 2 }, machine: { crafted: 2 } } });
+  expect(preview).toMatchObject({ applied: false, read: 8, added: 0, wouldAdd: 3, unresolvedTargets: 0, skipped: { invalid: 5 },
+    provenance: { source: { person: 2, hub: 1 }, peer: { legacy: 2, agent: 1 }, scope: { project: 3 }, machine: { crafted: 3 } } });
   expect(restored.list({ includeSuperseded: true }).map(note => note.id)).toEqual([existing]);
   expect(restored.get(existing, project)?.text).toBe("Existing person note");
   const applied = await importProject(restored, { from: file, project, policy: () => true, confirm: true });
-  expect(applied).toMatchObject({ applied: true, added: 2, wouldAdd: 2, skipped: { invalid: 6 } });
-  expect(restored.list({ includeSuperseded: true })).toHaveLength(3);
+  expect(applied).toMatchObject({ applied: true, added: 3, wouldAdd: 3, unresolvedTargets: 0, skipped: { invalid: 5 } });
+  expect(restored.list({ includeSuperseded: true })).toHaveLength(4);
   expect(restored.list({ includeSuperseded: true }).some(note => note.text.includes("Private"))).toBe(false);
   expect(applied.warnings.join(" ")).toMatch(/Supersede, demote, settle and forget operations are not exported/);
 });
@@ -280,6 +392,73 @@ for (const reversed of [false, true]) test(`policy-refused relation targets inva
   expect(restored.portableNotes(project)).toEqual([]);
   expect(await importProject(restored, { from: file, project, policy, confirm: true })).toMatchObject({ added: 1, skipped: { invalid: 2, policy: 1 } });
   expect(restored.portableNotes(project).map(note => note.text)).toEqual(["Independent accepted row"]);
+});
+
+const craftedId = (body: Record<string, unknown>) => entryId(body as unknown as Omit<NoteEntry, "id">);
+
+test("#1285 a missing parent needs an exact forgotten match and blocks dependents in either order", async () => {
+  const target = home("forgotten-match"), store = new MemoryStore({ home: target.dir, deferPromotions: true });
+  cleanup.push(() => store.close());
+  const original = noteBody(), id = craftedId(original), missing = "f".repeat(32);
+  seedStored(store, { ...original, id } as NoteEntry);
+  expect(store.forget(id, "person", project)?.id).toBe(id);
+  const copy = noteBody({ promotedFrom: missing }), dependent = noteBody({ supersedes: craftedId(copy) });
+  const others = [{ machine: "different" }, { at: "2026-01-01T00:00:01.000Z" }, { text: "Different" }]
+    .map(change => ({ ...copy, ...change }));
+  for (const reversed of [false, true]) {
+    const rows = [copy, dependent, ...others], from = await craftedFile(target.dir, "matching.jsonl", reversed ? rows.reverse() : rows);
+    expect(await importProject(store, { project, from, policy: () => true, confirm: reversed })).toMatchObject({
+      skipped: { invalid: 2 }, added: reversed ? 3 : 0, unresolvedTargets: 3,
+    });
+  }
+  expect(store.portableNotes(project).map(row => row.id).sort()).toEqual(others.map(craftedId).sort());
+});
+
+for (const reversed of [false, true]) test(`#1285 read and secret refusals propagate across both links, reversed=${reversed}`, async () => {
+  const target = home("read-refused"), store = new MemoryStore({ home: target.dir, deferPromotions: true });
+  cleanup.push(() => store.close());
+  const rows = [noteBody({ expires: "bad" }), noteBody({ scope: "shared" }), noteBody({ text: "password=synthetic-example" })]
+    .flatMap(parent => {
+      const child = noteBody({ promotedFrom: craftedId(parent) });
+      return [parent, child, noteBody({ supersedes: craftedId(child) })];
+    });
+  rows.push(noteBody({ text: "Independent" }));
+  const from = await craftedFile(target.dir, "read-refused.jsonl", reversed ? rows.reverse() : rows);
+  const opts = { from, project, policy: () => true };
+  expect(await importProject(store, opts)).toMatchObject({ wouldAdd: 1, skipped: { invalid: 8, policy: 1 } });
+  expect(await importProject(store, { ...opts, confirm: true })).toMatchObject({ added: 1, skipped: { invalid: 8, policy: 1 } });
+  expect(store.portableNotes(project).map(row => row.text)).toEqual(["Independent"]);
+});
+
+test("#1285 unreadable lines block external links and dependents with a content-free warning", async () => {
+  for (const bad of ["{private-marker", JSON.stringify({ private: "x".repeat(65536) })]) {
+    const target = home("unreadable"), store = new MemoryStore({ home: target.dir, deferPromotions: true });
+    cleanup.push(() => store.close());
+    const external = noteBody({ promotedFrom: "e".repeat(32) }), independent = noteBody({ text: "Independent" });
+    const from = await craftedFile(target.dir, "unreadable.jsonl", [noteBody({ supersedes: craftedId(external) }), external,
+      independent, noteBody({ text: "Internal", supersedes: craftedId(independent) })]);
+    appendFileSync(from, bad + "\n");
+    const result = await importProject(store, { from, project, confirm: true, policy: () => true });
+    expect(result).toMatchObject({ added: 2, skipped: { invalid: 3 }, unresolvedTargets: 0 });
+    expect(result.warnings).toContain("Unreadable or oversized lines may hide a target. Notes with links outside this file and their dependents were skipped.");
+    expect(result.warnings.join(" ")).not.toMatch(/private-marker|e{32}|x{100}/);
+    expect(store.portableNotes(project).map(row => row.text).sort()).toEqual(["Independent", "Internal"]);
+  }
+});
+
+test("#1285 CLI counts accepted notes with an unresolved target once each", async () => {
+  const target = home("unresolved"), before = process.env.AMEM_HOME;
+  const from = await craftedFile(target.dir, "unresolved.jsonl", [noteBody({ promotedFrom: "1".repeat(32), supersedes: "2".repeat(32) })]);
+  // A JSON null is an invalid record, but cannot hide an unknown curated ID.
+  appendFileSync(from, "null\n");
+  try {
+    process.env.AMEM_HOME = target.base;
+    const args = ["project", "import", project, "--from", from], ctx = { cwd: target.dir, env: {}, stdinTTY: false };
+    expect((await runCli(args, ctx)).replace(/\s+/g, " ")).toContain("1 accepted note with an unresolved target");
+    expect(JSON.parse(await runCli([...args, "--confirm", "--json"], ctx))).toMatchObject({
+      added: 1, unresolvedTargets: 1, skipped: { invalid: 1 }, warnings: [expect.stringContaining("not exported")],
+    });
+  } finally { if (before === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = before; }
 });
 
 test("shared scope requires an explicit person opt-in", async () => {
