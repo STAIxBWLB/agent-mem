@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.72.0
 
 ### Added
 
@@ -25,6 +25,17 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - `amem project import` now counts only new notes in its preview. Hidden originals and expired notes already in the log stay out of the count, and confirmation no longer appends expired notes a second time. Preview and confirmation leave pending promotions for a later command. Refs #1286.
 
 - Same-epoch writer renewal on an active, sealed home can now verify more than 20,000 nonblank source rows in total. The 20,000-row limit applies to each complete realm (the user realm or one project) and the check reads one realm at a time. The whole home must still fit within 64 MiB of source data and 20,000 file entries. Initial activation, admission, publication and purge keep their limits, and storage and wire formats are unchanged. Refs #1276.
+
+- The leak cleanup steps in [local bytes](docs/purge.md#3-local-bytes-if-they-must-go) now say that import restores promoted copies of a deleted note, so each copy that holds the leak must be deleted from the export too. Refs #1285.
+
+### Compatibility with N-1 (0.71.1)
+
+- **Runtime and setup.** The npm package still requires Bun 1.5.0 or later. Runtime dependencies are unchanged. Upgrade paired npm and executable installs together.
+- **Storage, capture and sync.** Both versions can share a memory home and a placement remote. No index version, table, format floor or wire format changes. On a shared home, 0.71.1 still refuses a writer renewal above 20,000 source rows in total, and its import can append expired notes again and skips notes whose link targets are absent. It can also propose a decided `fail` again.
+- **Purge.** The existing rule still applies: `amem purge --confirm --plan <file>` needs the curated and sync format floors to equal the running version. A plan saved with `--match-file` needs the same for capture and candidates. A home at floor 0.71.1 must be raised to 0.72.0 before 0.72.0 can confirm a purge, and 0.71.1 then refuses that home. Finish an interrupted purge with the version that started it before upgrading.
+- **Settings, MCP, hooks and plugin.** No changes.
+- **CLI and JSON.** `amem project import --json` adds `unresolvedTargets`, and `wouldAdd` now counts only new notes. An export edited to remove a note no longer drops its dependents on import. Scripts that relied on that must delete those rows from the file.
+- **Host API.** `HOST_API_VERSION` stays at 1. The root and `./platform` exports are unchanged. Refused locator write errors gain `step`. The dependency ranges in agent-hub 0.75.0, vault-mem 0.26.4 and agent-review 0.38.0 accept 0.72.0.
 
 ## 0.71.1
 

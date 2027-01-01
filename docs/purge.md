@@ -66,7 +66,7 @@ If you cannot accept a loss on that list, stop here and keep the masked row.
    ```
 
    Check each export's withheld counts: a row the privacy screen withholds is not in the file and will not be restored.
-4. In the export that holds the leak, **delete** the leaked note's line. Do not edit it: `amem project import` recomputes each row's id from its content and skips an edited row. Rows that point at the deleted one (a `supersedes` or `promotedFrom` relation) are skipped too, because their target is no longer in the file; the import preview counts them as `invalid` without ids, so find them by searching the export for the deleted id and decide whether to delete them as well.
+4. In the export that holds the leak, **delete** the leaked note's line. Do not edit it: `amem project import` recomputes each row's id from its content and skips an edited row. Import **restores** rows that point at the deleted one (a `supersedes` or `promotedFrom` relation) and counts them under `unresolvedTargets`, without ids. A promoted copy repeats the original's text, so leaving it in puts the leak into the new home. Search every export for the deleted id and for the leaked text, and delete each promoted copy and any other row that holds the leak. A row that only links to the deleted one can stay. Versions before 0.72.0 skipped those rows, so do not rely on import to drop them.
 5. **Rename** the old home aside (do not delete it), start from a fresh empty home, and for each exported project recreate its aliases there (`amem alias add <from-key> <to-key>` for each alias in the export header; import refuses without them), then preview and import it:
 
    ```sh
