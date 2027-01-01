@@ -347,6 +347,16 @@ for (const mode of ["exact", "passive overflow", "owned overflow", "changed cut"
       writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
       const first = pendingCut(planPurge(home, { entryId: f.allowed }).remove, "a");
       const last = pendingCut([{ id: "e".repeat(32), rowHash: "f".repeat(64) }], "b");
+      const survivors = [...previewSyncPlacementSources(home).rows.values()].map(item => item.row)
+        .filter(row => row.op === "note").filter(row => row.id !== f.allowed);
+      expect(survivors).toHaveLength(2);
+      const other = survivors.find(row => row.project !== f.project)!;
+      const log = join(home, "projects", shardKeyHash(other.project), "log");
+      const line = canonicalJSON(other) + "\n";
+      const fill = () => writeFileSync(join(log, "copies.jsonl"), line.repeat(19_999), { mode: 0o600, flag: "wx" });
+      const overflow = () => writeFileSync(join(log, "one-more.jsonl"), line, { mode: 0o600, flag: "wx" });
+      // The second project stays at 20,000 through both cuts. The first still has a survivor at rebind.
+      if (mode === "exact") fill();
       const chain = [first, last], plan = previewPeerPurgeChain(home, chain);
       const steps = chain.map(step => {
         const local = planPeerLocalPurge(home, step.announcement.removed);
@@ -356,21 +366,14 @@ for (const mode of ["exact", "passive overflow", "owned overflow", "changed cut"
       expect(canonicalPurgeBytes(plan)).toEqual(canonicalPurgeBytes({ ...body, seal: hashJSON(body) }));
       const read = async () => ({ pending: last, chain, remote: "9".repeat(64),
         advertisement: new Map([[purgeSuccessorRef(last.binding.successor.generation, "user"), "6".repeat(40)]]) });
-      const survivors = [...previewSyncPlacementSources(home).rows.values()].map(item => item.row)
-        .filter(row => row.op === "note").filter(row => row.id !== f.allowed);
-      expect(survivors).toHaveLength(2);
-      const overflow = () => writeFileSync(join(home, "projects", shardKeyHash(f.project), "log", "one-more.jsonl"),
-        canonicalJSON(survivors.find(row => row.project === f.project)) + "\n", { mode: 0o600, flag: "wx" });
       const bound = { bound: { kind: "rows", limit: 20_000, observed: 20_001 } };
-      // Both real cuts finish with one survivor per project. Grow only the two
-      // final receipt reads, so an earlier peer preview cannot mask their boundary.
+      // In the refusal cases, grow only the final receipt reads, after both real cuts.
       const finished = generation.readFinishedRemotePurge;
       let cuts = 0, reads = 0;
       const capture = spyOn(generation, "readFinishedRemotePurge").mockImplementation(root => {
         const cut = finished(root);
-        if (++cuts === 1 && mode !== "changed cut") {
-          for (const row of survivors) writeFileSync(join(home, "projects", shardKeyHash(row.project), "log", "copies.jsonl"),
-            (canonicalJSON(row) + "\n").repeat(9999), { mode: 0o600, flag: "wx" });
+        if (++cuts === 1 && (mode === "passive overflow" || mode === "owned overflow")) {
+          fill();
           if (mode === "passive overflow") overflow();
         }
         return cuts === 2 && mode === "changed cut" ? { ...cut, localReceipt: "0".repeat(64) } : cut;
@@ -390,6 +393,7 @@ for (const mode of ["exact", "passive overflow", "owned overflow", "changed cut"
           return;
         }
       } finally { capture.mockRestore(); }
+      expect(readFileSync(join(log, "copies.jsonl"), "utf8") === line.repeat(19_999)).toBe(true);
       const record = { schema: "agent-mem.peer-purge-chain-receipt/v1", commits: chain.map(step => step.commit), localReceipt: finished(home).localReceipt };
       expect(readFileSync(receipt).equals(canonicalPurgeBytes({ ...record, seal: hashJSON(record) }))).toBe(true);
       const rebind = await previewConfiguredSuccessorRebind(home, activationOwnRoot, read);

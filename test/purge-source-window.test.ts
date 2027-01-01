@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { appendFileSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { amemReaderVersion } from "../src/memory/formats.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
+import { applyPurge, readFinishedRemotePurge } from "../src/memory/purge-generation.ts";
 import { planPeerLocalPurge, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
 import { shardDir } from "../src/memory/shard.ts";
 import { entryId } from "../src/memory/store.ts";
@@ -36,7 +38,7 @@ function expectRowRefusal(home: string, run: () => unknown) {
   expect(inspectionFilesystemSnapshot(home)).toEqual(before);
 }
 
-test("#1277 purge replays 20,000 physical rows across five projects and refuses the next row", async () => {
+test("#1277 purge preserves the five-project plan and refuses row 20,001 within a project", async () => {
   const f = await placementActivationFixture(4, 0);
   try {
     await activateSyncPlacement(f.options("apply"));
@@ -86,16 +88,80 @@ test("#1277 purge replays 20,000 physical rows across five projects and refuses 
       expect(expected.size).toBe(0);
     });
 
-    // Step 5 of #1277 is expected to replace this home-wide refusal with per-realm admission.
+    // Ordinary capture still counts the whole home. Purge counts both legacy folders and the current log together.
     const dir = shardDir(f.base, target.project);
-    appendFileSync(join(dir, "log", target.machine + ".jsonl"), canonicalJSON(target) + "\n");
-    expect(segments(dir).rows).toBe(4_001);
+    const file = join(dir, "log", target.machine + ".jsonl"), line = canonicalJSON(target) + "\n";
+    appendFileSync(file, line);
+    expectRowRefusal(f.base, () => previewSyncPlacementSources(f.base));
+    expect(planPurge(f.base, input).remove).toEqual(plan.remove);
+    appendFileSync(file, line.repeat(16_000));
+    expect(segments(dir).rows).toBe(20_001);
     expectRowRefusal(f.base, () => planPurge(f.base, input));
     expectRowRefusal(f.base, () => planPeerLocalPurge(f.base, plan.remove));
     await withPlacementActivationFences(f.base, seed.directories, async (_mutation, owner) => {
       // Snapshot inside the fences so acquisition and release of the locks are outside the comparison.
       expectRowRefusal(f.base, () => revalidatePurgePlan(f.base, plan, owner));
     });
+    const before = inspectionFilesystemSnapshot(f.base);
+    await expect(applyPurge(f.base, plan)).rejects.toMatchObject({ bound: { kind: "rows", observed: 20_001, limit: 20_000 } });
+    expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+    expect(readdirSync(f.base).some(name => name === "purge-intent.json" || name.startsWith("purge-stage-"))).toBe(false);
+  } finally { f.close(); }
+}, 120_000);
+
+test("#1277 a confirmed cut keeps 20,001 survivors in order and the source byte limit spans realms", async () => {
+  const f = await placementActivationFixture();
+  try {
+    const home = f.base, user = join(home, "user"), project = shardDir(home, f.project);
+    await activateSyncPlacement(f.options("apply"));
+    writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
+    const notes = [...previewSyncPlacementSources(home).rows.values()].map(item => item.row).filter(row => row.op === "note");
+    const target = notes.find(row => row.id === f.allowed)!;
+    const { id, ...original } = notes.find(row => row.id === f.declined)!;
+    const shared = { ...original, scope: "shared" as const }, copy = { ...shared, promotedFrom: target.id };
+    const promoted = { ...copy, id: entryId(copy) };
+    const line = " " + canonicalJSON({ ...shared, id: entryId(shared) }) + "\r\n";
+    const log = join("log", original.machine + ".jsonl");
+    // Physical duplicates keep index construction cheap. The dependent is in a realm read before its original.
+    for (const root of ["legacy", "legacy-main"]) appendFileSync(join(user, root, log), line, { mode: 0o600 });
+    appendFileSync(join(user, log), line.repeat(9_999) + canonicalJSON(promoted) + "\n\n" + line.repeat(9_998), { mode: 0o600 });
+    const survivor = canonicalJSON({ ...original, id });
+    appendFileSync(join(project, log), survivor + "\n", { mode: 0o600 });
+    const expected = new Map<string, Buffer>();
+    for (const [dir, count] of [[user, 20_000], [project, 3]] as const) {
+      const input = segments(dir);
+      expect(input.rows).toBe(count);
+      for (const [file, lines] of input.files) {
+        const kept = lines.filter(row => !row || ![target.id, promoted.id].includes(JSON.parse(row).id));
+        expected.set(file, Buffer.from(kept.join("\n")));
+      }
+    }
+    const plan = planPurge(home, { entryId: target.id });
+    expect(plan.remove).toEqual([target, promoted].map(row => ({ id: row.id, rowHash: hashJSON(row) })).sort((a, b) => a.id.localeCompare(b.id)));
+    expect(planPeerLocalPurge(home, plan.remove).remove).toEqual(plan.remove);
+    expect(await applyPurge(home, plan)).toMatchObject({ removed: plan.remove });
+    expect(readFinishedRemotePurge(home).removed).toEqual(plan.remove);
+    let rows = 0;
+    for (const dir of [user, project]) {
+      const output = segments(dir);
+      rows += output.rows;
+      for (const [file, lines] of output.files) {
+        expect(expected.get(file)?.equals(Buffer.from(lines.join("\n"))), file).toBe(true);
+        expected.delete(file);
+      }
+    }
+    expect(rows).toBe(20_001);
+    expect(expected.size).toBe(0);
+
+    // Each realm still fits separately. The project alone adds 60 MiB in 15,360 nonblank rows.
+    const next = planPurge(home, { entryId: id });
+    writeFileSync(join(project, "log", "bulk.jsonl"), (survivor.padStart(4095) + "\n").repeat(15_360), { mode: 0o600 });
+    const before = inspectionFilesystemSnapshot(home);
+    const bound = { bound: { kind: "bytes", limit: 64 * 1024 * 1024 } };
+    expect(() => planPurge(home, { entryId: id })).toThrow(PlacementSourceBoundError);
+    await expect(applyPurge(home, next)).rejects.toMatchObject(bound);
+    expect(inspectionFilesystemSnapshot(home)).toEqual(before);
+    expect(readdirSync(home).some(name => name === "purge-intent.json" || name.startsWith("purge-stage-"))).toBe(false);
   } finally { f.close(); }
 }, 120_000);
 
