@@ -65,8 +65,8 @@ If you cannot accept a loss on that list, stop here and keep the masked row.
    amem project export <project-key> --to /path/outside/home/<project-key>.jsonl --format jsonl
    ```
 
-   Check each export's withheld counts: a row the privacy screen withholds is not in the file and will not be restored.
-4. In the export that holds the leak, **delete** the leaked note's line. Do not edit it: `amem project import` recomputes each row's id from its content and skips an edited row. Rows that point at the deleted one (a `supersedes` or `promotedFrom` relation) are skipped too, because their target is no longer in the file; the import preview counts them as `invalid` without ids, so find them by searching the export for the deleted id and decide whether to delete them as well.
+   Check each export's withheld counts: a row the privacy screen withholds is not in the file and will not be restored. A forgotten project cannot be exported. If you need its notes, keep the old home.
+4. In the export that holds the leak, **delete** the leaked note's line. Do not edit it: `amem project import` recomputes each row's id from its content and skips an edited row. Import **restores** rows that point at the deleted one (a `supersedes` or `promotedFrom` relation) and counts them under `unresolvedTargets`, without ids. A promoted copy repeats the original's text, so leaving it in puts the leak into the new home. Search every export for the deleted id and for the leaked text, and delete each promoted copy and any other row that holds the leak. A row that only links to the deleted one can stay. Versions before 0.72.0 skipped those rows, so do not rely on import to drop them.
 5. **Rename** the old home aside (do not delete it), start from a fresh empty home, and for each exported project recreate its aliases there (`amem alias add <from-key> <to-key>` for each alias in the export header; import refuses without them), then preview and import it:
 
    ```sh
@@ -81,7 +81,11 @@ If you cannot accept a loss on that list, stop here and keep the masked row.
    amem project import <project-key> --from /path/outside/home/<project-key>.jsonl --allow-shared --confirm
    ```
 
-   Check each preview's counts before `--confirm`.
+   Check each preview's counts and warnings before `--confirm`:
+
+   - A warning about unreadable or oversized lines means that rows pointing outside the file were skipped, including rows that step 4 says are restored. Import reads lines of up to 64 KiB. Work lists and goals are not imported, so delete an oversized work list or goal line from the export and preview again. If the line is a note or cannot be read, keep the old home.
+   - If an export holds `preference` notes, the new home needs a `curated` format floor of at least 0.25.0. Preview `amem formats raise curated 0.25.0`, then run it with `--confirm`. The import preview does not check this. Without the floor, `--confirm` stops at the first new `preference` note and keeps the notes it already added. Raise the floor and run the same import again to add the rest.
+
 6. Compare `amem projects --all` and each project's note count in the new home with the old one. Keep the old home, untouched, until every project you need is restored and you have copied out anything on the loss list that you still need. Only then delete the old home and every export and backup (each holds the leak). A deleted file can still sit in filesystem snapshots or backups (section 6).
 
 ## 4. Machine-local tiers
