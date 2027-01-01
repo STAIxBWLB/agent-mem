@@ -18,7 +18,7 @@ import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCK_FILE, PURGE_P
 import { indexFileName } from "./index-file.ts";
 import { searchFileName } from "./search-fts.ts";
 import { assertPurgeSidecarsClosed, decodePurgeHandleProof, type PurgeHandleOptions, type PurgeHandleProof } from "./purge-handles.ts";
-import { buildPurgeSidecar } from "./purge-sidecars.ts";
+import { buildPurgeSidecar, purgeSidecarRowsFit } from "./purge-sidecars.ts";
 import { BRIEF_CACHE_BYTES, CAPTURE_BRIEF, CAPTURE_BRIEF_V2, isLegacyCaptureTemp } from "./capture-brief-files.ts";
 import { sidecarLocations, assertPurgeMatcherPlatform, assertPurgeSidecarUnchanged, purgeSidecarState, revalidatePurgeSidecars, type VerifiedPurgeSidecar } from "./purge-matcher.ts";
 import { readMigrationSources } from "./migrate.ts";
@@ -26,13 +26,17 @@ import { buildGenerationIndex } from "./store.ts";
 import { readShardDescriptor } from "./shard.ts";
 import { publicPruneViewHash, readPublicPruneViewForActivation, type PublicPruneViewV1 } from "./public-prune-view.ts";
 import { decodePurgePlan, revalidatePurgePlan, type PurgePreview, type PurgeRow } from "./purge-plan.ts";
+import { writePurgeSurvivors } from "./purge-replay.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
 import { PLACEMENT_FORMAT, validatePlacementBaseV2, validatePlacementShards } from "./sync-placement-format.ts";
-import { previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT } from "./sync-placement-project-directories.ts";
+import { PLACEMENT_CAPTURE_MAX_FILES, PLACEMENT_CAPTURE_MAX_ROWS, PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, PLACEMENT_METADATA_MAX_BYTES,
+  PLACEMENT_METADATA_OBJECTS_PER_SCOPE, PLACEMENT_METADATA_OBJECTS_TOTAL, previewPurgeSources } from "./sync-placement-capture.ts";
 import { invalidateCuratedCaches } from "./curated-cache-state.ts";
-import { PLACEMENT_ACTIVE_FENCE_SCHEMA, PLACEMENT_EPOCH_SCHEMA, placementEpochHash, placementKeyId, type PlacementEpoch } from "./sync-placement-journal-format.ts";
-import { appendPlacementEvent, preparePlacementEpoch, readPlacementJournal } from "./sync-placement-journal-storage.ts";
+import { createPlacementRecord, type PlacementEvent, PLACEMENT_JOURNAL_CHUNK_MAX_BYTES, PLACEMENT_JOURNAL_MAX_OBJECTS,
+  PLACEMENT_JOURNAL_MAX_RECORDS, PLACEMENT_JOURNAL_ROOT_MAX_BYTES, PLACEMENT_ACTIVE_FENCE_SCHEMA, PLACEMENT_EPOCH_SCHEMA, placementEpochHash, placementKeyId, type PlacementEpoch } from "./sync-placement-journal-format.ts";
+import { appendPlacementEvent, placementWriterJournalToken, preparePlacementEpoch, readPlacementJournal } from "./sync-placement-journal-storage.ts";
 import { rebuildPlacementProjection, type PlacementProjectedState } from "./sync-placement-projection.ts";
 import { planSyncPlacementActivation } from "./sync-placement-plan.ts";
 import { planSyncPlacementWriterRoots, SYNC_PLACEMENT_WRITER_ROOTS_FILE, writeSyncPlacementWriterRoots } from "./sync-placement-writer-roots.ts";
@@ -47,6 +51,15 @@ import { listPlacementWriters } from "./sync-placement-writer-listing.ts";
 
 const SCHEMA = "agent-mem.purge-intent/v1";
 const LIMIT = 4096;
+const MAX_STAGE_ENTRIES = 4096;
+const jsonBytes = (value: unknown) => Buffer.byteLength(canonicalJSON(value)) + 1;
+const widthHash = "0".repeat(64); // Only for sizing fixed-width digests. Never used as evidence.
+function requireSize(fits: boolean): void {
+  if (!fits) {
+    /* refusal-by-design: operator-knowledge an oversized replacement needs a reviewed migration. */
+    throw new Error("Local purge exceeds a size limit. No purge intent was written. Keep the source intact and review the storage limits before retrying.");
+  }
+}
 const REPLACEMENT_FILE = "replacement.json";
 const REPLACEMENT_SCHEMA = "agent-mem.purge-replacement/v1";
 const ROTATE = "Rotate or revoke the leaked credential.";
@@ -223,7 +236,7 @@ export async function withPurgeRecovery<T>(homeInput: string, directories: reado
 }
 
 /** Install the first local barrier while the profile lock and mutation fences are held. */
-export function writePurgeState(home: string, input: Omit<PurgePreparation, "successor"> & { successor: { generation: string } }, owner: PlacementActivationOwner, captureBriefCut = false): PurgeState {
+export function writePurgeState(home: string, input: Omit<PurgePreparation, "successor"> & { successor: { generation: string } }, owner: PlacementActivationOwner, captureBriefCut = false, assertFresh?: () => void): PurgeState {
   assertPlacementActivationOwner(owner, home);
   const body: Omit<PurgeState, "seal"> = { schema: SCHEMA, phase: "prepared", ...(captureBriefCut ? { captureBriefCut: 2 } : {}),
     ...preparation({ ...input, successor: { ...input.successor, nonce: randomBytes(32).toString("hex") } }) };
@@ -231,6 +244,8 @@ export function writePurgeState(home: string, input: Omit<PurgePreparation, "suc
   return withNoLiveReaderAdmission(home, () => {
     assertPlacementActivationOwner(owner, home);
     if (purgePending(home)) return unavailable();
+    requireSize(jsonBytes(state) <= LIMIT);
+    assertFresh?.();
     writeProfileJSON(join(home, PURGE_INTENT_FILE), state);
     assertPlacementActivationOwner(owner, home);
     return state;
@@ -248,6 +263,10 @@ type ReplayRealm = { scope: "user" } | { scope: "project"; keyHash: string };
 function replayRealmPath(realm: ReplayRealm): string {
   return realm.scope === "user" ? "user" : `projects/${hex(realm.keyHash, HASH).slice(0, 16)}`;
 }
+
+const migrationInventory = (sources: readonly unknown[]) => ({ schema: "agent-mem.migration-sources/v1", sources });
+const generationSeal = (generation: string, descriptor: ReturnType<typeof generationDescriptor>, sources: readonly unknown[]) =>
+  ({ schema: "agent-mem.generation-seal/v1", generation, descriptorHash: hashJSON(descriptor), sourceDigest: hashJSON({ sources }) });
 
 function buildReplayIndexes(home: string, root: string, generation: string, realms: readonly ReplayRealm[],
   machine: unknown, view: PublicPruneViewV1, owner: PlacementActivationOwner): void {
@@ -269,7 +288,7 @@ function buildReplayIndexes(home: string, root: string, generation: string, real
     writeProfileJSON(join(dir, "machine.json"), machine);
     writeProfileJSON(join(dir, "generation.json"), descriptor);
     const sources = [...readMigrationSources(legacyHome), ...readMigrationSources(legacyMainHome).map(source => ({ ...source, source: "legacy-main" }))];
-    writeProfileJSON(join(dir, "migration-sources.json"), { schema: "agent-mem.migration-sources/v1", sources });
+    writeProfileJSON(join(dir, "migration-sources.json"), migrationInventory(sources));
     // Bind the bootstrap to the private stage, so the live home's pending barrier never needs to be bypassed for an index build.
     buildGenerationIndex({ kind: "generation", home: root, dir, generation, selectorRevision: "absent", legacyHome, legacyMainHome,
       sharded: true, foreignPruneFormat: "agent-mem.public-prune-witness/v1", pruneInputSetHash,
@@ -292,8 +311,7 @@ function buildReplayIndexes(home: string, root: string, generation: string, real
       const fd = openSync(database, constants.O_RDONLY | constants.O_NOFOLLOW);
       try { fsyncSync(fd); } finally { closeSync(fd); }
     }
-    writeProfileJSON(join(dir, "generation-seal.json"), { schema: "agent-mem.generation-seal/v1", generation,
-      descriptorHash: hashJSON(descriptor), sourceDigest: hashJSON({ sources }) });
+    writeProfileJSON(join(dir, "generation-seal.json"), generationSeal(generation, descriptor, sources));
     fsyncDirectory(dirname(dir));
   }
 }
@@ -302,7 +320,7 @@ const artifactStamp = (stat: BigIntStats) =>
   [stat.dev, stat.ino, stat.mode, stat.uid, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(":");
 
 /** Digest the entire private stage and keep native identity only in the in-process proof. */
-function captureStage(root: string) {
+export function captureStage(root: string) {
   const uid = BigInt(process.getuid?.() ?? -1), stamps = new Map<string, string>();
   const artifacts: PurgeReplayFile[] = [];
   const data = Buffer.alloc(64 * 1024);
@@ -312,7 +330,7 @@ function captureStage(root: string) {
     stamps.set(dir, artifactStamp(initial));
     for (const name of readdirSync(dir).sort()) {
       // ponytail: bound the artifact inventory by the existing metadata ceiling. Split the receipt before raising this cap.
-      if (stamps.size >= 4096 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) return unavailable();
+      if (stamps.size >= MAX_STAGE_ENTRIES || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) return unavailable();
       const file = join(dir, name), path = prefix + name, before = lstatSync(file, { bigint: true });
       if (before.isDirectory()) { walk(file, path + "/"); continue; }
       if (!before.isFile() || before.uid !== uid || before.nlink !== 1n || (before.mode & 0o077n) !== 0n) return unavailable();
@@ -344,7 +362,7 @@ function captureStage(root: string) {
     }
   };
   assertCurrent();
-  return { artifacts, assertCurrent };
+  return { artifacts, entries: stamps.size, assertCurrent };
 }
 
 export interface PurgeReplacementReceipt {
@@ -377,7 +395,7 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
     const epochHash = hex(row.epochHash, HASH);
     if (row.schema !== REPLACEMENT_SCHEMA || row.phase !== "staged" || row.intentSeal !== state.seal || row.nonce !== state.successor.nonce
       || epochHash === state.source.epoch || row.next !== ROTATE || !Array.isArray(row.artifacts) || !Array.isArray(row.remove)
-      || row.artifacts.length === 0 || row.artifacts.length > 4096 || !Array.isArray(row.predecessorCurated) || row.predecessorCurated.length > 4096) return unavailable();
+      || row.artifacts.length === 0 || row.artifacts.length > MAX_STAGE_ENTRIES || !Array.isArray(row.predecessorCurated) || row.predecessorCurated.length > MAX_STAGE_ENTRIES) return unavailable();
     const prior = record(row.predecessor, PREDECESSOR_PATHS);
     const predecessor = Object.fromEntries(PREDECESSOR_PATHS.map(path => [path, hex(prior[path], HASH)])) as PurgeReplacementReceipt["predecessor"];
     const ids = new Set<string>();
@@ -415,44 +433,78 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
   } catch { return unavailable(); }
 }
 
-function carryPurgeHolds(install: string, epochHash: string, receipt: ReturnType<typeof revalidatePurgePlan>,
-  verified: ReturnType<typeof previewSyncPlacementSources>, states: readonly PlacementProjectedState[], options: Parameters<typeof appendPlacementEvent>[4]): void {
-  const omitted = new Set(receipt.plan.remove.map(row => row.id));
-  let head = epochHash;
+type HoldSource = Pick<PlacementProjectedState, "key" | "sourcePlacement">;
+
+type LockedReplay = ReturnType<typeof revalidatePurgePlan>;
+
+function* purgeHoldEvents(epochHash: string, plan: PurgePreview, witnesses: LockedReplay["replay"]["selection"]["witnesses"],
+  states: readonly PlacementProjectedState[], verified?: ReadonlyMap<string, HoldSource>): Generator<PlacementEvent> {
+  const omitted = new Set(plan.remove.map(row => row.id));
   for (const state of states) {
     if (!state.held || omitted.has(state.key.id)) continue;
     const predecessorKey = placementKeyId(state.key);
-    const successorKey = receipt.witnesses?.get(predecessorKey)?.key ?? state.key;
-    const key = placementKeyId(successorKey);
-    const row = verified.rows.get(key) ?? verified.specialRows.get(key);
+    const successorKey = witnesses.get(predecessorKey) ?? state.key;
+    const row = verified ? verified.get(placementKeyId(successorKey)) : { key: successorKey, sourcePlacement: state.sourcePlacement };
     if (!row || row.sourcePlacement !== state.sourcePlacement) {
       /* refusal-by-design: operator-knowledge an unmapped hold needs a reviewed preservation proof. */
       throw new Error("Local purge cannot map a surviving hold to the successor; keep the home closed and review the hold with amem doctor.");
     }
     for (const reason of state.reasons) {
-      const proof = hashJSON(["agent-mem.purge-hold/v1", receipt.plan.seal, epochHash, state.key, reason]);
-      const { record } = appendPlacementEvent(install, epochHash, { kind: "hold", reason, key: row.key,
-        sourcePlacement: row.sourcePlacement, requestId: proof, effectHash: proof }, head, options);
-      head = record.seal;
+      const proof = hashJSON(["agent-mem.purge-hold/v1", plan.seal, epochHash, state.key, reason]);
+      yield { kind: "hold", reason, key: row.key, sourcePlacement: row.sourcePlacement, requestId: proof, effectHash: proof };
     }
   }
+}
+
+function carryPurgeHolds(install: string, epochHash: string, receipt: LockedReplay,
+  verified: ReadonlyMap<string, HoldSource>, states: readonly PlacementProjectedState[], options: Parameters<typeof appendPlacementEvent>[4]): void {
+  let head = epochHash;
+  for (const event of purgeHoldEvents(epochHash, receipt.plan, receipt.replay.selection.witnesses, states, verified)) {
+    head = appendPlacementEvent(install, epochHash, event, head, options).record.seal;
+  }
+}
+
+function replayMarkers(current: LockedReplay, generation: string, view: PublicPruneViewV1) {
+  const { profile: prior, shards } = validatePlacementBaseV2(current.source.base.profile, current.source.base.shards);
+  const profile = { ...prior, generation, pruneInputSetHash: publicPruneViewHash(view) };
+  const scratchShards = { schema: shards.schema, phase: shards.phase, generation: profile.generation,
+    selectorRevision: hashJSON(profile), machine: shards.machine, sources: [] };
+  return { profile, shards, scratchShards };
+}
+
+function replacementReceipt(state: Pick<PurgeState, "seal" | "successor">, epochHash: string,
+  predecessor: PurgeReplacementReceipt["predecessor"], artifacts: PurgeReplayFile[], predecessorCurated: PurgeReplayFile[],
+  sidecarCut: SidecarCut[] | undefined, proofs: PurgeHandleProof[], remove: PurgePreview["remove"]): PurgeReplacementReceipt {
+  const body: Omit<PurgeReplacementReceipt, "seal"> = { schema: REPLACEMENT_SCHEMA, phase: "staged", intentSeal: state.seal,
+    nonce: state.successor.nonce, epochHash, predecessor, artifacts, predecessorCurated, ...(sidecarCut ? { sidecarCut } : {}), ...(proofs.length ? { handleProof: proofs } : {}), remove, next: ROTATE };
+  return { ...body, seal: hashJSON(body) };
+}
+
+function installedShards(shards: ReturnType<typeof replayMarkers>["scratchShards"],
+  profile: ReturnType<typeof planSyncPlacementActivation>["targetProfile"], epochHash: string) {
+  return validatePlacementShards({ ...shards, schema: "agent-mem.shards/v3", selectorRevision: hashJSON(profile),
+    publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash }, profile);
 }
 
 function stageReplacement(root: string, state: PurgeState, current: ReturnType<typeof revalidatePurgePlan>,
   view: PublicPruneViewV1, owner: PlacementActivationOwner, states: readonly PlacementProjectedState[],
   approvedSidecars: PurgePreview["sidecars"], inventories: Map<string, BriefFiles>, beforeSeal?: (root: string) => void,
   proofOptions: PurgeHandleOptions = {}, proofs: PurgeHandleProof[] = []) {
-  const { profile: prior, shards } = validatePlacementBaseV2(current.source.base.profile, current.source.base.shards);
-  const profile = { ...prior, generation: state.successor.generation, pruneInputSetHash: publicPruneViewHash(view) };
-  const scratchShards = { schema: shards.schema, phase: shards.phase, generation: profile.generation,
-    selectorRevision: hashJSON(profile), machine: shards.machine, sources: [] };
+  const { profile, shards, scratchShards } = replayMarkers(current, state.successor.generation, view);
   writeProfileJSON(join(root, "profile.json"), profile);
   writeProfileJSON(join(root, "shards.json"), scratchShards);
   const install = join(root, "install");
   mkdirSync(install, { mode: 0o700 });
-  const verification = previewSyncPlacementSources(root);
-  if (!current.witnesses || verification.specialRows.size !== current.witnesses.size
-    || [...current.witnesses.values()].some(witness => !verification.specialRows.has(placementKeyId(witness.key)))) return unavailable();
+  // The private stage is v2. Its actual rows prove the reminted identities and hold placements.
+  const verified = new Map<string, HoldSource>(), special = new Set<string>();
+  const verification = previewPurgeSources(root, (row, _hash, key, sourcePlacement) => {
+    const identity = placementKeyId(key);
+    verified.set(identity, { key, sourcePlacement });
+    if (row.op === "prune" || row.op === "vault_link") special.add(identity);
+  });
+  const witnesses = current.replay.selection.witnesses;
+  if (special.size !== witnesses.size) return unavailable();
+  for (const key of witnesses.values()) if (!special.has(placementKeyId(key))) return unavailable();
   const writerRoots = current.writers.roots;
   if (!writerRoots) return unavailable();
   const measured = assertPurgeWriterSet(current.source.home, writerRoots, current.writers.writers, "staging");
@@ -460,7 +512,7 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
     policyHash: current.source.base.policyHash, writers: measured.writers, legacySyncQuiesced: true as const };
   const normalized = planSyncPlacementActivation(context, "0".repeat(64));
   const derive = () => {
-    const recaptured = previewSyncPlacementSources(root);
+    const recaptured = previewPurgeSources(root);
     if (canonicalJSON(recaptured.base) !== canonicalJSON(verification.base)) throw new PurgeStageChanged();
     const epoch: PlacementEpoch = { schema: PLACEMENT_EPOCH_SCHEMA, publicationFormat: PLACEMENT_FORMAT,
       generation: profile.generation, homeHash: context.homeHash, contextHash: hashJSON({ ...context, writers: normalized.writers, realms: normalized.realms }),
@@ -478,12 +530,10 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
     preparePlacementEpoch(install, epoch, plan, options);
     writeSyncPlacementWriterRoots(install, { epochHash, homeHash: epoch.homeHash, activationHash: plan.seal, roots: measured.roots }, plan.writers, options);
     writeProfileJSON(join(install, "profile.json"), plan.targetProfile);
-    writeProfileJSON(join(install, "shards.json"),
-      validatePlacementShards({ ...scratchShards, schema: "agent-mem.shards/v3", selectorRevision: hashJSON(plan.targetProfile),
-        publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash }, plan.targetProfile));
+    writeProfileJSON(join(install, "shards.json"), installedShards(scratchShards, plan.targetProfile, epochHash));
     writeProfileJSON(join(install, "sync-placement", "active.json"), { schema: PLACEMENT_ACTIVE_FENCE_SCHEMA,
       epochHash, homeHash: epoch.homeHash, generation: epoch.generation });
-    carryPurgeHolds(install, epochHash, current, verification, states, options);
+    carryPurgeHolds(install, epochHash, current, verified, states, options);
   } finally { mutation(); }
   const sourceSidecars = approvedSidecars ? revalidatePurgeSidecars(current.source.home, shards.machine.id, approvedSidecars) : undefined;
   const sidecarCut = sourceSidecars ? stageSidecarCut(current.source.home, root, sourceSidecars, inventories) : undefined;
@@ -506,9 +556,9 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
     for (const [path, files] of inventories) assertBriefInventory(current.source.home, path, files);
     staged.assertCurrent();
   }
-  const body: Omit<PurgeReplacementReceipt, "seal"> = { schema: REPLACEMENT_SCHEMA, phase: "staged", intentSeal: state.seal,
-    nonce: state.successor.nonce, epochHash, predecessor, artifacts: staged.artifacts, predecessorCurated, ...(sidecarCut ? { sidecarCut } : {}), ...(proofs.length ? { handleProof: proofs } : {}), remove: current.plan.remove, next: ROTATE };
-  const receipt = { ...body, seal: hashJSON(body) };
+  const receipt = replacementReceipt(state, epochHash, predecessor, staged.artifacts, predecessorCurated, sidecarCut, proofs, current.plan.remove);
+  // The v1 plan and replacement limits imply a fitting one-pass ledger and final receipt
+  // even at maximum Linux proof widths. See checkFinishCapacity in purge-sidecars.test.ts.
   writeProfileJSON(join(root, REPLACEMENT_FILE), receipt);
   return readPurgeReplacement(current.source.home);
 }
@@ -520,6 +570,153 @@ function assertPurgeSidecarWriterFloors(home: string, writers: readonly { versio
       && writers.some(writer => formatVersionBelow(writer.version, floor.minReader)))) {
     throw new Error("Purge sidecar reader floors or writer versions are insufficient; review amem formats raise and upgrade all declared writers before amem purge --resume.");
   }
+}
+
+/** Price the fresh journal with the same hold sequence and chunk rollover as appendPlacementEvent. */
+function pricePurgeJournal(current: LockedReplay, states: readonly PlacementProjectedState[]): number[] {
+  const chunks: number[] = [];
+  let sequence = 0, head = widthHash;
+  for (const event of purgeHoldEvents(widthHash, current.plan, current.replay.selection.witnesses, states)) {
+    requireSize(++sequence <= PLACEMENT_JOURNAL_MAX_RECORDS);
+    const record = createPlacementRecord(widthHash, sequence, head, event), bytes = jsonBytes(record);
+    requireSize(bytes <= PLACEMENT_JOURNAL_CHUNK_MAX_BYTES);
+    if (!chunks.length || chunks.at(-1)! + bytes > PLACEMENT_JOURNAL_CHUNK_MAX_BYTES) chunks.push(0);
+    // epoch, activation, the reserved active fence and the temporary append intent.
+    requireSize(chunks.length + 4 <= PLACEMENT_JOURNAL_MAX_OBJECTS);
+    const index = chunks.length - 1, chunk = journalChunk(index);
+    requireSize(jsonBytes({ schema: "agent-mem.sync-placement-append-intent/v1", epochHash: widthHash, record, chunk,
+      prefixBytes: chunks[index], prefixHash: widthHash, lineHash: widthHash }) <= PLACEMENT_JOURNAL_ROOT_MAX_BYTES);
+    chunks[index] = chunks[index]! + bytes;
+    head = record.seal;
+  }
+  return chunks;
+}
+
+const journalChunk = (index: number) => `records-${String(index).padStart(5, "0")}.jsonl`;
+
+// Journal inventory at installation also enumerates the home. Only charge names
+// present at that point, including the publication barrier if it is new.
+function checkInstallInventory(home: string, generation: string) {
+  const additions = new Set([PURGE_INTENT_FILE, PURGE_PUBLICATION_BLOCK_FILE, `purge-stage-${generation}`]);
+  const dir = opendirSync(home);
+  let count = 0;
+  try {
+    for (let entry; (entry = dir.readSync());) {
+      requireSize(++count <= 20_000);
+      additions.delete(entry.name);
+    }
+  } finally { dir.closeSync(); }
+  requireSize(count + additions.size <= 20_000);
+}
+
+function predecessorSizes(home: string, directories: readonly string[]) {
+  let count = 0;
+  return capturePredecessorCurated(home, directories, (root, path) => {
+    const file = artifactPath(root, path);
+    const stat = file && lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return undefined;
+    requireSize(++count <= MAX_STAGE_ENTRIES);
+    return { path, bytes: stat.size, hash: widthHash };
+  });
+}
+
+type ReplayManifest = { schema: string; planSeal: string; realms: ReplayRealm[]; files: PurgeReplayFile[] };
+
+/** No predicted hash is an input to staging. Unknown decimal widths use one digit,
+ * and a later Linux seal can be as small as a successful helper proof. */
+function pricePurgeCut({ current, generation, manifest, view, machine, measured, states, sidecarCut, proofs, predecessorCurated }: {
+  current: LockedReplay; generation: string; manifest: ReplayManifest; view: PublicPruneViewV1; machine: unknown;
+  measured: SyncPlacementWriterMeasurement; states: readonly PlacementProjectedState[]; sidecarCut?: SidecarCut[];
+  proofs: PurgeHandleProof[]; predecessorCurated: PurgeReplayFile[];
+}) {
+  const { home, base } = current.source;
+  const { profile, scratchShards } = replayMarkers(current, generation, view);
+  // Only activated realms are staged, including exactly one user realm.
+  requireSize(manifest.realms.length <= PLACEMENT_REALM_LIMIT && manifest.realms.length - 1 <= PLACEMENT_PROJECT_ENTRY_LIMIT);
+  const artifacts = [...manifest.files], directories = new Set(["."]);
+  let metadataBytes = 0, metadataObjects = 0, scopeObjects = 0;
+  function add(path: string, bytes: number, opens = 0) {
+    artifacts.push({ path, bytes, hash: widthHash });
+    if (opens) {
+      scopeObjects += opens;
+      metadataObjects += opens;
+      metadataBytes += bytes * opens;
+      requireSize(scopeObjects <= PLACEMENT_METADATA_OBJECTS_PER_SCOPE && metadataObjects <= PLACEMENT_METADATA_OBJECTS_TOTAL
+        && metadataBytes <= PLACEMENT_METADATA_MAX_BYTES && bytes <= LOCAL_METADATA_MAX_BYTES);
+    }
+  }
+  function json(path: string, data: unknown, opens = 0) {
+    const bytes = jsonBytes(data);
+    requireSize(bytes <= LOCAL_METADATA_MAX_BYTES);
+    add(path, bytes, opens);
+    return bytes;
+  }
+  const manifestBytes = json("replay.json", manifest);
+  json("machine.json", machine, 1);
+  json(`public-prune-input-sets/${publicPruneViewHash(view)}.json`, view, 1);
+  json("profile.json", profile, 1);
+  json("shards.json", scratchShards, 1);
+
+  const descriptor = generationDescriptor(generation), dev = String(lstatSync(home, { bigint: true }).dev);
+  let totalRows = 0, totalBytes = 0, index = 0;
+  for (const realm of manifest.realms) {
+    const dir = replayRealmPath(realm);
+    scopeObjects = 0;
+    // Index bootstrap creates both directories even when every row was removed.
+    directories.add(dir + "/log");
+    directories.add(dir + "/local");
+    const sources = [];
+    let rows = 0, bytes = 0;
+    while (index < manifest.files.length && manifest.files[index]!.path.startsWith(dir + "/")) {
+      const segment = current.replay.segments[index]!, file = current.replay.files[index++]!;
+      bytes += file.bytes;
+      rows += file.rows;
+      if (segment.source !== "generation") sources.push({ source: segment.source, path: segment.path,
+        offset: file.bytes, hash: file.hash, tailBytes: 0, stamp: JSON.stringify([dev, "0", String(file.bytes), "0", "0"]) });
+    }
+    totalRows += rows;
+    totalBytes += bytes;
+    requireSize(rows <= PLACEMENT_CAPTURE_MAX_ROWS && bytes <= PLACEMENT_CAPTURE_MAX_SOURCE_BYTES);
+    if (realm.scope === "project") add(dir + "/project.json", current.projectBytes.get(join(home, dir)) ?? unavailable(), 2);
+    for (const prefix of ["", "legacy/", "legacy-main/"]) json(dir + "/" + prefix + "machine.json", machine, 1);
+    json(dir + "/generation.json", descriptor, 1);
+    json(dir + "/migration-sources.json", migrationInventory(sources), 1);
+    json(dir + "/generation-seal.json", generationSeal(generation, descriptor, sources), 1);
+    for (const db of [indexFileName(true), searchFileName(), "mutation-lock.db"]) add(dir + "/" + db, 0);
+  }
+  if (index !== manifest.files.length) return unavailable();
+  // A fresh walk reads at most twice the admitted bytes. No publisher boundary is copied.
+  requireSize(index <= PLACEMENT_CAPTURE_MAX_FILES && totalRows <= PLACEMENT_CAPTURE_MAX_ROWS && totalBytes <= PLACEMENT_CAPTURE_MAX_SOURCE_BYTES);
+
+  const epochHash = widthHash, homeHash = base.homeHash;
+  const plan = planSyncPlacementActivation({ ...base, profile, shards: scratchShards, writers: measured.writers, legacySyncQuiesced: true }, epochHash);
+  const identity = { epochHash, homeHash, activationHash: plan.seal };
+  const locator = planSyncPlacementWriterRoots({ ...identity, roots: measured.roots }, { ...identity, writers: plan.writers });
+  const epoch = `install/sync-placement/epochs/${epochHash}/`;
+  json(epoch + "epoch.json", { schema: PLACEMENT_EPOCH_SCHEMA, publicationFormat: PLACEMENT_FORMAT,
+    generation, homeHash, contextHash: widthHash, nonce: widthHash.slice(0, 32) });
+  json(epoch + "activation.json", plan);
+  json("install/" + SYNC_PLACEMENT_WRITER_ROOTS_FILE, locator);
+  json("install/profile.json", plan.targetProfile);
+  json("install/shards.json", installedShards(scratchShards, plan.targetProfile, epochHash));
+  json("install/sync-placement/active.json", { schema: PLACEMENT_ACTIVE_FENCE_SCHEMA, epochHash, homeHash, generation });
+  add("install/mutation-lock.db", 0);
+  pricePurgeJournal(current, states).forEach((bytes, i) => add(epoch + journalChunk(i), bytes));
+  for (const cut of sidecarCut ?? []) add(sidecarStagePath(cut.store, cut.location), 0);
+  if (platform() === "linux" && sidecarCut?.length) {
+    proofs.push({ phase: "seal", handleProof: "helper", unreadableProcesses: 0 });
+  }
+  for (const file of artifacts) {
+    for (let dir = dirname(file.path); !directories.has(dir); dir = dirname(dir)) directories.add(dir);
+  }
+  const stageEntries = directories.size + artifacts.length;
+  requireSize(stageEntries <= MAX_STAGE_ENTRIES && artifacts.length <= MAX_STAGE_ENTRIES && predecessorCurated.length <= MAX_STAGE_ENTRIES);
+  const predecessor = Object.fromEntries(PREDECESSOR_PATHS.map(path => [path, widthHash])) as PurgeReplacementReceipt["predecessor"];
+  const minimum = replacementReceipt({ seal: widthHash, successor: { generation, nonce: widthHash } }, epochHash, predecessor,
+    artifacts, predecessorCurated, sidecarCut, proofs, current.plan.remove);
+  const minimumReplacementBytes = jsonBytes(minimum);
+  requireSize(minimumReplacementBytes <= LOCAL_METADATA_MAX_BYTES);
+  return { manifestBytes, stageEntries, minimumReplacementBytes };
 }
 
 /** Seal the approved predecessor before writing any survivor bytes into the private stage. */
@@ -543,9 +740,10 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   const proofs: PurgeHandleProof[] = approved.handleProof && platform() === "linux" ? [approved.handleProof] : [];
   // Take the cut before publishing intent. A retry of staging must never adopt changed files.
   const inventories = new Map<string, BriefFiles>();
+  let sidecars: VerifiedPurgeSidecar[] | undefined, rowsFit = true;
   if (approved.sidecars) {
     assertPurgeSidecarWriterFloors(home, current.writers.writers);
-    const sidecars = revalidatePurgeSidecars(home, shards.machine.id, approved.sidecars);
+    sidecars = revalidatePurgeSidecars(home, shards.machine.id, approved.sidecars);
     for (const source of sidecars) if (source.store === "capture") {
       const path = relative(home, source.file);
       inventories.set(path, captureBriefInventory(home, path));
@@ -553,6 +751,7 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
     if (Buffer.byteLength(canonicalJSON([...inventories])) > LOCAL_METADATA_MAX_BYTES) {
       throw new Error("Capture brief inventory exceeds the purge journal limit. Stop writers, clear derived caches per docs/purge-design.md row 20 and retry amem purge.");
     }
+    rowsFit = sidecars.every(purgeSidecarRowsFit);
     if (platform() === "linux") {
       const proof = assertPurgeSidecarsClosed(sidecars.map(source => source.file), proofOptions, "seal");
       if (proof) proofs.push(proof);
@@ -567,18 +766,17 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   const machine = readProfileJSON(join(home, "machine.json"), LIMIT);
   const root = join(home, `purge-stage-${hex(successor.generation, ID)}`);
   if (lstatSync(root, { throwIfNoEntry: false })) return unavailable();
-  const entries = new Map<string, Buffer>();
-  for (const segment of current.survivors) {
+  const paths = new Set<string>();
+  const files: PurgeReplayFile[] = current.replay.segments.map((segment, index) => {
     const realm = replayRealmPath(segment.realm);
     const source = segment.source === "generation" ? "" : segment.source === "legacy-main" ? "legacy-main/" : "legacy/";
     if (!/^(log|local)\/[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/.test(segment.path)) return unavailable();
     const path = `${realm}/${source}${segment.path}`;
-    if (entries.has(path)) return unavailable();
-    entries.set(path, segment.bytes);
-  }
-  const files: PurgeReplayFile[] = [...entries].map(([path, bytes]) => ({
-    path, bytes: bytes.length, hash: createHash("sha256").update(bytes).digest("hex"),
-  }));
+    if (paths.has(path)) return unavailable();
+    paths.add(path);
+    const { bytes, hash } = current.replay.files[index]!;
+    return { path, bytes, hash };
+  });
   // The manifest carries only paths inside the private stage, lengths, and digests.
   const realms: ReplayRealm[] = current.source.base.realms.map(realm => realm.scope === "user"
     ? { scope: "user" }
@@ -589,29 +787,54 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   current.writers.assertCurrent();
   const declaredRoots = current.writers.roots;
   if (!declaredRoots) return unavailable();
-  assertPurgeWriterSet(home, declaredRoots, current.writers.writers, "before-intent");
-  const state = writePurgeState(home, { source: current.plan.source, successor, planSeal: approved.seal, replaySeal: hashJSON(manifest) }, owner, !!approved.sidecars);
+  const measured = assertPurgeWriterSet(home, declaredRoots, current.writers.writers, "before-intent");
+  requireSize(rowsFit);
+  const cut = sidecars && describeSidecarCut(home, sidecars, inventories);
+  const prior = predecessorSizes(home, current.source.directories);
+  const price = pricePurgeCut({ current, generation: successor.generation, manifest, view, machine, measured, states,
+    sidecarCut: cut, proofs: [...proofs], predecessorCurated: prior });
+  const state = writePurgeState(home, { source: current.plan.source, successor, planSeal: approved.seal, replaySeal: hashJSON(manifest) },
+    owner, !!approved.sidecars, () => {
+      checkInstallInventory(home, successor.generation);
+      if (placementWriterJournalToken(home, approved.source.epoch) !== current.journalToken ||
+        canonicalJSON(predecessorSizes(home, current.source.directories)) !== canonicalJSON(prior)) return unavailable();
+      if (approved.sidecars) {
+        const locations = sidecarLocations(home, shards.machine.id);
+        const sources = locations.files.flatMap(({ file, store, location }) => {
+          const { stamp } = purgeSidecarState(file);
+          return stamp === "absent" ? [] : [{ store, location, hash: hashJSON(stamp) }];
+        });
+        if (canonicalJSON(sources) !== canonicalJSON(approved.sidecars.sources)) return unavailable();
+        locations.assertCurrent();
+        for (const source of sidecars ?? []) assertPurgeSidecarUnchanged(source);
+      }
+      for (const [path, files] of inventories) assertBriefInventory(home, path, files);
+      current.writers.assertCurrent();
+      assertPurgeWriterSet(home, declaredRoots, current.writers.writers, "before-intent");
+      current.source.assertSourcesUnchanged();
+      assertPlacementActivationOwner(owner, home);
+    });
   afterIntent?.();
   for (let attempt = 0; ; attempt++) {
     mkdirSync(root, { mode: 0o700 });
     const created = lstatSync(root, { bigint: true });
     try {
       const touched = new Set([root]);
-      for (const [path, bytes] of entries) {
+      writePurgeSurvivors(current.replay, (index, bytes) => {
         assertPlacementActivationOwner(owner, home);
-        const file = join(root, path), dir = dirname(file);
+        const file = join(root, files[index]!.path), dir = dirname(file);
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         for (let parent = dir; parent !== root; parent = dirname(parent)) touched.add(parent);
         const fd = openSync(file, "wx", 0o600);
         try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
-      }
+      });
       for (const dir of [...touched].sort((a, b) => b.length - a.length)) fsyncDirectory(dir);
       writeProfileJSON(join(root, "replay.json"), manifest);
       fsyncDirectory(home);
       buildReplayIndexes(home, root, successor.generation, realms, machine, view, owner);
       const replacement = stageReplacement(root, state, current, view, owner, states, approved.sidecars, inventories, beforeSeal, proofOptions, [...proofs]);
       fsyncDirectory(root);
-      return { state, files, replacement };
+      return { state, files, replacement, price };
     } catch (error) {
       if (!(error instanceof PurgeStageChanged)) throw error;
       assertPlacementActivationOwner(owner, home);
@@ -681,7 +904,7 @@ function readPurgeArtifact(root: string, path: string, brief = false): PurgeRepl
   } finally { closeSync(fd); }
 }
 
-function capturePredecessorCurated(home: string, directories: readonly string[]): PurgeReplayFile[] {
+function capturePredecessorCurated(home: string, directories: readonly string[], inspect = readPurgeArtifact): PurgeReplayFile[] {
   const files: PurgeReplayFile[] = [];
   for (const dir of directories) {
     const root = relative(home, dir);
@@ -689,7 +912,7 @@ function capturePredecessorCurated(home: string, directories: readonly string[])
     if (!realmRoot.test(root)) return unavailable();
     const add = (path: string) => {
       if (!curatedArtifact(path)) return;
-      const artifact = readPurgeArtifact(home, path);
+      const artifact = inspect(home, path);
       if (artifact) files.push(artifact);
     };
     for (const name of readdirSync(dir).sort()) add(`${root}/${name}`);
@@ -873,7 +1096,7 @@ export async function applyPurge(homeInput: string, approved: PurgePreview, opti
   const plan = decodePurgePlan(canonicalJSON(approved), announced !== undefined);
   if (plan.sidecars) assertPurgeMatcherPlatform();
   const home = realPath(homeInput);
-  const directories = previewSyncPlacementSources(home).directories;
+  const directories = previewPurgeSources(home).directories;
   await withPlacementActivationFences(home, directories, async (_mutation, owner) => {
     stagePurgeReplay(home, plan, { generation: randomBytes(16).toString("hex") }, owner,
       () => options.checkpoint?.("before-seal"), () => options.checkpoint?.("intent"), announced, options);
@@ -1137,8 +1360,12 @@ function stageSidecarCut(home: string, stage: string, sources: readonly Verified
   if (!sources.length) return [];
   const root = join(stage, "sidecars");
   mkdirSync(root, { mode: 0o700 });
+  return describeSidecarCut(home, sources, inventories, root);
+}
+
+function describeSidecarCut(home: string, sources: readonly VerifiedPurgeSidecar[], inventories: Map<string, BriefFiles>, root?: string): SidecarCut[] {
   return decodeSidecarCut(sources.map(source => {
-    buildPurgeSidecar(root, source);
+    if (root) buildPurgeSidecar(root, source);
     const path = relative(home, source.file);
     const files = source.store === "capture" ? inventories.get(path) ?? unavailable() : {};
     if (source.store === "capture") assertBriefInventory(home, path, files);
@@ -1148,7 +1375,7 @@ function stageSidecarCut(home: string, stage: string, sources: readonly Verified
   }));
 }
 
-const MAX_SWAP_PROOFS = 1500;
+export const MAX_SWAP_PROOFS = 1500;
 function decodeProofs(value: unknown, max: number): PurgeHandleProof[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > max) return unavailable();
   return value.map(item => decodePurgeHandleProof(item) ?? unavailable());

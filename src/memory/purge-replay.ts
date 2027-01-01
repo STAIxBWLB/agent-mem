@@ -1,32 +1,25 @@
-import { completeLines } from "./bridge.ts";
+import { createHash } from "node:crypto";
+import { checkedEntry, completeLines } from "./bridge.ts";
+import { coalesceGenerationSource } from "./generation-index.ts";
 import { canonicalJSON, hashJSON, validateVaultLinkRow, vaultLinkId } from "./generation.ts";
 import type { PurgePreview } from "./purge-plan.ts";
 import { pruneId, reducePruneRows, validatePruneRow, type PruneSourceRow } from "./prune.ts";
-import type { PlacementReplaySegment, PlacementSourcePreview, PlacementSpecialSourceRow } from "./sync-placement-capture.ts";
-import { placementKeyId } from "./sync-placement-journal-format.ts";
+import type { PlacementReplaySegment, PlacementSpecialSourceRow } from "./sync-placement-capture.ts";
+import { placementKeyId, type PlacementKey } from "./sync-placement-journal-format.ts";
 
 function changed(): never {
   throw new Error("Purge replay could not verify the selected rows; run amem purge <full-entry-id> to preview again.");
 }
 
 /** Re-mint only verified native witnesses whose exact dependencies survive in the same realm. */
-export function remintPurgeWitnesses(source: PlacementSourcePreview, remove: PurgePreview["remove"], generation: string, successor: string) {
-  const removed = new Set(remove.map(row => row.id));
-  const replacements = new Map<string, PlacementSpecialSourceRow>();
+export function remintPurgeWitnesses(rows: ReadonlyMap<string, PruneSourceRow>, special: Iterable<PlacementSpecialSourceRow>,
+  removed: ReadonlyMap<string, string>, generation: string, successor: string) {
+  const replacements = new Map<string, PlacementKey>();
   const successorKeys = new Set<string>();
-  const realmRows = new Map<string, Map<string, PruneSourceRow>>();
-  for (const witness of source.specialRows.values()) {
+  for (const witness of special) {
     const { key, row, sourcePlacement } = witness;
     if (removed.has(row.id)) continue;
     if (successor === generation || hashJSON(row) !== key.rowHash || row.id !== key.id) changed();
-    const realm = canonicalJSON(key.realm);
-    let rows = realmRows.get(realm);
-    if (!rows) {
-      const captured = source.sourceRowsByRealm.get(realm);
-      if (!captured) return changed();
-      rows = new Map(captured.map(entry => [entry.row.id, entry]));
-      realmRows.set(realm, rows);
-    }
     let replacement: typeof row;
     if (row.op === "prune") {
       const { id, ...original } = validatePruneRow(row, generation, sourcePlacement);
@@ -51,44 +44,114 @@ export function remintPurgeWitnesses(source: PlacementSourcePreview, remove: Pur
     const identity = canonicalJSON([key.realm, replacement.id]);
     if (successorKeys.has(identity) || rows.has(replacement.id)) changed();
     successorKeys.add(identity);
-    replacements.set(placementKeyId(key), { ...witness, row: replacement, key: nextKey });
+    replacements.set(placementKeyId(key), nextKey);
   }
   return replacements;
 }
 
+/** Reconstruct only this witness realm from the already verified prefixes, including both legacy halves. */
+function replayPurgeRealm(segments: readonly PlacementReplaySegment[], removed: ReadonlyMap<string, string>,
+  generation: string, successor: string) {
+  const rows = new Map<string, PruneSourceRow>(), special = new Map<string, PlacementSpecialSourceRow>();
+  for (const segment of segments) {
+    const local = segment.path.startsWith("local/"), sourcePlacement = local ? "local" : "synced";
+    for (const line of completeLines(segment.bytes)) {
+      if (!line.length) continue;
+      const parsed = JSON.parse(line.toString("utf8"));
+      if (segment.source === "generation" && (parsed.op === "prune" || parsed.op === "vault_link")) {
+        const row = parsed.op === "prune" ? validatePruneRow(parsed, generation, sourcePlacement)
+          : validateVaultLinkRow(parsed, generation, sourcePlacement);
+        const key = { realm: segment.realm, id: row.id, rowHash: hashJSON(row) };
+        special.set(row.id, { key, row, sourcePlacement, intrinsicLocal: row.op === "vault_link" });
+      } else {
+        const row = checkedEntry(parsed);
+        rows.set(row.id, coalesceGenerationSource(rows.get(row.id), row, { source: segment.source, local }));
+      }
+    }
+  }
+  return remintPurgeWitnesses(rows, special.values(), removed, generation, successor);
+}
+
+interface ReplaySelection {
+  hashes: ReadonlyMap<string, string>;
+  successor?: string;
+  witnesses: ReadonlyMap<string, PlacementKey>;
+}
+
 /** Replay every verified physical occurrence, including duplicated rows in legacy bridge segments. */
-export function purgeSurvivorSegments(segments: readonly PlacementReplaySegment[], remove: PurgePreview["remove"],
-  witnesses?: ReadonlyMap<string, PlacementSpecialSourceRow>): PlacementReplaySegment[] {
-  const hashes = new Map(remove.map(row => [row.id, row.rowHash]));
+function visitSurvivors(segments: readonly PlacementReplaySegment[], selection: ReplaySelection,
+  visit: (segment: PlacementReplaySegment, index: number, rows: number) => void) {
+  const { hashes, witnesses, successor } = selection;
   const seen = new Set<string>(), minted = new Set<string>();
-  const survivors = segments.map(segment => {
+  for (const [index, segment] of segments.entries()) {
     const retained: Buffer[] = [];
-    let start = 0, retainedStart = 0;
+    let start = 0, retainedStart = 0, rows = 0;
     for (const line of completeLines(segment.bytes)) {
       const end = start + line.length + 1;
       if (line.length) {
-        const row = JSON.parse(line.toString("utf8")) as { id: string; op: string };
+        const row = JSON.parse(line.toString("utf8")) as { id: string; op: string; machine: string; placement: string };
         const hash = hashes.get(row.id);
+        if (hash === undefined) rows++;
         if (hash !== undefined) {
           if (hashJSON(row) !== hash) changed();
           seen.add(row.id);
           retained.push(segment.bytes.subarray(retainedStart, start));
           retainedStart = end;
-        } else if (witnesses && segment.source === "generation" && (row.op === "prune" || row.op === "vault_link")) {
+        } else if (successor !== undefined && segment.source === "generation" && (row.op === "prune" || row.op === "vault_link")) {
           const identity = placementKeyId({ realm: segment.realm, id: row.id, rowHash: hashJSON(row) });
           const replacement = witnesses.get(identity);
-          if (!replacement || segment.path !== `${replacement.sourcePlacement === "local" ? "local" : "log"}/${replacement.row.machine}.jsonl`) return changed();
+          if (!replacement || segment.path !== `${row.placement === "local" ? "local" : "log"}/${row.machine}.jsonl`) changed();
+          const next = { ...row, generation: successor, id: replacement.id };
+          if (hashJSON(next) !== replacement.rowHash) changed();
           minted.add(identity);
-          retained.push(segment.bytes.subarray(retainedStart, start), Buffer.from(canonicalJSON(replacement.row) + "\n"));
+          retained.push(segment.bytes.subarray(retainedStart, start), Buffer.from(canonicalJSON(next) + "\n"));
           retainedStart = end;
         }
       }
       start = end;
     }
-    if (!retained.length) return segment;
-    retained.push(segment.bytes.subarray(retainedStart));
-    return { ...segment, bytes: Buffer.concat(retained) };
-  });
-  if (seen.size !== hashes.size || (witnesses && minted.size !== witnesses.size)) changed();
+    if (!retained.length) visit(segment, index, rows);
+    else {
+      retained.push(segment.bytes.subarray(retainedStart));
+      visit({ ...segment, bytes: Buffer.concat(retained) }, index, rows);
+    }
+  }
+  if (seen.size !== hashes.size || minted.size !== witnesses.size) changed();
+}
+
+export function purgeSurvivorSegments(segments: readonly PlacementReplaySegment[], remove: PurgePreview["remove"]) {
+  const survivors: PlacementReplaySegment[] = [];
+  visitSurvivors(segments, { hashes: new Map(remove.map(row => [row.id, row.rowHash])), witnesses: new Map() },
+    segment => survivors.push(segment));
   return survivors;
+}
+
+const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+/** Keep the bounded input once. Only keys and digests survive the dry replay. */
+export function preparePurgeReplay(segments: readonly PlacementReplaySegment[], plan: PurgePreview,
+  successor: string, witnessRealms: ReadonlySet<string>) {
+  const hashes = new Map(plan.remove.map(row => [row.id, row.rowHash])), witnesses = new Map<string, PlacementKey>();
+  for (let start = 0; start < segments.length;) {
+    const realm = canonicalJSON(segments[start]!.realm);
+    let end = start + 1;
+    while (end < segments.length && canonicalJSON(segments[end]!.realm) === realm) end++;
+    if (witnessRealms.has(realm)) {
+      const replacements = replayPurgeRealm(segments.slice(start, end), hashes, plan.source.generation, successor);
+      for (const [old, key] of replacements) witnesses.set(old, key);
+    }
+    start = end;
+  }
+  const selection = { hashes, witnesses, successor };
+  const files: { bytes: number; hash: string; rows: number }[] = [];
+  visitSurvivors(segments, selection, ({ bytes }, _index, rows) => files.push({ bytes: bytes.length, hash: digest(bytes), rows }));
+  return { segments, selection, files };
+}
+
+export function writePurgeSurvivors(replay: ReturnType<typeof preparePurgeReplay>, write: (index: number, bytes: Buffer) => void) {
+  visitSurvivors(replay.segments, replay.selection, ({ bytes }, index) => {
+    const expected = replay.files[index];
+    if (!expected || bytes.length !== expected.bytes || digest(bytes) !== expected.hash) changed();
+    write(index, bytes);
+  });
 }

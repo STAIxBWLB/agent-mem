@@ -1,4 +1,4 @@
-import { hashJSON, writeProfileJSON } from "../src/memory/generation.ts";
+import { canonicalJSON, hashJSON, LOCAL_METADATA_MAX_BYTES, writeProfileJSON } from "../src/memory/generation.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
 import { seedPrivateModelReviewRow } from "./fakes/model-review-row.ts";
@@ -11,10 +11,10 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { amemReaderVersion } from "../src/memory/formats.ts";
-import { applyPurge, readPurgeState, resumePurge } from "../src/memory/purge-generation.ts";
-import { decodePurgePlan, planPurge } from "../src/memory/purge-plan.ts";
+import { applyPurge, MAX_SWAP_PROOFS, readPurgeReplacement, readPurgeState, resumePurge, type PurgeReplacementReceipt } from "../src/memory/purge-generation.ts";
+import { decodePurgePlan, planPurge, PURGE_PLAN_MAX_BYTES, type PurgePreview } from "../src/memory/purge-plan.ts";
 import * as handleHelper from "../src/memory/purge-handle-helper.ts";
-import { assertPurgeSidecarsClosed, scanReadableLinuxHandles } from "../src/memory/purge-handles.ts";
+import { assertPurgeSidecarsClosed, decodePurgeHandleProof, scanReadableLinuxHandles, type PurgeHandleProof } from "../src/memory/purge-handles.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
@@ -23,11 +23,45 @@ import { CandidateStore } from "../src/memory/candidates.ts";
 import { machineId } from "../src/memory/machine.ts";
 import { appendAlias, shardDir } from "../src/memory/shard.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
-import { buildPurgeSidecar } from "../src/memory/purge-sidecars.ts";
+import { buildPurgeSidecar, purgeSidecarRowsFit } from "../src/memory/purge-sidecars.ts";
 import { confirmCaptureOffload, previewCaptureOffload } from "../src/memory/capture-offload.ts";
 import { confirmCaptureMaintenance, previewCaptureMaintenance } from "../src/memory/capture-prune.ts";
 import { importClaudeMemCapture } from "../src/memory/import.ts";
 import { previewPurgeMatches, revalidatePurgeSidecars } from "../src/memory/purge-matcher.ts";
+
+test("#1277 counts auxiliary candidate rows against the per-table copy cap before intent", async () => {
+  const f = await placementActivationFixture();
+  const helper = spyOn(handleHelper, "runLinuxHandleHelper").mockReturnValue("no-match");
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const file = join(f.base, "candidates.db"), value = "synthetic candidate match", matchFile = join(f.root, "match");
+    const store = new CandidateStore({ memoryDir: f.base });
+    try { store.put({ project: f.project, kind: "memory", text: value }, "public"); }
+    finally { store.close(); }
+    writeFileSync(matchFile, value, { mode: 0o600 });
+    writeFileSync(join(f.base, "formats.json"), JSON.stringify(["curated", "sync", "capture", "candidates"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-04",
+    }))), { mode: 0o600 });
+    function insert(sql: string) {
+      const db = new Database(file, { create: false });
+      try { db.run("PRAGMA journal_mode = DELETE"); db.run(sql); }
+      finally { db.close(); }
+    }
+    insert(`WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n<4000000)
+      INSERT INTO consolidation_reviews(id,project,status) SELECT printf('%07d', n), 'p', 'ok' FROM seq`);
+    const machine = machineId(f.base).id;
+    const verified = revalidatePurgeSidecars(f.base, machine, previewPurgeMatches(f.base, machine, value));
+    expect(verified).toHaveLength(1);
+    expect(purgeSidecarRowsFit(verified[0]!)).toBe(true);
+    insert("INSERT INTO consolidation_reviews(id,project,status) VALUES ('4000001','p','ok')");
+    const plan = planPurge(f.base, { entryId: f.allowed, matchFile });
+    const stamp = fs.statSync(file, { bigint: true });
+    await expect(applyPurge(f.base, plan)).rejects.toThrow("exceeds a size limit");
+    expect(readPurgeState(f.base)).toBeUndefined();
+    expect(fs.readdirSync(f.base).some(name => name.startsWith("purge-stage-"))).toBe(false);
+    expect(fs.statSync(file, { bigint: true }).ctimeNs).toBe(stamp.ctimeNs);
+  } finally { helper.mockRestore(); f.close(); }
+}, 120_000);
 
 test("matcher cuts remove host-only proposal bytes while preserving idempotency keys", () => {
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-host-proposal-cut-")));
@@ -238,6 +272,57 @@ test("Linux helper proof is sufficient and an acknowledged helper match still re
   }
 });
 
+/** Use the v1 files from the Linux recovery test, varying widths only. No retries are run here. */
+function checkFinishCapacity(locked: PurgePreview, replacement: PurgeReplacementReceipt,
+  ledger: { entries: { sidecar: string; proof: PurgeHandleProof }[] }, done: Record<string, unknown>) {
+  const bytes = (value: unknown) => Buffer.byteLength(canonicalJSON(value)) + 1;
+  const row = locked.remove[0]!;
+  // Even a compact submitted plan must pass the pretty size check during locked revalidation.
+  const pretty = (n: number) => Buffer.byteLength(JSON.stringify({ ...locked, remove: Array(n).fill(row) }, null, 2)) + 1;
+  const maxRows = 1 + Math.floor((PURGE_PLAN_MAX_BYTES - pretty(1)) / (pretty(2) - pretty(1)));
+  expect(maxRows).toBe(1801);
+  expect(pretty(maxRows + 1)).toBeGreaterThan(PURGE_PLAN_MAX_BYTES);
+
+  // Minimize the replacement. Drop projects, segments, optional predecessor files and
+  // preview proof. Every cut needs one database and a descriptor. Only one can be a candidate.
+  const shortest = (file: PurgeReplacementReceipt["artifacts"][number]) => ({ ...file, bytes: 0 });
+  const artifacts = replacement.artifacts.filter(file => !file.path.startsWith("projects/") && !file.path.endsWith(".jsonl")).map(shortest);
+  const predecessorCurated = replacement.predecessorCurated.filter(file =>
+    ["user/generation.json", "user/generation-seal.json", "user/migration-sources.json"].includes(file.path)).map(shortest);
+  const db = artifacts.filter(file => file.path.startsWith("sidecars/"));
+  expect(db).toHaveLength(1);
+  const candidate = { ...replacement.sidecarCut![0]!, stamp: "0:0:0:0:0", companions: { "-wal": null, "-shm": null, "-journal": null } };
+  const key = "0".repeat(16);
+  const capture = { ...candidate, store: "capture", location: key, path: `projects/${key}/machine/${key}/capture.db`, briefFiles: {} };
+  const helper = { phase: "seal", handleProof: "helper", unreadableProcesses: 0 };
+  const first = bytes({ ...replacement, artifacts, predecessorCurated, sidecarCut: [candidate], handleProof: [helper, helper], remove: [row] });
+  const extraCut = bytes(db[0]) + bytes(capture); // LF in each measurement stands for the array comma.
+  expect(extraCut).toBe(409);
+
+  const swap = { phase: "swap", handleProof: "unproven", unreadableProcesses: 16_384 } as const;
+  expect(decodePurgeHandleProof(swap)).toEqual(swap);
+  expect(decodePurgeHandleProof({ ...swap, unreadableProcesses: 16_385 })).toBeUndefined();
+  const entry = { ...ledger.entries[0]!, proof: swap };
+  const ledgerBytes = bytes({ ...ledger, entries: Array(MAX_SWAP_PROOFS).fill(entry) });
+  expect(ledgerBytes).toBe(235_669);
+  expect(ledgerBytes).toBeLessThanOrEqual(LOCAL_METADATA_MAX_BYTES);
+
+  // The real unproven receipt includes the extra unreached text. Charge all three
+  // pre-swap proofs at maximum width, plus the widest legal total match count.
+  const proofs = ["preview", "seal", "seal", "swap"].map(phase => ({ ...swap, phase }));
+  const one = bytes({ ...done, removed: [row], sidecarsRemoved: 1000, handleProof: proofs });
+  let worst = 0, mostCuts = 0;
+  for (let n = 0; n <= maxRows; n++) {
+    const extraRows = (n - 1) * bytes(row);
+    const cuts = 1 + Math.floor((LOCAL_METADATA_MAX_BYTES - first - extraRows) / extraCut);
+    mostCuts = Math.max(mostCuts, cuts);
+    worst = Math.max(worst, one + extraRows + (cuts - 1) * bytes(swap) + (n === 0 ? 1 : 0));
+  }
+  expect(worst).toBeLessThanOrEqual(223_063);
+  expect(mostCuts + 558).toBeLessThanOrEqual(MAX_SWAP_PROOFS);
+  expect(worst + 558 * bytes(swap)).toBeLessThanOrEqual(LOCAL_METADATA_MAX_BYTES);
+}
+
 test.skipIf(process.platform !== "linux")("Linux requires fresh acknowledgement and preserves swap proof across resume", async () => {
   const f = await placementActivationFixture(), previous = process.env.AMEM_HOME;
   const helper = spyOn(handleHelper, "runLinuxHandleHelper").mockReturnValue("incomplete");
@@ -264,6 +349,7 @@ test.skipIf(process.platform !== "linux")("Linux requires fresh acknowledgement 
     const announced = JSON.parse(await runCli([...preview, acknowledge], context));
     expect(announced.handleProof).toMatchObject({ phase: "preview", handleProof: "unproven" });
     const plan = decodePurgePlan(readFileSync(saved, "utf8"));
+    const locked = planPurge(home, { entryId: f.allowed });
     await expect(runCli(["purge", "--confirm", "--plan", saved], context)).rejects.toThrow(unavailable);
     expect(readPurgeState(home)).toBeUndefined();
     const before = readFileSync(file);
@@ -275,7 +361,11 @@ test.skipIf(process.platform !== "linux")("Linux requires fresh acknowledgement 
     await expect(resumePurge(home, { acceptUnprovenHandles: true, checkpoint(point) {
       if (point === "sidecar-swap") throw new Error("interrupted after Linux swap");
     } })).rejects.toThrow("interrupted after Linux swap");
+    const replacement = readPurgeReplacement(home);
+    const stage = join(home, "purge-stage-" + readPurgeState(home)!.successor.generation);
+    const ledger = JSON.parse(readFileSync(join(stage, "linux-handle-proofs.json"), "utf8"));
     const receipt = await resumePurge(home);
+    checkFinishCapacity(locked, replacement, ledger, receipt);
     expect(receipt).toMatchObject({ sidecarsRemoved: 1, handleProof: [
       { phase: "preview", handleProof: "unproven" },
       { phase: "seal", handleProof: "unproven" }, { phase: "seal", handleProof: "unproven" },

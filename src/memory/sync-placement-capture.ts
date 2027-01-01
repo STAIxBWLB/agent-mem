@@ -126,15 +126,16 @@ function ownedDirectory(dir: string): BigIntStats {
 export const PLACEMENT_METADATA_OBJECTS_PER_SCOPE = 16;
 /** Whole-home safety cap on metadata objects; the 8 MiB metadata-bytes cap below bounds the metadata file bytes read. */
 export const PLACEMENT_METADATA_OBJECTS_TOTAL = 4096;
-const PLACEMENT_CAPTURE_MAX_FILES = 20_000;
+export const PLACEMENT_CAPTURE_MAX_FILES = 20_000;
+export const PLACEMENT_METADATA_MAX_BYTES = 8 * 1024 * 1024;
 
 interface RenewalVerification {
   prepare(directories: string[]): void;
   witness(dir: string, key: PlacementKey): void;
 }
 
-type PurgeVisitor = (row: Entry | PruneRow | VaultLinkRow, rowHash: string) => void;
-type SourceConsumer = { renewal: RenewalVerification; purge?: never } | { purge: PurgeVisitor; renewal?: never };
+type PurgeVisitor = (row: Entry | PruneRow | VaultLinkRow, rowHash: string, key: PlacementKey, placement: "local" | "synced") => void;
+type SourceConsumer = { renewal: RenewalVerification; purge?: never } | { purge: PurgeVisitor; renewal?: never; projectBytes?: Map<string, number> };
 
 // Rechecks must outlive the walk without keeping a generator, decoded rows or segment bytes alive.
 function sourceDirectoryCheck(dir: string, before: BigIntStats): () => void {
@@ -204,7 +205,7 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     if (++scopeObjects > PLACEMENT_METADATA_OBJECTS_PER_SCOPE) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_METADATA_OBJECTS_PER_SCOPE, observed: scopeObjects });
     if (++metadataObjects > PLACEMENT_METADATA_OBJECTS_TOTAL) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_METADATA_OBJECTS_TOTAL, observed: metadataObjects });
     if (before.size > 262144n) throw new PlacementSourceBoundError({ kind: "metadata-bytes", limit: 262144, observed: Number(before.size) });
-    if (metadataBytes + Number(before.size) > 8 * 1024 * 1024) throw new PlacementSourceBoundError({ kind: "metadata-bytes", limit: 8 * 1024 * 1024, observed: metadataBytes + Number(before.size) });
+    if (metadataBytes + Number(before.size) > PLACEMENT_METADATA_MAX_BYTES) throw new PlacementSourceBoundError({ kind: "metadata-bytes", limit: PLACEMENT_METADATA_MAX_BYTES, observed: metadataBytes + Number(before.size) });
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.uid !== root.uid || (before.mode & 0o022n) !== 0n) fail();
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -270,6 +271,7 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     if (project !== undefined) {
       const descriptor = json(join(dir, "project.json"));
       if (descriptor?.schema !== SHARD_SCHEMA || descriptor.key !== project || typeof descriptor.local !== "boolean") fail();
+      if (consumer?.purge) consumer.projectBytes?.set(dir, Buffer.byteLength(canonicalJSON(descriptor)) + 1);
     }
     const descriptor = json(join(dir, "generation.json")), sources = json(join(dir, "migration-sources.json")), seal = json(join(dir, "generation-seal.json"));
     if (canonicalJSON(descriptor) !== canonicalJSON(generationDescriptor(base.profile.generation)) || !Array.isArray(sources?.sources)
@@ -370,8 +372,10 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       yield;
       if (presence.has(source.key.id)) fail();
       if (renewal) renewal.witness(dir, source.key);
-      else if (purge) purge(source.row, validatePlacementKey(source.key).rowHash);
-      else specialRows.set(placementKeyId(source.key), source);
+      else if (purge) {
+        const key = validatePlacementKey(source.key);
+        purge(source.row, key.rowHash, key, source.sourcePlacement);
+      } else specialRows.set(placementKeyId(source.key), source);
     }
     if (renewal) {
       special.clear();
@@ -381,8 +385,10 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       for (const source of presence.values()) {
         yield;
         const key = { realm: identity, id: source.row.id, rowHash: hashJSON(source.row) };
-        if (purge) purge(source.row, validatePlacementKey(key).rowHash);
-        else rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
+        if (purge) {
+          const validated = validatePlacementKey(key);
+          purge(source.row, validated.rowHash, validated, source.placement);
+        } else rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
           intrinsicLocal: source.row.op === "settle" || source.row.op === "note" && source.row.tier === "short" });
       }
       // Purge counts every physical line across the home, even after releasing this realm.
@@ -466,9 +472,16 @@ export function previewSyncPlacementSources(home: string): PlacementSourcePrevie
   return previewSources(home);
 }
 /** Purge receives only the complete source proof. A visitor cannot authorize a partial plan. */
-export function previewPurgeSources(home: string, visit: PurgeVisitor) {
-  const { base, activeHead, markerHash, assertSourcesUnchanged, home: resolved } = previewSources(home, undefined, undefined, { purge: visit });
-  return { home: resolved, base, activeHead, markerHash, assertSourcesUnchanged };
+function purgeSourceProof({ home, base, activeHead, markerHash, directories, assertSourcesUnchanged }: PlacementSourcePreview) {
+  return { home, base, activeHead, markerHash, directories, assertSourcesUnchanged };
+}
+export function previewPurgeSources(home: string, visit: PurgeVisitor = () => {}) {
+  return purgeSourceProof(previewSources(home, undefined, undefined, { purge: visit }));
+}
+export function previewOwnedPurgeSources(home: string, owner: PlacementActivationOwner, visit: PurgeVisitor, retain: RetainReplaySegment) {
+  assertPlacementActivationOwner(owner, home);
+  const projectBytes = new Map<string, number>();
+  return { ...purgeSourceProof(previewSources(home, owner, retain, { purge: visit, projectBytes })), projectBytes };
 }
 /** Read-only selected source facts for an offline prospective checkpoint preview; no writer authority. */
 export function previewSelectedSyncPlacementSources(home: string, selected: readonly PlacementRealm[]): PlacementSourcePreview {
