@@ -6,7 +6,7 @@ import { legacyEntries } from "./bridge.ts";
 import { stripPrivateDeep, stripPrivateSpans } from "./private-spans.ts";
 import { EXPORT_SCHEMA } from "./project-export.ts";
 import { aliasedKeys } from "./shard.ts";
-import { looksSecret, type MemoryStore, type NoteInput } from "./store.ts";
+import { looksSecret, STORED_NOTES, type MemoryStore, type NoteInput } from "./store.ts";
 
 export const PROJECT_IMPORT_MAX_BYTES = 64 * 1024 * 1024;
 export const PROJECT_IMPORT_MAX_LINE_BYTES = 64 * 1024;
@@ -22,6 +22,8 @@ export interface ProjectImportResult {
   read: number;
   added: number;
   wouldAdd: number;
+  /** Accepted rows with at least one relation missing from both the file and the store. */
+  unresolvedTargets: number;
   skipped: { invalid: number; policy: number; other: number };
   provenance: Provenance;
   warnings: string[];
@@ -60,6 +62,52 @@ function relationTargets(imported: ImportedNote): string[] {
   return [imported.note.supersedes, imported.note.promotedFrom].filter((target): target is string => typeof target === "string");
 }
 
+function link(children: Map<string, string[]>, parent: string, child: string) {
+  const ids = children.get(parent) ?? [];
+  ids.push(child);
+  children.set(parent, ids);
+}
+
+// Promotion preserves all three fields, even across a demotion and a second promotion.
+const promotionKey = (at: string, machine: string, text: string) => JSON.stringify([at, machine, text]);
+
+function checkStoredRelations(store: MemoryStore, accepted: Map<string, ImportedNote>, refused: string[]) {
+  const missing = new Set<string>(), copies = new Map<string, string[]>(), candidates = new Set<string>();
+  for (const row of accepted.values()) {
+    for (const target of relationTargets(row)) if (!accepted.has(target)) missing.add(target);
+    if (row.note.promotedFrom) {
+      link(copies, row.note.promotedFrom, row.id);
+      if (!accepted.has(row.note.promotedFrom)) candidates.add(promotionKey(row.at, row.machine, row.note.text));
+    }
+  }
+  if (!copies.size && !missing.size) return missing;
+
+  const forgotten = new Set<string>(), matches = new Map<string, string>();
+  const stored = store[STORED_NOTES](missing, row => {
+    if (row.op === "forget") forgotten.add(row.target);
+    if (row.op !== "note") return;
+    if (row.promotedFrom) link(copies, row.promotedFrom, row.id);
+    if (candidates.size) {
+      const key = promotionKey(row.at, row.machine, row.text);
+      if (candidates.has(key)) matches.set(row.id, key);
+    }
+  });
+  for (const id of stored.keys()) missing.delete(id);
+  const forgottenKeys = new Set<string>();
+  for (const [id, key] of matches) if (forgotten.has(id)) forgottenKeys.add(key);
+
+  // Reads hide direct copies. The Set iterator also visits newly added descendants, once per ID.
+  const descendants = new Set<string>();
+  for (const id of forgotten) for (const child of copies.get(id) ?? []) descendants.add(child);
+  for (const id of descendants) for (const child of copies.get(id) ?? []) descendants.add(child);
+  for (const { id, at, machine, note } of accepted.values()) {
+    const parent = note.promotedFrom;
+    if (!parent) continue;
+    if (descendants.has(parent) || missing.has(parent) && forgottenKeys.has(promotionKey(at, machine, note.text))) refused.push(id);
+  }
+  return missing;
+}
+
 function unchangedAfterNormalization(note: NoteInput): boolean {
   return stripPrivateSpans(note.text).slice(0, 4000) === note.text
     && (typeof note.title !== "string" || stripPrivateSpans(note.title).slice(0, 200) === note.title);
@@ -75,9 +123,10 @@ export async function importProject(store: MemoryStore, opts: {
 }): Promise<ProjectImportResult> {
   const fd = openSync(opts.from, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const stream = createReadStream(opts.from, { fd, encoding: "utf8" });
-  const result: ProjectImportResult = { applied: opts.confirm === true, project: opts.project, read: 0, added: 0, wouldAdd: 0,
+  const result: ProjectImportResult = { applied: opts.confirm === true, project: opts.project, read: 0, added: 0, wouldAdd: 0, unresolvedTargets: 0,
     skipped: { invalid: 0, policy: 0, other: 0 }, provenance: { source: {}, peer: {}, scope: {}, machine: {} }, warnings: [OPERATIONS_WARNING] };
-  let header = false, bytes = 0;
+  let header = false, bytes = 0, unreadable = false;
+  const readRefusals = new Set<string>();
   let aliases: string[] = [];
   const pending = new Map<string, ImportedNote>(), accepted = new Map<string, ImportedNote>();
   try {
@@ -88,14 +137,18 @@ export async function importProject(store: MemoryStore, opts: {
       for await (const line of lines) {
         bytes += Buffer.byteLength(line, "utf8") + 1;
         if (bytes > PROJECT_IMPORT_MAX_BYTES) throw new Error("project import exceeded 64 MiB while reading");
-        if (Buffer.byteLength(line, "utf8") > PROJECT_IMPORT_MAX_LINE_BYTES) { result.skipped.invalid++; continue; }
+        if (Buffer.byteLength(line, "utf8") > PROJECT_IMPORT_MAX_LINE_BYTES) { unreadable = true; result.skipped.invalid++; continue; }
         if (!line.trim()) continue;
         let row: Record<string, unknown>;
         try {
           const parsed: unknown = JSON.parse(line);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
           row = parsed as Record<string, unknown>;
-        } catch { result.skipped.invalid++; continue; }
+        } catch (error) {
+          if (error instanceof SyntaxError) unreadable = true;
+          result.skipped.invalid++;
+          continue;
+        }
         if (row.schema !== EXPORT_SCHEMA || row.project !== opts.project) throw new Error("project import schema or project mismatch");
         if (row.type === "header") {
           if (header) throw new Error("project import has more than one header");
@@ -112,6 +165,8 @@ export async function importProject(store: MemoryStore, opts: {
         const imported = importedNote(row.value, [opts.project, ...aliases]);
         if (!imported || Date.parse(imported.at) > store.readNow() + PROJECT_IMPORT_FUTURE_SKEW_MS
           || imported.note.scope === "shared" && opts.allowShared !== true || !unchangedAfterNormalization(imported.note)) {
+          const id = (row.value as { id?: unknown } | null)?.id;
+          if (typeof id === "string" && /^[a-f0-9]{32}$/.test(id)) readRefusals.add(id);
           result.skipped.invalid++;
           continue;
         }
@@ -125,8 +180,9 @@ export async function importProject(store: MemoryStore, opts: {
     } finally { lines.close(); }
     if (!header) throw new Error("project import has no header");
 
+    if (unreadable) result.warnings.push("Unreadable or oversized lines may hide a target. Notes with links outside this file and their dependents were skipped.");
     for (const imported of pending.values()) {
-      if (relationTargets(imported).some(target => !pending.has(target))) {
+      if (relationTargets(imported).some(target => readRefusals.has(target) || unreadable && !pending.has(target))) {
         result.skipped.invalid++;
         continue;
       }
@@ -134,13 +190,13 @@ export async function importProject(store: MemoryStore, opts: {
       if (looksSecret(JSON.stringify(screened)) || !await opts.policy(screened)) { result.skipped.policy++; continue; }
       accepted.set(imported.id, imported);
     }
-    // A policy-refused target cannot authorize its dependents. Propagate removals before any append,
+    // A refused target cannot authorize its dependents. Propagate removals before any append,
     // regardless of file order, in linear time even when a long relation chain is refused.
     const dependents = new Map<string, string[]>(), refused: string[] = [];
+    const missing = checkStoredRelations(store, accepted, refused);
     for (const imported of accepted.values()) for (const target of relationTargets(imported)) {
-      const rows = dependents.get(target) ?? [];
-      rows.push(imported.id); dependents.set(target, rows);
-      if (!accepted.has(target)) refused.push(imported.id);
+      link(dependents, target, imported.id);
+      if (pending.has(target) && !accepted.has(target)) refused.push(imported.id);
     }
     for (let at = 0; at < refused.length; at++) {
       const id = refused[at]!;
@@ -148,6 +204,7 @@ export async function importProject(store: MemoryStore, opts: {
       result.skipped.invalid++;
       for (const dependent of dependents.get(id) ?? []) refused.push(dependent);
     }
+    for (const row of accepted.values()) if (relationTargets(row).some(target => missing.has(target))) result.unresolvedTargets++;
     result.provenance = provenance(accepted.values());
     const existing = new Set(store.portableNotes(opts.project).map(note => note.id));
     result.wouldAdd = [...accepted.keys()].filter(id => !existing.has(id)).length;

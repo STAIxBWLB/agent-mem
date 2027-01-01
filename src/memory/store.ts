@@ -384,6 +384,9 @@ function readLeaseAdmission(waitMs: number, deadline = readDeadline()): { busyTi
   return { busyTimeoutMs: waitMs, admissionTimeoutMs: remainingReadMs(deadline, waitMs) };
 }
 
+/** Internal to project transfer. Hidden authored rows must never become portable by default. */
+export const STORED_NOTES = Symbol("stored note lookup");
+
 export class MemoryStore {
   private curatedParent?: MemoryStore;
   private curatedRebuildAll = false;
@@ -1683,14 +1686,24 @@ export class MemoryStore {
   /** Hooks and derived reads list too, so an invalid settings file gives the built-in here; `search` refuses it. */
   private defaultListLimit(): number { const setting = hookSettings(this.memoryBaseDir); return setting("store.list_limit", STORE_LIST_LIMIT); }
 
+  /** Include hidden and expired notes by exact ID. Import also checks promotion and forget history. */
+  [STORED_NOTES](wanted: ReadonlySet<string>, inspect?: (row: Entry) => void): Map<string, NoteEntry> {
+    const authored = new Map<string, NoteEntry>();
+    for (const store of this.readStores()) {
+      // Export just refreshed via list(). Import needs fresh forget records before deciding which copies to accept.
+      const rows = store.generationIndex ? store.generationIndex.snapshot(inspect !== undefined).rows.map(item => item.row) : legacyEntries(readLegacySnapshot(store.dir));
+      for (const row of rows) {
+        inspect?.(row);
+        if (row.op === "note" && wanted.has(row.id) && !authored.has(row.id)) authored.set(row.id, row);
+      }
+    }
+    return authored;
+  }
+
   /** The verified authored log rows behind the current export selection, including legacy absent/null optional fields. */
   portableNotes(project: string): NoteEntry[] {
     const selected = this.list({ project, limit: Number.MAX_SAFE_INTEGER, includeSuperseded: true });
-    const wanted = new Set(selected.map(view => view.id)), authored = new Map<string, NoteEntry>();
-    for (const store of this.readStores()) {
-      const rows = store.generationIndex ? store.generationIndex.snapshot(false).rows.map(item => item.row) : legacyEntries(readLegacySnapshot(store.dir));
-      for (const row of rows) if (row.op === "note" && wanted.has(row.id) && !authored.has(row.id)) authored.set(row.id, row);
-    }
+    const authored = this[STORED_NOTES](new Set(selected.map(view => view.id)));
     return selected.map(view => {
       const row = authored.get(view.id);
       if (!row) throw new Error("exported note's authored row is unavailable");

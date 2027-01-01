@@ -2,8 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkedEntry } from "../src/memory/bridge.ts";
 import { runCli } from "../src/cli.ts";
+import { checkedEntry } from "../src/memory/bridge.ts";
 import { migrate } from "../src/memory/migrate.ts";
 import { decodeShardPack, encodeShardPacks } from "../src/memory/shard-sync-format.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
@@ -84,10 +84,10 @@ for (const storage of ["legacy", "generation"] as const) {
       expect(store.list({ includeSuperseded: true }), where).toEqual([]);
       store.rebuild();
       expect(store.get(c, project), where).toBeUndefined();
-      outcomes.push([where, result.added, result.skipped.invalid]);
+      outcomes.push([where, result.added, result.skipped.invalid, result.unresolvedTargets]);
     }
     // The direct copy B can be stored because the existing forget already hides it.
-    expect(outcomes).toEqual([["absent", 0, 1], ["stored", 0, 1], ["file", 1, 1]]);
+    expect(outcomes).toEqual([["absent", 0, 1, 0], ["stored", 0, 1, 0], ["file", 1, 1, 0]]);
     const empty = await portableHome(storage);
     expect(await importProject(empty.store, { ...options, from: source.file })).toMatchObject({ added: 1, unresolvedTargets: 1 });
     expect(empty.store.portableNotes(project)).toEqual([last]);
@@ -121,9 +121,12 @@ for (const storage of ["legacy", "generation"] as const) {
     source.advance();
     const expected = source.store.portableNotes(project);
     expect(expected.map(row => row.id).sort()).toEqual([first, second, third, fourth, fifth].sort());
+    expect(source.store.get(third, project)?.supersededBy).toBe(fourth);
     expect(await exportProject(source.base, project, { to: source.file, format: "jsonl" })).toMatchObject({ counts: { curated: 5 }, withheld: 0 });
     expect(readFileSync(source.file, "utf8")).not.toContain("Forgotten copy");
     const options = { project, from: source.file, policy: () => true, confirm: true };
+    // The original home still stores all four targets, including the expired row outside the live index.
+    expect(await importProject(source.store, { ...options, confirm: false })).toMatchObject({ unresolvedTargets: 0 });
     expect(await importProject(target.store, options)).toMatchObject({ read: 5, added: 5, skipped: { invalid: 0 }, unresolvedTargets: 4 });
     target.store.rebuild();
     expect(target.store.portableNotes(project)).toEqual(expected);
@@ -393,6 +396,24 @@ for (const reversed of [false, true]) test(`policy-refused relation targets inva
 
 const craftedId = (body: Record<string, unknown>) => entryId(body as unknown as Omit<NoteEntry, "id">);
 
+test("#1285 a missing parent needs an exact forgotten match and blocks dependents in either order", async () => {
+  const target = home("forgotten-match"), store = new MemoryStore({ home: target.dir, deferPromotions: true });
+  cleanup.push(() => store.close());
+  const original = noteBody(), id = craftedId(original), missing = "f".repeat(32);
+  seedStored(store, { ...original, id } as NoteEntry);
+  expect(store.forget(id, "person", project)?.id).toBe(id);
+  const copy = noteBody({ promotedFrom: missing }), dependent = noteBody({ supersedes: craftedId(copy) });
+  const others = [{ machine: "different" }, { at: "2026-01-01T00:00:01.000Z" }, { text: "Different" }]
+    .map(change => ({ ...copy, ...change }));
+  for (const reversed of [false, true]) {
+    const rows = [copy, dependent, ...others], from = await craftedFile(target.dir, "matching.jsonl", reversed ? rows.reverse() : rows);
+    expect(await importProject(store, { project, from, policy: () => true, confirm: reversed })).toMatchObject({
+      skipped: { invalid: 2 }, added: reversed ? 3 : 0, unresolvedTargets: 3,
+    });
+  }
+  expect(store.portableNotes(project).map(row => row.id).sort()).toEqual(others.map(craftedId).sort());
+});
+
 for (const reversed of [false, true]) test(`#1285 read and secret refusals propagate across both links, reversed=${reversed}`, async () => {
   const target = home("read-refused"), store = new MemoryStore({ home: target.dir, deferPromotions: true });
   cleanup.push(() => store.close());
@@ -428,11 +449,15 @@ test("#1285 unreadable lines block external links and dependents with a content-
 test("#1285 CLI counts accepted notes with an unresolved target once each", async () => {
   const target = home("unresolved"), before = process.env.AMEM_HOME;
   const from = await craftedFile(target.dir, "unresolved.jsonl", [noteBody({ promotedFrom: "1".repeat(32), supersedes: "2".repeat(32) })]);
+  // A JSON null is an invalid record, but cannot hide an unknown curated ID.
+  appendFileSync(from, "null\n");
   try {
     process.env.AMEM_HOME = target.base;
     const args = ["project", "import", project, "--from", from], ctx = { cwd: target.dir, env: {}, stdinTTY: false };
-    expect(await runCli(args, ctx)).toContain("1 accepted note with an unresolved target");
-    expect(JSON.parse(await runCli([...args, "--confirm", "--json"], ctx))).toMatchObject({ added: 1, unresolvedTargets: 1 });
+    expect((await runCli(args, ctx)).replace(/\s+/g, " ")).toContain("1 accepted note with an unresolved target");
+    expect(JSON.parse(await runCli([...args, "--confirm", "--json"], ctx))).toMatchObject({
+      added: 1, unresolvedTargets: 1, skipped: { invalid: 1 }, warnings: [expect.stringContaining("not exported")],
+    });
   } finally { if (before === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = before; }
 });
 
