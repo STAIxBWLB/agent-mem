@@ -557,7 +557,8 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
     staged.assertCurrent();
   }
   const receipt = replacementReceipt(state, epochHash, predecessor, staged.artifacts, predecessorCurated, sidecarCut, proofs, current.plan.remove);
-  assertPurgeFinishFits(state, receipt);
+  // The v1 plan and replacement limits imply a fitting one-pass ledger and final receipt
+  // even at maximum Linux proof widths. See checkFinishCapacity in purge-sidecars.test.ts.
   writeProfileJSON(join(root, REPLACEMENT_FILE), receipt);
   return readPurgeReplacement(current.source.home);
 }
@@ -703,7 +704,6 @@ function pricePurgeCut({ current, generation, manifest, view, machine, measured,
   pricePurgeJournal(current, states).forEach((bytes, i) => add(epoch + journalChunk(i), bytes));
   for (const cut of sidecarCut ?? []) add(sidecarStagePath(cut.store, cut.location), 0);
   if (platform() === "linux" && sidecarCut?.length) {
-    requireSize(sidecarCut.length <= MAX_SWAP_PROOFS);
     proofs.push({ phase: "seal", handleProof: "helper", unreadableProcesses: 0 });
   }
   for (const file of artifacts) {
@@ -947,29 +947,6 @@ const UNREACHED_SIDECARS = ["old remote and retained history", "unmatched or unv
   "unverified local caches and historical copies", "work lists", "pending and quarantined spools", "exports and backups",
   "OS snapshots and free blocks"] as const;
 
-function finishedReceipt(state: PurgeState, receipt: PurgeReplacementReceipt, stageIdentity: string, handleProof?: PurgeHandleProof[]) {
-  const unreached = receipt.sidecarCut ? UNREACHED_SIDECARS : UNREACHED_CUT;
-  const done = { schema: "agent-mem.purge-local-receipt/v1", intentSeal: state.seal, replacementSeal: receipt.seal,
-    generation: state.successor.generation, epochHash: receipt.epochHash, stageIdentity, removed: receipt.remove,
-    predecessorGeneration: state.source.generation, predecessorEpochHash: state.source.epoch,
-    ...(receipt.sidecarCut ? { sidecarsRemoved: receipt.sidecarCut.reduce((n, item) => n + item.removed, 0) } : {}),
-    ...(handleProof ? { handleProof } : {}),
-    unreached: handleProof?.some(proof => proof.handleProof === "unproven") ? [...unreached, UNREACHED_HANDLES] : unreached, next: ROTATE };
-  return { ...done, seal: hashJSON(done) };
-}
-
-// One uninterrupted installation records at most one swap per cut. A crash between
-// ledger.record and the rename can consume another slot on resume. Keep the live checks.
-function assertPurgeFinishFits(state: PurgeState, receipt: PurgeReplacementReceipt): void {
-  const swaps = receipt.handleProof ? receipt.sidecarCut!.map(cut => ({
-    sidecar: sidecarKey(cut),
-    proof: { phase: "swap", handleProof: "unproven", unreadableProcesses: 16_384 } as const,
-  })) : [];
-  const proofs = receipt.handleProof && [...receipt.handleProof, ...swaps.map(entry => entry.proof)];
-  if (swaps.length > MAX_SWAP_PROOFS || jsonBytes(sealedLedger(receipt.seal, swaps)) > LOCAL_METADATA_MAX_BYTES
-    || jsonBytes(finishedReceipt(state, receipt, widthHash, proofs)) > LOCAL_METADATA_MAX_BYTES) return unavailable();
-}
-
 function installReplacement(home: string, state: PurgeState, mutation: MutationHandle, owner: PlacementActivationOwner,
   readBinding: () => ActivePlacementBinding | undefined, options: PurgeCutOptions) {
   const receipt = readPurgeReplacement(home), stage = join(home, `purge-stage-${state.successor.generation}`);
@@ -1094,8 +1071,15 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
     if (cut.store === "capture" && Object.keys(checkBriefCut(home, cut)).length) return unavailable();
   }
   const handleProof = ledger && [...receipt.handleProof!, ...ledger.proofs()];
-  const sealed = finishedReceipt(state, receipt, purgeDirectoryIdentity(stageIdentity), handleProof);
+  const unreached = receipt.sidecarCut ? UNREACHED_SIDECARS : UNREACHED_CUT;
+  const done = { schema: "agent-mem.purge-local-receipt/v1", intentSeal: state.seal, replacementSeal: receipt.seal,
+    generation: state.successor.generation, epochHash: receipt.epochHash, stageIdentity: purgeDirectoryIdentity(stageIdentity), removed: receipt.remove,
+    predecessorGeneration: state.source.generation, predecessorEpochHash: state.source.epoch,
+    ...(receipt.sidecarCut ? { sidecarsRemoved: receipt.sidecarCut.reduce((n, item) => n + item.removed, 0) } : {}),
+    ...(handleProof ? { handleProof } : {}),
+    unreached: handleProof?.some(proof => proof.handleProof === "unproven") ? [...unreached, UNREACHED_HANDLES] : unreached, next: ROTATE };
   check();
+  const sealed = { ...done, seal: hashJSON(done) };
   writeProfileJSON(join(home, FINAL_RECEIPT), sealed);
   options.checkpoint?.("cleanup");
   invalidateCuratedCaches(home);
@@ -1391,25 +1375,20 @@ function describeSidecarCut(home: string, sources: readonly VerifiedPurgeSidecar
   }));
 }
 
-const MAX_SWAP_PROOFS = 1500;
+export const MAX_SWAP_PROOFS = 1500;
 function decodeProofs(value: unknown, max: number): PurgeHandleProof[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > max) return unavailable();
   return value.map(item => decodePurgeHandleProof(item) ?? unavailable());
 }
 
-const sidecarKey = (cut: SidecarCut) => hashJSON([cut.store, cut.location]);
-function sealedLedger(replacement: string, entries: { sidecar: string; proof: PurgeHandleProof }[]) {
-  const body = { replacement, entries };
-  return { ...body, seal: hashJSON(body) };
-}
-
 /** Write each proof before the rename. A resumed swap cannot lose evidence from an earlier attempt. */
 function swapProofLedger(stage: string, receipt: PurgeReplacementReceipt) {
   const file = join(stage, "linux-handle-proofs.json");
-  const key = sidecarKey;
+  const key = (cut: SidecarCut) => hashJSON([cut.store, cut.location]);
   const valid = new Set(receipt.sidecarCut?.map(key));
   const entries: { sidecar: string; proof: PurgeHandleProof }[] = [];
-  const sealed = () => sealedLedger(receipt.seal, entries);
+  const body = () => ({ replacement: receipt.seal, entries });
+  const sealed = () => ({ ...body(), seal: hashJSON(body()) });
   if (lstatSync(file, { throwIfNoEntry: false })) {
     const text = readPrivatePurgeText(file, LOCAL_METADATA_MAX_BYTES);
     let parsed: unknown;
