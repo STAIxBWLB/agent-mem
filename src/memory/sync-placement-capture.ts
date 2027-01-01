@@ -174,11 +174,12 @@ function sourceRecheck(home: string, root: BigIntStats, checks: readonly (() => 
   };
 }
 
-/** ponytail: capture holds the whole home in memory, capped at 16 metadata objects per scope, 4096 and 8 MiB of
- * metadata across the home, 2048 project directory entries, 256 captured/selected realms and 64 MiB/20000 source
- * rows across all realms (#414 raised 8 MiB; a 23 MB/10,248-row home was refused).
+/** ponytail: ordinary previews retain up to 20,000 physical nonblank source rows across all captured realms.
+ * Writer renewal and purge count 20,000 rows per complete realm. All walks keep the 64 MiB source limit across
+ * realms (#414 raised it from 8 MiB after a 23 MB/10,248-row home was refused). Capture allows 16 metadata
+ * objects per scope, 4,096 objects and 8 MiB of metadata per home, 2,048 project directory entries and 256 realms.
  * #550 measured 250 activated realms (about 2,250 objects) at 257 ms and +15 MB RSS. Larger homes need a reviewed
- * chunked/streaming activation proof; no input is silently omitted at this ceiling. */
+ * streaming activation proof. Capture refuses incomplete coverage. */
 function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment, consumer?: SourceConsumer): Generator<void, PlacementSourcePreview, void> {
   const { renewal, purge } = consumer ?? {};
   let selection: PlacementRealm[] | undefined;
