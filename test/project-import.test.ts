@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { checkedEntry } from "../src/memory/bridge.ts";
+import { PREFERENCE_MIN_READER } from "../src/memory/formats.ts";
 import { migrate } from "../src/memory/migrate.ts";
 import { decodeShardPack, encodeShardPacks } from "../src/memory/shard-sync-format.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
@@ -56,7 +57,54 @@ function seedStored(store: MemoryStore, row: NoteEntry) {
   store.refresh();
 }
 
+const raisePreference = `amem formats raise curated ${PREFERENCE_MIN_READER}`;
+const preferenceRefusal = `a preference note needs a curated or home format floor of at least ${PREFERENCE_MIN_READER}`;
+function preferenceFloor(base: string, surface: "curated" | "home") {
+  writeFileSync(join(base, "formats.json"), JSON.stringify([{ surface, minReader: PREFERENCE_MIN_READER, since: "2026-11-11" }]));
+}
+
 for (const storage of ["legacy", "generation"] as const) {
+  test(`#1291 ${storage} a late preference refuses the whole batch before the first append`, async () => {
+    const { store, dir, base } = await portableHome(storage);
+    const at = "2024-12-31T00:00:00.000Z";
+    const rows = [noteBody({ at, kind: "decision", text: "Ordinary first" }),
+      noteBody({ at, kind: "preference", peer: "person", text: "Prefer short answers" })];
+    const opts = { project, from: await craftedFile(dir, "ordered.jsonl", rows), policy: () => true };
+    const before = authoredLogs(store.dir);
+    const preview = await importProject(store, opts);
+    expect(preview).toMatchObject({ wouldAdd: 2, added: 0 });
+    expect(authoredLogs(store.dir)).toEqual(before);
+    await expect(importProject(store, { ...opts, confirm: true })).rejects.toThrow(preferenceRefusal);
+    expect(authoredLogs(store.dir)).toEqual(before);
+    expect(preview.warnings).toContainEqual(expect.stringContaining(raisePreference + " --confirm"));
+    expect(preview.warnings.join(" ")).not.toContain(base);
+    expect(existsSync(join(base, "formats.json"))).toBe(false);
+
+    preferenceFloor(base, storage === "legacy" ? "curated" : "home");
+    expect((await importProject(store, opts)).warnings.join(" ")).not.toContain(raisePreference);
+    expect(await importProject(store, { ...opts, confirm: true })).toMatchObject({ added: 2, wouldAdd: 2 });
+    expect(store.portableNotes(project).map(row => row.id).sort()).toEqual(rows.map(craftedId).sort());
+  });
+
+  test(`#1291 ${storage} a stored preference does not require a floor to import a new decision`, async () => {
+    const { store, dir } = await portableHome(storage);
+    const at = "2024-12-31T00:00:00.000Z";
+    const existing = noteBody({ at, kind: "preference", peer: "person", text: "Already stored" });
+    // Model a restored authored segment on a home that has never recorded a floor.
+    const file = join(store.dir, "log", "crafted.jsonl");
+    const bytes = JSON.stringify({ ...existing, id: craftedId(existing) }) + "\n";
+    appendFileSync(file, bytes, { mode: 0o600 });
+    store.refresh();
+    const decision = noteBody({ at, kind: "decision", text: "New decision" });
+    const opts = { project, from: await craftedFile(dir, "stored.jsonl", [existing, decision]), policy: () => true };
+    const preview = await importProject(store, opts);
+    expect(preview.wouldAdd).toBe(1);
+    expect(preview.warnings.join(" ")).not.toContain(raisePreference);
+    expect(await importProject(store, { ...opts, confirm: true })).toMatchObject({ added: 1, wouldAdd: 1 });
+    expect(readFileSync(file, "utf8")).toBe(bytes);
+    expect(store.portableNotes(project).map(row => row.id).sort()).toEqual([existing, decision].map(craftedId).sort());
+  });
+
   test(`#1286 ${storage} preview counts only missing authored notes`, async () => {
     const source = await portableHome(storage);
     for (let i = 0; i < 4; i++) source.note(`Original ${i}`);
@@ -323,6 +371,48 @@ test("JSONL uses authored rows so task, demotion, supersession and alias state c
   const result = await importProject(restored, { from: file, project, policy: () => true, confirm: true });
   expect(result).toMatchObject({ read: 6, added: 6, skipped: { invalid: 0, policy: 0 } });
   expect(restored.portableNotes(project).map(note => note.id).sort()).toEqual([task, old, replacement, demoted, aliased, original.list({ includeSuperseded: true }).find(view => view.title === "Portable decision")!.id].sort());
+});
+
+test("#1291 a preference matching an earlier legacy import does not require a floor", async () => {
+  const { dir, store } = await portableHome("legacy");
+  const first = noteBody({ at: "2024-12-31T00:00:00.000Z", source: "claude-mem", kind: "decision" });
+  const preference = { ...first, kind: "preference", peer: "person" };
+  const opts = { project, from: await craftedFile(dir, "matched.jsonl", [first, preference]), policy: () => true };
+  const preview = await importProject(store, opts);
+  expect(preview).toMatchObject({ read: 2, wouldAdd: 1, skipped: { invalid: 0 } });
+  expect(preview.warnings.join(" ")).not.toContain(raisePreference);
+  expect((await importProject(store, { ...opts, confirm: true })).added).toBe(1);
+  expect(store.portableNotes(project).map(row => row.id)).toEqual([craftedId(first)]);
+  expect((await importProject(store, opts)).warnings.join(" ")).not.toContain(raisePreference);
+});
+
+test("#1291 split CLI checks shared preferences before writing to either store", async () => {
+  const { dir, base } = home("split-preference"), previous = process.env.AMEM_HOME;
+  new MemoryStore({ memoryDir: base, deferPromotions: true }).close();
+  ensureShardDescriptor(base, project);
+  await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
+  openShardStore({ memoryDir: base, project, deferPromotions: true }).close();
+  const rows = [noteBody({ kind: "decision" }), noteBody({ scope: "shared", kind: "preference", peer: "person", text: "Shared preference" })];
+  const from = await craftedFile(dir, "shared.jsonl", rows);
+  const args = ["project", "import", project, "--from", from], ctx = { cwd: dir, env: {}, stdinTTY: false };
+  const logs = () => [authoredLogs(shardDir(base, project)), authoredLogs(join(base, "user"))];
+  try {
+    process.env.AMEM_HOME = base;
+    const before = logs();
+    const filtered = JSON.parse(await runCli([...args, "--json"], ctx));
+    expect(filtered.wouldAdd).toBe(1);
+    expect(filtered.warnings.join(" ")).not.toContain(raisePreference);
+    args.push("--allow-shared");
+    expect((await runCli(args, ctx)).replace(/\s+/g, " ")).toContain(raisePreference);
+    const preview = JSON.parse(await runCli([...args, "--json"], ctx));
+    expect(preview.wouldAdd).toBe(2);
+    expect(preview.warnings).toContainEqual(expect.stringContaining(raisePreference + " --confirm"));
+    await expect(runCli([...args, "--confirm"], ctx)).rejects.toThrow(preferenceRefusal);
+    expect(logs()).toEqual(before);
+    preferenceFloor(base, "curated");
+    expect(JSON.parse(await runCli([...args, "--confirm", "--json"], ctx)).added).toBe(2);
+    expect(logs().map(files => JSON.parse(Object.values(files).join("")).id)).toEqual(rows.map(craftedId));
+  } finally { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; }
 });
 
 test("a split target routes an imported alias note to its existing alias shard", async () => {

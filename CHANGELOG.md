@@ -8,6 +8,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - `amem purge` now allows 20,000 local source rows per user or project realm. The 64 MiB home source limit and 20,000-row published history limit still apply. In three Linux runs per fixture, median peak RSS was 274.8 MiB on the original 20,000-row baseline and 2,308.5 MiB with nearly 64 MiB in one realm (maximum 2,315.3 MiB). Refs #1277.
 
+### Fixed
+
+- `amem project import` now warns in preview when a new preference needs a higher format floor. In that case `--confirm` stops before writing any notes. Preferences already stored do not block the import. Refs #1291.
+
 ## 0.72.0
 
 ### Added
