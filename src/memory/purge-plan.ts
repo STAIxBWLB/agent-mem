@@ -130,10 +130,11 @@ export function planPurge(home: string, input: { entryId: string; matchFile?: st
 }
 
 /** The complete local admitted source proves absent announced IDs; effects stay limited to present matches. */
-export function planPeerLocalPurge(home: string, announced: readonly PurgeRow[]): PurgePreview {
+export function planPeerLocalPurge(home: string, announced: readonly PurgeRow[], owner?: PlacementActivationOwner): PurgePreview {
   if (!announced.length || announced.length > 1000 || announced.some(row => !ID.test(row.id) || !HASH.test(row.rowHash))) return unavailable();
   const evidence = purgeEvidence();
-  return collectPurgeSources(previewPurgeSources(home, evidence.add), evidence, announced[0]!.id, undefined, announced).plan;
+  const source = owner ? previewOwnedPurgeSources(home, owner, evidence.add) : previewPurgeSources(home, evidence.add);
+  return collectPurgeSources(source, evidence, announced[0]!.id, undefined, announced).plan;
 }
 
 type LockedPlan = ReturnType<typeof collectPurgeSources>;
