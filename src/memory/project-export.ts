@@ -12,7 +12,7 @@ import { readProjectCuratedNotes, type ProjectExportReason } from "./read-curate
 import { realPath } from "./platform.ts";
 import { bindHostPolicyFloor } from "./host-policy-floor.ts";
 import type { MemoryPolicy } from "./policy.ts";
-import type { NoteEntry } from "./store.ts";
+import { STORED_NOTES, type NoteEntry } from "./store.ts";
 import { looksSecret } from "./screen.ts";
 import { aliasedKeys } from "./shard.ts";
 import { openWorkListStoreIfPresent } from "./work-lists.ts";
@@ -224,12 +224,15 @@ export async function exportProject(base: string, key: string, opts: { to: strin
     if (store) stores.push(store);
     // The project's own rows and those of a key aliased to it; another project's shared note is not this project's and stays out of its bundle.
     const keys = new Set([project, ...aliasedKeys(base, project)]);
-    const authored = format === "jsonl" ? new Map((store?.portableNotes(project) ?? []).map(row => [row.id, row])) : undefined;
-    for (const view of store?.list({ project, limit: Number.MAX_SAFE_INTEGER, includeSuperseded: true }) ?? []) {
-      if (!keys.has(view.project)) continue;
-      const value = format === "jsonl" ? authored!.get(view.id) : view;
+    const views = (store?.list({ project, limit: Number.MAX_SAFE_INTEGER, includeSuperseded: true }) ?? []).filter(view => keys.has(view.project));
+    // Hidden originals participate only in screening, never in the export selection.
+    const authored = format === "jsonl" ? store?.[STORED_NOTES](new Set(views.flatMap(view =>
+      view.promotedFrom ? [view.id, view.promotedFrom] : [view.id]))) : undefined;
+    for (const view of views) {
+      const value = authored ? authored.get(view.id) : view;
       if (!value) throw new Error("exported note's authored row is unavailable");
-      if (!await allowed(value)) { withheld++; continue; }
+      const original = value.promotedFrom && authored?.get(value.promotedFrom);
+      if (original && !await allowed(original) || !await allowed(value)) { withheld++; continue; }
       emit(value); counts.curated++;
     }
     begin(`],"goals":[`, "goals", "Goals");
