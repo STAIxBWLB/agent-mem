@@ -65,18 +65,24 @@ export class SegmentReader {
   readonly sourceByteLimit?: number;
   readonly sourceFileLimit?: number;
   private readonly sourceRowLimit?: number;
-  constructor(private remainingBytes = Infinity, limits: { maxSourceBytes?: number; maxRows?: number } = {}) {
-    for (const value of [remainingBytes, limits.maxSourceBytes ?? Infinity, limits.maxRows ?? Infinity]) if (value !== Infinity && (!Number.isSafeInteger(value) || value < 0)) failure();
+  constructor(private remainingBytes = Infinity, limits: { maxSourceBytes?: number; maxRows?: number; maxFiles?: number } = {}) {
+    for (const value of [remainingBytes, limits.maxSourceBytes ?? Infinity, limits.maxRows ?? Infinity, limits.maxFiles ?? Infinity]) if (value !== Infinity && (!Number.isSafeInteger(value) || value < 0)) failure();
     this.sourceByteLimit = limits.maxSourceBytes;
     this.remainingSourceBytes = limits.maxSourceBytes ?? Infinity;
     this.remainingRows = limits.maxRows ?? Infinity;
     this.sourceRowLimit = limits.maxRows;
-    this.sourceFileLimit = limits.maxRows;
-    this.remainingFiles = limits.maxRows ?? Infinity;
+    this.sourceFileLimit = limits.maxFiles ?? limits.maxRows;
+    this.remainingFiles = this.sourceFileLimit ?? Infinity;
+  }
+  /** Renewal alone discards a complete realm. File entries and both byte budgets span the home. */
+  resetRealmRows(): void {
+    this.remainingRows = this.sourceRowLimit ?? Infinity;
+    this.sourceRows = 0;
+    this.prefixes.clear();
   }
   inspectionMetrics(): { sourceBytes: number; rows: number } { return { sourceBytes: this.sourceBytes, rows: this.sourceRows }; }
   /** Inspection counts directory entries and archived segment names before their arrays/maps can grow.
-   * ponytail: metadata entries share maxRows (public inspection: 20000), including empty files.
+   * ponytail: metadata entries default to maxRows (public inspection: 20000), including empty files.
    * Upgrade with a separately budgeted catalog proof if valid profiles need a larger metadata frontier.
    */
   reserveSourceFiles(count: number): void {

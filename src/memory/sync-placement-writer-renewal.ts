@@ -1,7 +1,7 @@
 /** Person-only same-epoch writer renewal. No source/journal recovery, publication or floor writer. */
 import { randomBytes, createHash } from "node:crypto";
 import { lstatSync, opendirSync } from "node:fs";
-import { join, basename } from "node:path";
+import { join } from "node:path";
 import { types } from "node:util";
 import { canonicalJSON, readProfileJSON, hashJSON, legacyProfileMarkerShape } from "./generation.ts";
 import { validatePlacementProfile } from "./sync-placement-format.ts";
@@ -17,7 +17,7 @@ import { requireWriterRenewalHomeFloor } from "./sync-placement-prerequisites.ts
 import { resolvePlacementWindow } from "./sync-placement-checkpoint-storage.ts";
 import { withPlacementMutationFences } from "./sync-placement-activation-locks.ts";
 import { assertPlacementActivationOwner, type PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
-import { previewSyncPlacementSources, previewOwnedSyncPlacementSources, PlacementPendingSourceError, PlacementSourceBoundError } from "./sync-placement-capture.ts";
+import { verifyRenewalSources, PlacementPendingSourceError, PlacementSourceBoundError } from "./sync-placement-capture.ts";
 import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_REALM_LIMIT } from "./sync-placement-project-directories.ts";
 import { SyncPlacementJournalError } from "./sync-placement-journal-format.ts";
 import type { InspectionBound } from "./inspection-bound.ts";
@@ -95,35 +95,79 @@ function directories(home:string,a:ActivePlacementBinding):string[]{
   for(const dir of out)checked(dir);
   return[...new Set(out)].sort();
 }
-function pendingSources(home:string,owner?:PlacementActivationOwner):()=>void{
-  let source: ReturnType<typeof previewSyncPlacementSources>;
-  try { source=owner?previewOwnedSyncPlacementSources(home,owner):previewSyncPlacementSources(home); }
-  catch(error){if(error instanceof PlacementSourceBoundError || error instanceof PlacementPendingSourceError)throw error;throw new WriterRenewalError("source");}
-  try{
-    const checks=source.directories.map(captureInspectionPendingPrunes);
-    for(const dir of source.directories){
-      const history=join(dir,"prune-plans","selector-history");if(!lstatSync(history,{throwIfNoEntry:false}))continue;
-      const seen=new Set<string>();
-      for(const name of list(history,128)){
-        const m=/^([a-f0-9]{64})\.json(\.pending)?$/.exec(name);if(!m)throw new WriterRenewalError("unreadable-prune-plans");if(m[2])throw new WriterRenewalError("pending");seen.add(m[1]!);
-        if(seen.size>64)throw new WriterRenewalError("selector-history-bound");
-        const stat=lstatSync(join(history,name));if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.uid!==process.getuid?.()||(stat.mode&0o077)!==0||stat.size>262144)throw new WriterRenewalError("unreadable-prune-plans");
-        const plan=validatePrunePlan(readProfileJSON(join(dir,"prune-plans",m[1]+".json")));
-        if(plan.seal!==m[1]||plan.rows.length!==1)throw new WriterRenewalError("unreadable-prune-plans");
-        const prior=readProfileJSON(join(history,name));if(!prior||typeof prior!=="object"||hashJSON(prior)!==plan.selectorRevision)throw new WriterRenewalError("unreadable-prune-plans");
-        if((prior as {schema?:unknown}).schema==="agent-mem.profile/v3")validatePlacementProfile(prior);else if(!legacyProfileMarkerShape(prior))throw new WriterRenewalError("unreadable-prune-plans");
-        const row=plan.rows[0]!.payload;
-        if(![...source.specialRows.values()].some(item=>item.row.id===row.id&&hashJSON(item.row)===hashJSON(row)
-          &&(dir===home||basename(dir)==="user"&&item.key.realm.scope==="user"||item.key.realm.scope==="project"&&item.key.realm.keyHash.slice(0,16)===basename(dir))))throw new WriterRenewalError("unreadable-prune-plans");
-      }
+// The direct namespace check covers plan files and the history directory, but an in-place
+// edit of an existing nested selector does not change its parent directory's stamp.
+function selectorStamp(file: string): string {
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.uid !== BigInt(process.getuid!())
+    || (stat.mode & 0o077n) !== 0n || stat.size > 262144n) throw new WriterRenewalError("unreadable-prune-plans");
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+function capturePrunes(dirs: string[], missing: Set<string>): () => void {
+  const checks = dirs.map(captureInspectionPendingPrunes);
+  const selectors = new Map<string, string>();
+  for (const dir of dirs) {
+    const history = join(dir, "prune-plans", "selector-history");
+    if (!lstatSync(history, { throwIfNoEntry: false })) continue;
+    const seen = new Set<string>();
+    for (const name of list(history, 128)) {
+      const m = /^([a-f0-9]{64})\.json(\.pending)?$/.exec(name);
+      if (!m) throw new WriterRenewalError("unreadable-prune-plans");
+      if (m[2]) throw new WriterRenewalError("pending");
+      seen.add(m[1]!);
+      if (seen.size > 64) throw new WriterRenewalError("selector-history-bound");
+      const file = join(history, name);
+      selectors.set(file, selectorStamp(file));
+      const plan = validatePrunePlan(readProfileJSON(join(dir, "prune-plans", name)));
+      if (plan.seal !== m[1] || plan.rows.length !== 1) throw new WriterRenewalError("unreadable-prune-plans");
+      const prior = readProfileJSON(file);
+      if (!prior || typeof prior !== "object" || hashJSON(prior) !== plan.selectorRevision) throw new WriterRenewalError("unreadable-prune-plans");
+      if ((prior as {schema?: unknown}).schema === "agent-mem.profile/v3") validatePlacementProfile(prior);
+      else if (!legacyProfileMarkerShape(prior)) throw new WriterRenewalError("unreadable-prune-plans");
+      const row = plan.rows[0]!.payload;
+      missing.add(canonicalJSON([dir, row.id, hashJSON(row)]));
     }
-    return()=>{source.assertSourcesUnchanged();for(const check of checks)check();};
-  }catch(error){
-    if(error instanceof WriterRenewalError)throw error;
-    if(error instanceof SharedWriterRevisionError&&error.code==="bound")throw new WriterRenewalError("selector-history-bound");
-    if(error instanceof SyncPlacementJournalError){
-      if(error.code==="bound")throw new WriterRenewalError("prune-plans-bound");
-      if(error.code==="pending")throw new WriterRenewalError("pending");
+  }
+  return () => {
+    for (const check of checks) check();
+    for (const [file, stamp] of selectors) if (selectorStamp(file) !== stamp) throw new WriterRenewalError("changed");
+  };
+}
+
+function pendingSources(home: string, owner?: PlacementActivationOwner): () => void {
+  // Preload only requested witnesses (at most 64 per directory). Defer errors so source
+  // refusals still win, followed by an earlier unmatched witness before a later bad plan.
+  const missing = new Set<string>();
+  let sourceCheck: () => void, pruneCheck: (() => void) | undefined, pruneError: unknown;
+  try {
+    sourceCheck = verifyRenewalSources(home, owner, {
+      prepare(dirs) {
+        try { pruneCheck = capturePrunes(dirs, missing); }
+        catch (error) { pruneError = error; }
+      },
+      witness(dir, key) {
+        if (!missing.size) return;
+        missing.delete(canonicalJSON([home, key.id, key.rowHash]));
+        missing.delete(canonicalJSON([dir, key.id, key.rowHash]));
+      },
+    });
+  } catch (error) {
+    if (error instanceof PlacementSourceBoundError || error instanceof PlacementPendingSourceError) throw error;
+    throw new WriterRenewalError("source");
+  }
+  try {
+    if (missing.size) throw new WriterRenewalError("unreadable-prune-plans");
+    if (!pruneCheck) throw pruneError;
+    const check = pruneCheck;
+    check();
+    return () => { sourceCheck(); check(); };
+  } catch (error) {
+    if (error instanceof WriterRenewalError) throw error;
+    if (error instanceof SharedWriterRevisionError && error.code === "bound") throw new WriterRenewalError("selector-history-bound");
+    if (error instanceof SyncPlacementJournalError) {
+      if (error.code === "bound") throw new WriterRenewalError("prune-plans-bound");
+      if (error.code === "pending") throw new WriterRenewalError("pending");
     }
     throw new WriterRenewalError("unreadable-prune-plans");
   }
@@ -168,7 +212,8 @@ export async function renewSyncPlacementWriters(options:PlacementActivationOptio
     // The preview's own composition (#288 step 1), read without a plan: `newPlan` is null here, and the epoch's one
     // active.json slot is included exactly as the counted total includes it. A pending renewal intent lives outside the
     // epoch directory, so `objectSlotsRemaining` can be smaller than the composition suggests.
-    try{journalClear(home,b.epochHash);pendingSources(home);objectSlotsRemaining=256-readPlacementJournal(home,b.epochHash).objects;
+    let sourceCheck: (() => void) | undefined;
+    try{journalClear(home,b.epochHash);sourceCheck=pendingSources(home);objectSlotsRemaining=256-readPlacementJournal(home,b.epochHash).objects;
       journalObjects=readPlacementPublicationMetadata(home,b.epochHash,io=>placementJournalObjectComposition({names:io.names()}));}catch(error){recoveryReady=false;sourceBlocker=placementSourceBlocker(error);}
     let writers = previewActivePlacementWriters(home, options.ownRoot, options.writerRoots);
     if (!options.writerRoots.length) {
@@ -179,6 +224,13 @@ export async function renewSyncPlacementWriters(options:PlacementActivationOptio
           writers = previewActivePlacementWriters(home, options.ownRoot, listing.suggestedRoots);
         }
       } catch { /* Keep the original diagnostic if discovery cannot prove a candidate. */ }
+    }
+    if (recoveryReady) {
+      try {
+        if (!sourceCheck) throw new WriterRenewalError("source");
+        sourceCheck();
+        if (lstatSync(join(home, "profile.lock"), { throwIfNoEntry: false })) throw new WriterRenewalError("pending");
+      } catch (error) { recoveryReady = false; sourceBlocker = placementSourceBlocker(error); }
     }
     const remaining = WRITER_REVISION_LIMIT - history.sequence;
     const candidatesSupported = writers.complete && writers.roots.every(row => supported(row.version));
@@ -203,8 +255,15 @@ export async function renewSyncPlacementWriters(options:PlacementActivationOptio
   // An unlocked refusal stays entirely passive; crashed owners must first be reclaimed by the real fences below.
   const passivePreflight=options.mode==="apply"||options.mode==="resume"&&history.pending&&!history.appendStarted&&!lstatSync(join(home,"profile.lock"),{throwIfNoEntry:false});
   let sourceCheck=passivePreflight?(journalClear(home,b.epochHash),pendingSources(home)):undefined;
-  return withPlacementMutationFences(home,directories(home,initial),async(mutation,owner)=>{
-    if(options.mode==="resume"&&history.pending&&!history.appendStarted){journalClear(home,b.epochHash);sourceCheck=pendingSources(home,owner);}
+  const fenced = directories(home, initial);
+  return withPlacementMutationFences(home,fenced,async(mutation,owner)=>{
+    if (options.mode === "resume" && history.pending && !history.appendStarted) {
+      journalClear(home, b.epochHash);
+      const lockedCheck = pendingSources(home, owner);
+      sourceCheck?.();
+      sourceCheck = lockedCheck;
+      if (canonicalJSON(directories(home, initial)) !== canonicalJSON(fenced)) throw new WriterRenewalError("changed");
+    }
     let intent=history.pending;
     const cleanupOnly=!intent&&options.mode==="resume"&&!!history.current;
     if(cleanupOnly){
