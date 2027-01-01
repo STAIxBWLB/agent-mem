@@ -10,6 +10,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- When a realm exceeds 20,000 rows, `amem purge` now says whether the user realm or a project exceeded the limit and points to [Size limits and recovery](docs/purge.md#size-limits-and-recovery). Refs #1294.
+
 - `amem project import` now warns in preview when a new preference needs a higher format floor. In that case `--confirm` stops before writing any notes. Preferences already stored do not block the import. Refs #1291.
 
 ## 0.72.0
