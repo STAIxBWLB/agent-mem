@@ -10,6 +10,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
+- `amem purge remote` now names the 20,000-row published-history limit in preview and confirmation and points to the manual remote move in `docs/purge.md`. The local and published-history limits are unchanged. Part of #1277.
+
 - A local purge now stops before writing its intent when the replacement is certain to exceed a size limit. If the size depends on files or handle proofs produced during staging, the purge can still stop before sealing the replacement. Run `amem purge --resume` to discard that incomplete stage. The home-wide limit remains 20,000 source rows. Part of #1277.
 
 - `amem consolidate` now groups `fail` Records by anchors and recorded symptom, so different failures on one path become separate candidates and a new failure is proposed after an earlier one was decided. A redelivered or copied row is not another attempt, and a row withheld by policy is no longer cited. Other kinds keep their grouping, and stored candidates and formats are unchanged. For every Record kind, an earlier decision now also stops a repeat when more than 500 newer candidates are retained across joined project keys. After a downgrade, an older version can propose a decided `fail` again. Refs #1197, #1273.

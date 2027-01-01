@@ -1,17 +1,20 @@
 import { readConfiguredPendingPurge } from "../src/memory/purge-peer-configured.ts";
 import { confirmConfiguredSuccessorRebind, previewConfiguredSuccessorRebind } from "../src/memory/purge-rebind-configured.ts";
-import { inspectionNote } from "./fakes/sync-placement-inspection.ts";
-import { openShardStore } from "../src/memory/store.ts";
+import { inspectionGit, inspectionNote } from "./fakes/sync-placement-inspection.ts";
+import { entryId, openShardStore, type NoteEntry } from "../src/memory/store.ts";
 import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
-import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { expect, spyOn, test } from "bun:test";
+import * as locks from "../src/memory/sync-placement-activation-locks.ts";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { githubPurgeTarget, verifyRemotePurgeFence, type RemotePurgeHttp } from "../src/memory/purge-remote-fence.ts";
 import { canonicalPurgeBytes, decodePurgeAnnouncement } from "../src/memory/purge-remote-format.ts";
 import { deleteExactPurgeHeads, ordinaryPurgeGitEnv, purgeRemoteGit } from "../src/memory/purge-remote-git.ts";
 import { confirmRemotePurge, previewRemotePurge, type RemotePurgePort } from "../src/memory/purge-remote.ts";
-import { hashJSON } from "../src/memory/generation.ts";
+import { remotePurgeRefusalForMarkedSession } from "../src/memory/purge-remote-refusal.ts";
+import { ShardHistoryError } from "../src/memory/shard-sync-history.ts";
+import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { memoryGitSync, realPath } from "../src/memory/platform.ts";
 import { compilePlacementGitObjects } from "../src/memory/sync-placement-git.ts";
 import { encodeShardPacks } from "../src/memory/shard-sync-format.ts";
@@ -113,6 +116,23 @@ for (const competitor of [false, true]) test(competitor
         files, version: "v3", origins: new Map(), manifests: new Map() }),
     };
     const plan = await previewRemotePurge(port);
+    if (!competitor) {
+      const detail = { kind: "history-rows", limit: 20_000, observed: 20_001 };
+      const typed = new ShardHistoryError("bound", detail);
+      let touched = false;
+      const accessor = Object.defineProperty(new ShardHistoryError("bound"), "bound", {
+        get() { touched = true; return detail; },
+      });
+      const nested = Object.defineProperty({ ...detail }, "kind", { get() { touched = true; return detail.kind; } });
+      const inherited = Object.create(new Proxy({}, { getPrototypeOf() { throw Error("unreadable prototype"); } }));
+      for (const error of [new Error(historyMessage), { code: "bound", bound: detail }, accessor, new ShardHistoryError("bound", nested),
+        inherited, new ShardHistoryError("bound", Object.create(detail)),
+        new Proxy(typed, {}), new ShardHistoryError("bound", new Proxy(detail, {})), new ShardHistoryError("bound"),
+        ...["object-bytes", "graph-objects", "graph-bytes"].map(kind => new ShardHistoryError("bound", { ...detail, kind }))]) {
+        await expect(previewRemotePurge({ ...port, history: async () => { throw error; } })).rejects.toThrow("coverage or policy unverified");
+      }
+      expect(touched).toBe(false);
+    }
     const binding = `refs/heads/amem-purge/${plan.binding.predecessor.epoch}`;
     expect(await transport.readRef(binding)).toBeUndefined();
     expect(await transport.readRef(oldRef)).toBe(predecessor.commit);
@@ -149,6 +169,100 @@ for (const competitor of [false, true]) test(competitor
     }
   } finally { fixture.close(); rmSync(root, { recursive: true, force: true }); }
 }, 60_000);
+
+const historyMessage = "Remote purge refused (published history exceeds the 20,000-row limit). Use the manual remote move in docs/purge.md.";
+
+test("#1277 configured remote counts physical history across realms before any publication", async () => {
+  const f = await placementActivationFixture(1, 0);
+  try {
+    const home = f.base;
+    await activateSyncPlacement(f.options("apply"));
+    const input = [...previewSyncPlacementSources(home).rows.values()].map(item => item.row);
+    writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
+    await applyPurge(home, planPurge(home, { entryId: f.allowed }));
+    const read = () => readFinishedRemotePurge(home), cut = read();
+    const cache = join(home, "shard-sync-placement", "objects.git");
+    mkdirSync(cache, { recursive: true, mode: 0o700 });
+    inspectionGit(cache, "init", "--bare", "-q");
+    inspectionGit(cache, "remote", "add", "origin", target.cloneUrl);
+    const heads = new Map<string, string>();
+    function tip(project: string, extra: boolean) {
+      const note = input.find(row => row.op === "note" && row.project === project && row.id !== f.declined)!;
+      const files = new Map<string, Buffer>();
+      // Distinct packs avoid counting a repeated object twice. Each realm has one logical row.
+      for (const count of [1800, 1700, 1600, 1500, 1400, 1300, 700, ...(extra ? [1] : [])]) {
+        for (const [path, bytes] of encodeShardPacks(Array(count).fill(note))) files.set(path, bytes);
+      }
+      expect([...files.values()].reduce((n, bytes) => n + bytes.toString().split("\n").length - 1, 0)).toBe(extra ? 10_001 : 10_000);
+      files.set("shard.json", canonicalPurgeBytes({ schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, scope: "project", key: project }));
+      const root = compilePlacementGitObjects(files, null, 1);
+      for (const item of root.objects) {
+        const object = memoryGitSync(["--git-dir", cache, "hash-object", "-w", "-t", item.type, "--stdin"], { cwd: home, input: item.bytes, encoding: "utf8" });
+        expect(object.stdout.trim()).toBe(item.oid);
+      }
+      return root.commit;
+    }
+    const ref = (project: string) => "refs/heads/amem/p/" + shardKeyHash(project);
+    heads.set(ref(f.project), tip(f.project, false));
+    heads.set(ref("placement-bulk-0"), tip("placement-bulk-0", false));
+    const overflow = tip("placement-bulk-0", true);
+    for (const name of readdirSync(cache, { recursive: true })) {
+      const file = join(cache, String(name));
+      chmodSync(file, lstatSync(file).isDirectory() ? 0o700 : 0o600);
+    }
+    let writes = 0;
+    const options = { http: mockHttp(), transport: { ...purgeRemoteGit(cache, {}, true),
+      async predecessorHeads() { return new Map(heads); },
+      async publish() { writes++; throw Error("unexpected publication"); },
+    } };
+    const port = () => configuredRemotePurgePort(home, activationOwnRoot, env, read, options);
+    const plan = await previewRemotePurge(port());
+    expect(plan.binding.realms).toHaveLength(2);
+    heads.set(ref("placement-bulk-0"), overflow);
+    const before = [...heads];
+    const error = await previewRemotePurge(port()).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(historyMessage);
+    expect(remotePurgeRefusalForMarkedSession(error)?.message).toBe(historyMessage);
+    expect(remotePurgeRefusalForMarkedSession(new Error(historyMessage))).toBeUndefined();
+    await expect(confirmConfiguredRemotePurge(home, activationOwnRoot, env, canonicalPurgeBytes(plan), read, options)).rejects.toThrow(historyMessage);
+    expect(writes).toBe(0);
+    expect([...heads]).toEqual(before);
+    expect(read()).toEqual(cut);
+    expect(lstatSync(join(home, "purge-publication-block.json")).isFile()).toBe(true);
+  } finally { f.close(); }
+}, 120_000);
+
+// The cut in the configured fixture leaves one project row. Exercise the same
+// operation with 20,000 physical rows across two realms and one additional row.
+async function atSourceWindow<T>(home: string, note: NoteEntry, inside: () => Promise<T>, ownedOverflow: () => Promise<void>, outside: () => Promise<void>) {
+  const { id: _id, ...body } = note;
+  const shared = { ...body, scope: "shared" as const };
+  const project = join(home, "projects", shardKeyHash(note.project), "log", "window.jsonl");
+  const user = join(home, "user", "log", "window.jsonl"), overflow = join(home, "user", "log", "overflow.jsonl");
+  const line = canonicalJSON({ ...shared, id: entryId(shared) }) + "\n";
+  const create = { flag: "wx", mode: 0o600 };
+  try {
+    writeFileSync(project, (canonicalJSON(note) + "\n").repeat(9999), create);
+    writeFileSync(user, line.repeat(10_000), create);
+    const result = await inside();
+    const enter = locks.withPlacementActivationFences;
+    const fence = spyOn(locks, "withPlacementActivationFences").mockImplementationOnce((root, dirs, work) => {
+      writeFileSync(overflow, line, create);
+      return enter(root, dirs, work);
+    });
+    try {
+      await ownedOverflow();
+      expect(fence).toHaveBeenCalledTimes(1);
+    } finally { fence.mockRestore(); }
+    await outside();
+    return result;
+  } finally {
+    for (const file of [overflow, user, project]) rmSync(file, { force: true });
+  }
+}
+
+const localRows = { bound: { kind: "rows", observed: 20_001, limit: 20_000 } };
 
 test("configured publication and deletion verify the local cut and preserve only successor refs", async () => {
   const f = await placementActivationFixture();
@@ -192,8 +306,19 @@ test("configured publication and deletion verify the local cut and preserve only
     const options = { http: mockHttp(), transport: purgeRemoteGit(scratchRemote, {}, true) };
     const plan = await previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, options));
     expect(plan.binding.predecessor.epoch).toBe(source.activeHead!);
-    expect((await confirmConfiguredRemotePurge(home, activationOwnRoot, env, canonicalPurgeBytes(plan), read, options)).bindingCommit)
-      .toBe(plan.bindingCommit);
+    const survivor = [...source.rows.values()].find(item => item.row.id === f.declined)!.row as NoteEntry;
+    const publish = () => confirmConfiguredRemotePurge(home, activationOwnRoot, env, canonicalPurgeBytes(plan), read, options);
+    await atSourceWindow(home, survivor, async () => {
+      expect(canonicalPurgeBytes(await previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, options))))
+        .toEqual(canonicalPurgeBytes(plan));
+      expect((await publish()).bindingCommit).toBe(plan.bindingCommit);
+    }, async () => {
+      await expect(publish()).rejects.toThrow("lacks verified local cut");
+    }, async () => {
+      await expect(previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, options)))
+        .rejects.toThrow("lacks verified local cut");
+      await expect(publish()).rejects.toMatchObject(localRows);
+    });
     expect(await options.transport.readRef(oldRef)).toBe(historical.commit);
     expect(fs.existsSync(join(home, "purge-publication-block.json"))).toBe(true);
     const directory = join(realPath(f.root), "deletion-app");
@@ -247,6 +372,12 @@ test("configured publication and deletion verify the local cut and preserve only
     fs.chmodSync(descriptor, 0o644);
     expect(() => readPurgeDeletionDescriptor(descriptor, home)).toThrow("descriptor or key");
     fs.chmodSync(descriptor, 0o600);
+    const machine = join(home, "user", "machine.json");
+    let changed = false;
+    await expect(previewPredecessorDeletion(home, descriptor, { ...deleteOptions, http: async (...args) => {
+      if (!changed) { changed = true; writeFileSync(machine, fs.readFileSync(machine)); }
+      return options.http(...args);
+    } })).rejects.toThrow("source bindings changed");
     const deletion = await previewPredecessorDeletion(home, descriptor, deleteOptions);
     const bytes = canonicalPurgeBytes(deletion);
     expect(decodeRemoteDeletionPlan(bytes)).toEqual(deletion);
@@ -278,7 +409,17 @@ test("configured publication and deletion verify the local cut and preserve only
     expect(revoked).toBe(4);
     git(["--git-dir", scratchRemote, "update-ref", oldRef, historical.commit, successor]);
     variation = "lost-ack";
-    const result = await confirm();
+    const result = await atSourceWindow(home, survivor, async () => {
+      expect(canonicalPurgeBytes(await previewPredecessorDeletion(home, descriptor, deleteOptions))).toEqual(bytes);
+      return confirm();
+    }, async () => {
+      await expect(confirm()).rejects.toMatchObject(localRows);
+    }, async () => {
+      await expect(previewPredecessorDeletion(home, descriptor, deleteOptions)).rejects.toMatchObject(localRows);
+      await expect(confirm()).rejects.toMatchObject(localRows);
+      await expect(previewPredecessorDeletion(home, join(directory, "linked.json"), deleteOptions)).rejects.toThrow("descriptor or key");
+      await expect(confirmPredecessorDeletion(home, new Uint8Array(), join(directory, "linked.json"), deleteOptions)).rejects.toThrow("saved plan");
+    });
     expect(result).toMatchObject({ bindingCommit: plan.bindingCommit, predecessorRefsAbsent: 1, next: "Rotate or revoke the leaked credential." });
     expect(JSON.stringify(result)).not.toContain(fakeToken);
     expect(await options.transport.readRef(oldRef)).toBeUndefined();
@@ -312,6 +453,11 @@ test("configured publication and deletion verify the local cut and preserve only
     const second = await previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, qualified));
     expect(second.binding).toMatchObject({ parent: { bindingCommit: plan.bindingCommit, predecessorEpoch: plan.binding.predecessor.epoch } });
     expect(second.binding.realms[0]?.predecessor).toBe(advanced.commit);
+    const over = { ...configuredRemotePurgePort(home, activationOwnRoot, env, read, qualified),
+      history: async () => { throw new ShardHistoryError("bound", { kind: "history-rows", limit: 20_000, observed: 20_001 }); } };
+    await expect(previewRemotePurge(over)).rejects.toThrow(historyMessage);
+    await expect(confirmRemotePurge(canonicalPurgeBytes(second), over)).rejects.toThrow(historyMessage);
+    expect(await options.transport.readRef(`refs/heads/amem-purge/${second.binding.predecessor.epoch}`)).toBeUndefined();
     await confirmConfiguredRemotePurge(home, activationOwnRoot, env, canonicalPurgeBytes(second), read, qualified);
     const secondDelete = { ...qualified, env, appHttp, async deleteHeads(_url: string, token: string,
       heads: readonly { ref: string; oid: string }[]) {
@@ -346,7 +492,7 @@ test("configured publication and deletion verify the local cut and preserve only
 
 
   } finally { f.close(); }
-}, 60_000);
+}, 120_000);
 
 test("atomic leased deletion leaves the whole predecessor set when one lease is stale", async () => {
   const root = realPath(mkdtempSync(join(tmpdir(), "amem-delete-cas-")));

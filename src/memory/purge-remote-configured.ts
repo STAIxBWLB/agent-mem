@@ -13,7 +13,7 @@ import { shardSyncRef, type ShardSyncRealm } from "./shard-sync-format.ts";
 import { decodePlacementDescriptor } from "./sync-placement-format.ts";
 import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readActivePlacementBinding } from "./sync-placement-active.ts";
-import { previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { previewOwnedPurgeSources, previewPurgeSources } from "./sync-placement-capture.ts";
 import { outboundPolicyEvaluator } from "./sync-screen.ts";
 import { withPlacementActivationFences } from "./sync-placement-activation-locks.ts";
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
@@ -199,7 +199,7 @@ export function configuredRemotePurgePort(homeInput: string, ownRoot: string, en
   const refHash = (ref: string) => createHash("sha256").update(ref).digest("hex");
   const source = () => {
     try {
-      const evidence = readFinished(), source = owner ? previewOwnedSyncPlacementSources(home, owner) : previewSyncPlacementSources(home);
+      const evidence = readFinished(), source = owner ? previewOwnedPurgeSources(home, owner) : previewPurgeSources(home);
       const markers = readPlacementRuntimeMarkers(home), active = readActivePlacementBinding(home, markers.profile, markers.shards);
       if (!active || active.profile.placementHead !== evidence.successor.epoch || active.epoch.generation !== evidence.successor.generation) return unavailable();
       const writer = activePlacementWriterContext(home, ownRoot), writerProof = hashJSON(writer.measurement.writers);
@@ -250,7 +250,7 @@ export async function confirmConfiguredRemotePurge(home: string, ownRoot: string
   bytes: Uint8Array, readFinished: () => FinishedRemotePurgeLocal,
   options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit> } = {}) {
   requireCredential(env);
-  const physical = realPath(home), source = previewSyncPlacementSources(physical);
+  const physical = realPath(home), source = previewPurgeSources(physical);
   return withPlacementActivationFences(physical, source.directories, async (_mutation, owner) => {
     const port = configuredRemotePurgePort(physical, ownRoot, env, readFinished, { ...options, owner });
     return confirmRemotePurge(bytes, port);

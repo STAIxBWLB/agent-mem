@@ -6,7 +6,7 @@ import { purgePredecessorRef, purgeSuccessorRef, type PendingPurge } from "./pur
 import { fetchDeletionAppHttp, fetchRemotePurgeHttp, verifyRemotePurgeFence, type RemotePurgeHttp } from "./purge-remote-fence.ts";
 import { deleteExactPurgeHeads, ordinaryPurgeGitEnv, purgeRemoteGit } from "./purge-remote-git.ts";
 import { readPurgeDeletionDescriptor, withPurgeDeletionToken, type DeletionAppHttp } from "./purge-github-app.ts";
-import { previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { previewOwnedPurgeSources, previewPurgeSources } from "./sync-placement-capture.ts";
 import { withPlacementActivationFences } from "./sync-placement-activation-locks.ts";
 import { compilePlacementGitObjects } from "./sync-placement-git.ts";
 import { restrictedPurgeSuccessorFiles } from "./purge-remote.ts";
@@ -143,7 +143,7 @@ async function deletionProof(home: string, appId: number, options: RemoteDeletio
 export async function previewPredecessorDeletion(homeInput: string, descriptorFile: string, options: RemoteDeletionOptions): Promise<RemoteDeletionPlan> {
   const home = realPath(homeInput);
   const app = readPurgeDeletionDescriptor(descriptorFile, home);
-  const source = previewSyncPlacementSources(home), proof = await deletionProof(home, app.appId, options);
+  const source = previewPurgeSources(home), proof = await deletionProof(home, app.appId, options);
   if (source.activeHead !== proof.plan.binding.successor.epoch) return noProof();
   source.assertSourcesUnchanged(); proof.assertCurrent();
   return proof.plan;
@@ -160,9 +160,9 @@ export async function confirmPredecessorDeletion(homeInput: string, bytes: Uint8
   options: RemoteDeletionOptions): Promise<RemoteDeletionReceipt> {
   const home = realPath(homeInput), approved = decodeRemoteDeletionPlan(bytes);
   const app = readPurgeDeletionDescriptor(descriptorFile, home);
-  const directories = previewSyncPlacementSources(home).directories;
+  const directories = previewPurgeSources(home).directories;
   return withPlacementActivationFences(home, directories, async (_mutation, owner) => {
-    const source = previewOwnedSyncPlacementSources(home, owner);
+    const source = previewOwnedPurgeSources(home, owner);
     if (source.activeHead !== approved.binding.successor.epoch) return noProof();
     const initial = await deletionProof(home, app.appId, options, approved);
     if (!initial.remaining.length) return receipt(approved);

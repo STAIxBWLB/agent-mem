@@ -18,6 +18,8 @@ const messages = {
   "rebind proof unavailable": "Successor rebind refused (verified binding unavailable or changed); run amem purge remote --rebind --out with a new plan file.",
   "rebind proof differs": "Successor rebind refused (local cut or successor proof differs); reconcile the cut and run amem purge remote --rebind --out with a fresh file.",
   "token absent": `Remote purge refused (token absent); ${tokenHelp}.`,
+  /* refusal-by-design: world-action the published history requires a manual remote move. */
+  "published history rows": "Remote purge refused (published history exceeds the 20,000-row limit). Use the manual remote move in docs/purge.md.",
   "private repository unverified": `Remote purge refused (private repository unverified); ${tokenHelp}.`,
   "fence bypass evidence unavailable": `Remote purge refused (fence bypass evidence unavailable); ${tokenHelp}.`,
   "fence mismatch": `Remote purge refused (fence mismatch); ${tokenHelp} and verify the active rulesets.`,

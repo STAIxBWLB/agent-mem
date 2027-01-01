@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { types } from "node:util";
 import { remotePurgeRefusal as refuse } from "./purge-remote-refusal.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { canonicalPurgeBytes, decodeRemotePurgePlan, makePurgeAnnouncement, makePurgeRemoteBinding,
@@ -6,7 +7,7 @@ import { canonicalPurgeBytes, decodeRemotePurgePlan, makePurgeAnnouncement, make
   type PurgeAnnouncementV1, type PurgeRemoteBinding, type PurgeRemoteBindingV1, type RemotePurgePlan } from "./purge-remote-format.ts";
 import { githubPurgeTarget, verifyRemotePurgeFence, type RemotePurgeHttp } from "./purge-remote-fence.ts";
 import { encodeShardPacks, shardSyncRef, type ShardSyncRealm, type ShardSyncRow } from "./shard-sync-format.ts";
-import type { ShardHistory } from "./shard-sync-history.ts";
+import { ShardHistoryError, type ShardHistory } from "./shard-sync-history.ts";
 import { PLACEMENT_DESCRIPTOR_SCHEMA, PLACEMENT_FORMAT } from "./sync-placement-format.ts";
 import { compilePlacementGitObjects, compilePurgeBindingGitObjects, type PlacementGitObjects } from "./sync-placement-git.ts";
 
@@ -74,6 +75,16 @@ export function restrictedPurgeSuccessorFiles(realm: ShardSyncRealm, history: Sh
   return files;
 }
 
+function publishedHistoryRowsExceeded(error: unknown): boolean {
+  try {
+    if (!error || typeof error !== "object" || types.isProxy(error) || !(error instanceof ShardHistoryError)
+      || Object.getOwnPropertyDescriptor(error, "code")?.value !== "bound") return false;
+    const bound: unknown = Object.getOwnPropertyDescriptor(error, "bound")?.value;
+    return !!bound && typeof bound === "object" && !types.isProxy(bound)
+      && Object.getOwnPropertyDescriptor(bound, "kind")?.value === "history-rows";
+  } catch { return false; }
+}
+
 async function prepare(port: RemotePurgePort) {
   const source = port.source();
   const predecessor = await port.predecessorNamespace?.();
@@ -100,7 +111,7 @@ async function prepare(port: RemotePurgePort) {
     if (!realm || expectedRef !== oldRef) throw refuse("coverage or policy unverified");
     let history: ShardHistory;
     try { history = await port.history(realm, old, predecessor?.generation ?? source.predecessor.generation); }
-    catch { throw refuse("coverage or policy unverified"); }
+    catch (error) { throw refuse(publishedHistoryRowsExceeded(error) ? "published history rows" : "coverage or policy unverified"); }
     source.assertCurrent();
     if ([...history.rows.keys()].some(id => priorRemoved.has(id))) throw refuse("rebind proof differs");
     const files = restrictedPurgeSuccessorFiles(realm, history, omitted, row => source.permits(row));
