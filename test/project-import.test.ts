@@ -13,6 +13,7 @@ import { importProject } from "../src/memory/project-import.ts";
 import { appendAlias, ensureShardDescriptor, shardDir } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteEntry, type NoteInput } from "../src/memory/store.ts";
+import { authoredLogs } from "./contract/replay.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -55,6 +56,64 @@ function seedStored(store: MemoryStore, row: NoteEntry) {
 }
 
 for (const storage of ["legacy", "generation"] as const) {
+  test(`#1286 ${storage} preview counts only missing authored notes`, async () => {
+    const source = await portableHome(storage);
+    for (let i = 0; i < 4; i++) source.note(`Original ${i}`);
+    const originals = source.store.portableNotes(project);
+    for (const row of originals.slice(0, 3)) source.store.promote(row.id, "person", project);
+    const copies = source.store.portableNotes(project).filter(row => row.promotedFrom);
+    const rows = [...originals, ...copies];
+    expect(rows).toHaveLength(7);
+    const from = await craftedFile(source.dir, "all.jsonl", rows.map(({ id, ...body }) => body));
+    const opts = { project, from, policy: () => true };
+    const copy = copies[0]!;
+    const counts = [];
+    for (const omitted of [[], [copy.id], [copy.id, copy.promotedFrom!]]) {
+      const { store } = omitted.length ? await portableHome(storage) : source;
+      if (omitted.length) for (const row of rows) if (!omitted.includes(row.id)) seedStored(store, row);
+      const before = authoredLogs(store.dir);
+      const preview = await importProject(store, opts);
+      expect(preview).toMatchObject({ applied: false, read: 7, added: 0, skipped: { invalid: 0, policy: 0 } });
+      expect(authoredLogs(store.dir)).toEqual(before);
+      const confirmed = await importProject(store, { ...opts, confirm: true });
+      counts.push([preview.wouldAdd, confirmed.wouldAdd, confirmed.added]);
+    }
+    expect(counts).toEqual([[0, 0, 0], [1, 1, 1], [2, 2, 2]]);
+  }, 30_000);
+
+  test(`#1286 ${storage} an expired note still in the log is not appended again`, async () => {
+    const target = await portableHome(storage);
+    target.note("Expired original", { expires: "2025-01-01T00:00:01.000Z" });
+    const { id, ...body } = target.store.portableNotes(project)[0]!;
+    const from = await craftedFile(target.dir, "expired.jsonl", [body]);
+    target.advance();
+    expect(target.store.get(id, project)).toBeUndefined();
+    const before = authoredLogs(target.store.dir);
+    const opts = { project, from, policy: () => true };
+    const preview = await importProject(target.store, opts);
+    expect(authoredLogs(target.store.dir)).toEqual(before);
+    const confirmed = await importProject(target.store, { ...opts, confirm: true });
+    expect([preview.wouldAdd, confirmed.added]).toEqual([0, 0]);
+    expect(authoredLogs(target.store.dir)).toEqual(before);
+  });
+
+  test(`#1286 ${storage} preview respects a legacy source match with a different ID`, async () => {
+    const target = await portableHome(storage);
+    target.note("Same observation", { source: "claude-mem", tier: "long" });
+    const { id, ...body } = target.store.portableNotes(project)[0]!;
+    const changed = { ...body, about: ["path:new.ts"] };
+    expect(craftedId(changed)).not.toBe(id);
+    const from = await craftedFile(target.dir, "legacy.jsonl", [changed]);
+    const opts = { project, from, policy: () => true };
+    const preview = await importProject(target.store, opts);
+    const confirmed = await importProject(target.store, { ...opts, confirm: true });
+    const empty = await portableHome(storage);
+    const both = { ...opts, from: await craftedFile(target.dir, "both.jsonl", [body, changed]) };
+    const first = await importProject(empty.store, both);
+    const applied = await importProject(empty.store, { ...both, confirm: true });
+    expect([preview.wouldAdd, confirmed.added, first.wouldAdd, applied.added]).toEqual([0, 0, 1, 1]);
+  });
+
   test(`#1285 ${storage} preserves a forgotten origin across two promotions`, async () => {
     const source = await portableHome(storage);
     const a = source.note("Twice promoted");
