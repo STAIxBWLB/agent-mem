@@ -84,7 +84,7 @@ If you cannot accept a loss on that list, stop here and keep the masked row.
    Check each preview's counts and warnings before `--confirm`:
 
    - A warning about unreadable or oversized lines means that rows pointing outside the file were skipped, including rows that step 4 says are restored. Import reads lines of up to 64 KiB. Work lists and goals are not imported, so delete an oversized work list or goal line from the export and preview again. If the line is a note or cannot be read, keep the old home.
-   - If an export holds `preference` notes, the new home needs a `curated` format floor of at least 0.25.0. Preview `amem formats raise curated 0.25.0`, then run it with `--confirm`. The import preview does not check this. Without the floor, `--confirm` stops at the first new `preference` note and keeps the notes it already added. Raise the floor and run the same import again to add the rest.
+   - If an export holds `preference` notes, the new home needs a `curated` or `home` format floor of at least 0.25.0. If neither reaches it, preview `amem formats raise curated 0.25.0`, then run it with `--confirm`. The import preview does not check this. Without such a floor, `--confirm` stops at the first new `preference` note and keeps the notes it already added. Raise the floor and run the same import again to add the rest.
 
 6. Compare `amem projects --all` and each project's note count in the new home with the old one. Keep the old home, untouched, until every project you need is restored and you have copied out anything on the loss list that you still need. Only then delete the old home and every export and backup (each holds the leak). A deleted file can still sit in filesystem snapshots or backups (section 6).
 

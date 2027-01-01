@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "documents": {
     "README.md": {
-      "verifiedAgainst": "85c3c28f61a746f74f177b7d2a1a0efbcb773415",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "package.json",
         ".bun-version",
@@ -16,7 +16,7 @@
       ]
     },
     "docs/contracts.md": {
-      "verifiedAgainst": "85c3c28f61a746f74f177b7d2a1a0efbcb773415",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "package.json",
         "bin/",
@@ -30,7 +30,7 @@
       ]
     },
     "docs/purge.md": {
-      "verifiedAgainst": "85c3c28f61a746f74f177b7d2a1a0efbcb773415",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "src/memory/forget-nearby.ts",
         "src/memory/commands.ts",
@@ -48,7 +48,7 @@
       ]
     },
     "docs/curated-shard-migration.md": {
-      "verifiedAgainst": "bd0be40eccabf0a9586b0221f5e9dad160ffa5ce",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "src/memory/shard-migration.ts",
         "src/memory/migrate.ts",
@@ -114,7 +114,7 @@
       ]
     },
     "docs/setup.md": {
-      "verifiedAgainst": "85c3c28f61a746f74f177b7d2a1a0efbcb773415",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "package.json",
         ".bun-version",
@@ -128,7 +128,7 @@
       ]
     },
     "docs/cli.md": {
-      "verifiedAgainst": "85c3c28f61a746f74f177b7d2a1a0efbcb773415",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "package.json",
         ".bun-version",
@@ -142,7 +142,7 @@
       ]
     },
     "docs/sync.md": {
-      "verifiedAgainst": "85c3c28f61a746f74f177b7d2a1a0efbcb773415",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "package.json",
         ".bun-version",
@@ -156,7 +156,7 @@
       ]
     },
     "docs/development.md": {
-      "verifiedAgainst": "85c3c28f61a746f74f177b7d2a1a0efbcb773415",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "package.json",
         ".bun-version",
@@ -170,7 +170,7 @@
       ]
     },
     "docs/recall.md": {
-      "verifiedAgainst": "85c3c28f61a746f74f177b7d2a1a0efbcb773415",
+      "verifiedAgainst": "f8f822ae29f5f9ab9b8a6e11fd45f369fb6b3ddd",
       "paths": [
         "package.json",
         ".bun-version",
