@@ -12,6 +12,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - `amem consolidate` now groups `fail` Records by anchors and recorded symptom, so different failures on one path become separate candidates and a new failure is proposed after an earlier one was decided. A redelivered or copied row is not another attempt, and a row withheld by policy is no longer cited. Other kinds keep their grouping, and stored candidates and formats are unchanged. For every Record kind, an earlier decision now also stops a repeat when more than 500 newer candidates are retained across joined project keys. After a downgrade, an older version can propose a decided `fail` again. Refs #1197, #1273.
 
+### Fixed
+
+- Same-epoch writer renewal on an active, sealed home can now verify more than 20,000 nonblank source rows in total. The 20,000-row limit applies to each complete realm (the user realm or one project) and the check reads one realm at a time. The whole home must still fit within 64 MiB of source data and 20,000 file entries. Initial activation, admission, publication and purge keep their limits, and storage and wire formats are unchanged. Refs #1276.
+
 ## 0.71.1
 
 ### Fixed
