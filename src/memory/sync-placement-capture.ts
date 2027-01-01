@@ -133,7 +133,7 @@ interface RenewalVerification {
   witness(dir: string, key: PlacementKey): void;
 }
 
-type PurgeVisitor = (row: Entry | PruneRow | VaultLinkRow, rowHash: string) => void;
+type PurgeVisitor = (row: Entry | PruneRow | VaultLinkRow, rowHash: string, key: PlacementKey, placement: "local" | "synced") => void;
 type SourceConsumer = { renewal: RenewalVerification; purge?: never } | { purge: PurgeVisitor; renewal?: never };
 
 // Rechecks must outlive the walk without keeping a generator, decoded rows or segment bytes alive.
@@ -370,8 +370,10 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       yield;
       if (presence.has(source.key.id)) fail();
       if (renewal) renewal.witness(dir, source.key);
-      else if (purge) purge(source.row, validatePlacementKey(source.key).rowHash);
-      else specialRows.set(placementKeyId(source.key), source);
+      else if (purge) {
+        const key = validatePlacementKey(source.key);
+        purge(source.row, key.rowHash, key, source.sourcePlacement);
+      } else specialRows.set(placementKeyId(source.key), source);
     }
     if (renewal) {
       special.clear();
@@ -381,8 +383,10 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       for (const source of presence.values()) {
         yield;
         const key = { realm: identity, id: source.row.id, rowHash: hashJSON(source.row) };
-        if (purge) purge(source.row, validatePlacementKey(key).rowHash);
-        else rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
+        if (purge) {
+          const validated = validatePlacementKey(key);
+          purge(source.row, validated.rowHash, validated, source.placement);
+        } else rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
           intrinsicLocal: source.row.op === "settle" || source.row.op === "note" && source.row.tier === "short" });
       }
       // Purge counts every physical line across the home, even after releasing this realm.
@@ -466,9 +470,15 @@ export function previewSyncPlacementSources(home: string): PlacementSourcePrevie
   return previewSources(home);
 }
 /** Purge receives only the complete source proof. A visitor cannot authorize a partial plan. */
-export function previewPurgeSources(home: string, visit: PurgeVisitor) {
-  const { base, activeHead, markerHash, assertSourcesUnchanged, home: resolved } = previewSources(home, undefined, undefined, { purge: visit });
-  return { home: resolved, base, activeHead, markerHash, assertSourcesUnchanged };
+function purgeSourceProof({ home, base, activeHead, markerHash, directories, assertSourcesUnchanged }: PlacementSourcePreview) {
+  return { home, base, activeHead, markerHash, directories, assertSourcesUnchanged };
+}
+export function previewPurgeSources(home: string, visit: PurgeVisitor = () => {}) {
+  return purgeSourceProof(previewSources(home, undefined, undefined, { purge: visit }));
+}
+export function previewOwnedPurgeSources(home: string, owner: PlacementActivationOwner, visit: PurgeVisitor, retain: RetainReplaySegment) {
+  assertPlacementActivationOwner(owner, home);
+  return purgeSourceProof(previewSources(home, owner, retain, { purge: visit }));
 }
 /** Read-only selected source facts for an offline prospective checkpoint preview; no writer authority. */
 export function previewSelectedSyncPlacementSources(home: string, selected: readonly PlacementRealm[]): PlacementSourcePreview {

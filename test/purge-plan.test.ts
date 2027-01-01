@@ -9,13 +9,14 @@ import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
-import { canonicalJSON, hashJSON, validateVaultLinkRow, vaultLinkId } from "../src/memory/generation.ts";
+import { canonicalJSON, hashJSON, LOCAL_METADATA_MAX_BYTES, validateVaultLinkRow, vaultLinkId } from "../src/memory/generation.ts";
+import { ensureShardDescriptor, shardDir } from "../src/memory/shard.ts";
 import * as generationIndex from "../src/memory/generation-index.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { acquireMutation, assertMutationHandle } from "../src/memory/mutation.ts";
 import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
-import { applyPurge, resumePurge, readPurgeReplacement, readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
+import { applyPurge, captureStage, resumePurge, readPurgeReplacement, readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
 import { pruneId, validatePruneRow, type PruneRow } from "../src/memory/prune.ts";
 import { purgeSurvivorSegments, remintPurgeWitnesses } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
@@ -453,6 +454,114 @@ test("purge replay stages verified survivors under the pending barrier and prese
 }, 30_000);
 
 
+// A real layout this large already exceeds the replacement receipt limit. Isolate the stage walk.
+test("#1277 stage size counts the root and all directories", () => {
+  const root = mkdtempSync(join(tmpdir(), "amem-stage-count-"));
+  try {
+    const dir = join(root, "user");
+    mkdirSync(dir, { mode: 0o700 });
+    for (let i = 0; i < 4094; i++) writeFileSync(join(dir, String(i)), "", { mode: 0o600 });
+    const stage = captureStage(root);
+    expect(stage.artifacts).toHaveLength(4094);
+    stage.assertCurrent();
+    writeFileSync(join(dir, "overflow"), "", { mode: 0o600 });
+    expect(() => captureStage(root)).toThrow("Local purge intent");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 120_000);
+
+async function sizeFixture() {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    writeFileSync(join(f.base, "formats.json"), JSON.stringify(["curated", "sync"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-03",
+    }))), { mode: 0o600 });
+    return f;
+  } catch (error) { f.close(); throw error; }
+}
+
+test("#1277 local cut with 4,097 stage entries", async () => {
+  const f = await sizeFixture();
+  try {
+    const user = join(f.base, "user");
+    for (let i = 0; i < 254; i++) {
+      const key = "empty-" + i;
+      ensureShardDescriptor(f.base, key);
+      const dir = shardDir(f.base, key);
+      for (const folder of ["log", "local", "legacy", "legacy-main"])
+        mkdirSync(join(dir, folder), { mode: 0o700 });
+      for (const name of ["generation.json", "generation-seal.json", "migration-sources.json", "machine.json", "legacy/machine.json", "legacy-main/machine.json"])
+        writeFileSync(join(dir, name), readFileSync(join(user, name)), { mode: 0o600 });
+    }
+    // The two original and 254 empty realms with their indexes and install tree consume 3,860 stamps.
+    for (let i = 0; i < 4097 - 3860; i++) writeFileSync(join(user, "log", i + ".jsonl"), "", { mode: 0o600 });
+    const approved = planPurge(f.base, { entryId: f.allowed });
+    const points: string[] = [];
+    await expect(applyPurge(f.base, approved, { checkpoint(at) { points.push(at); } })).rejects.toThrow("Local purge intent");
+    const state = readPurgeState(f.base)!;
+    const stage = join(f.base, "purge-stage-" + state.successor.generation);
+    expect(readdirSync(stage, { recursive: true }).length + 1).toBe(4097);
+    expect(points).toEqual(["intent"]);
+    expect(await resumePurge(f.base)).toMatchObject({ discarded: true });
+  } finally { f.close(); }
+}, 120_000);
+
+test("#1277 replacement receipt byte boundary", async () => {
+  let base = 0;
+  for (const target of [0, LOCAL_METADATA_MAX_BYTES, LOCAL_METADATA_MAX_BYTES + 1]) {
+    const f = await sizeFixture();
+    try {
+      // Retired index names grow only the predecessor list. The last name tunes one byte at a time.
+      if (target) {
+        let left = target - base;
+        for (let i = 0; left; i++) {
+          const stem = "user/index-v" + String(10000 + i);
+          const minimal = Buffer.byteLength(canonicalJSON({ path: stem + ".db", bytes: 0, hash: "0".repeat(64) })) + 1;
+          const width = left >= minimal * 2 ? minimal : left;
+          const name = stem + "0".repeat(width - minimal) + ".db";
+          writeFileSync(join(f.base, name), "", { flag: "wx", mode: 0o600 });
+          left -= width;
+        }
+      }
+      const approved = planPurge(f.base, { entryId: f.allowed });
+      const points: string[] = [];
+      let actual = 0;
+      const run = applyPurge(f.base, approved, { checkpoint(at) {
+        points.push(at);
+        if (at === "after-seal") actual = Buffer.byteLength(canonicalJSON(readPurgeReplacement(f.base))) + 1;
+      } });
+      if (target > LOCAL_METADATA_MAX_BYTES) {
+        await expect(run).rejects.toThrow("memory profile metadata unavailable");
+        expect(points).toEqual(["intent", "before-seal"]);
+        expect(await resumePurge(f.base)).toMatchObject({ discarded: true });
+      } else {
+        expect(await run).toMatchObject({ removed: approved.remove });
+        if (!target) base = actual;
+        else expect(actual).toBe(target);
+      }
+    } finally { f.close(); }
+  }
+}, 120_000);
+
+test("a surviving hold without a matching staged row blocks the seal", async () => {
+  const f = await sizeFixture();
+  try {
+    const source = previewSyncPlacementSources(f.base);
+    const held = [...source.rows.values()].find(({ row }) => row.id === f.declined)!;
+    await withPlacementActivationFences(f.base, source.directories, async mutation => {
+      appendPlacementEvent(f.base, source.activeHead!, {
+        kind: "hold", reason: "person-local", requestId: "2".repeat(64), effectHash: "3".repeat(64),
+        key: { ...held.key, rowHash: "0".repeat(64) }, sourcePlacement: held.sourcePlacement,
+      }, source.activeHead!, { mutation, assertCurrent: () => assertMutationHandle(mutation, f.base) });
+    });
+    const plan = planPurge(f.base, { entryId: f.allowed });
+    await expect(applyPurge(f.base, plan)).rejects.toThrow("cannot map a surviving hold");
+    expect(readPurgeState(f.base)).toBeDefined();
+    expect(await resumePurge(f.base)).toMatchObject({ discarded: true });
+    expect(planPurge(f.base, { entryId: f.allowed })).toEqual(plan);
+  } finally { f.close(); }
+}, 30_000);
+
 test("local purge resumes through the commit steps and retires the predecessor artifacts", async () => {
   const f = await placementActivationFixture();
   try {
@@ -533,14 +642,27 @@ test("purge resumes a sealed stage with a re-minted multi-target prune and vault
     const prune = { ...body, id: pruneId(body) };
     const log = join(dir, "log", `${machine}.jsonl`), before = readFileSync(log, "utf8");
     appendFileSync(log, canonicalJSON(prune) + "\n");
-    const approved = planPurge(home, { entryId: f.allowed });
     const verified = previewSyncPlacementSources(home);
     const witness = [...verified.specialRows.values()].find(row => row.key.id === prune.id)!;
+    await withPlacementActivationFences(home, verified.directories, async mutation => {
+      appendPlacementEvent(home, verified.activeHead!, {
+        kind: "hold", reason: "person-local", requestId: "2".repeat(64), effectHash: "3".repeat(64),
+        key: witness.key, sourcePlacement: witness.sourcePlacement,
+      }, verified.activeHead!, { mutation, assertCurrent: () => assertMutationHandle(mutation, home) });
+    });
+    const approved = planPurge(home, { entryId: f.allowed });
     const invalidBody = { ...body, targets: [{ ...targets[0]!, id: vaultId }] };
     const invalid = { ...invalidBody, id: pruneId(invalidBody) };
     const invalidKey = { ...witness.key, id: invalid.id, rowHash: hashJSON(invalid) };
-    expect(() => remintPurgeWitnesses({ ...verified, specialRows: new Map([["invalid", { ...witness, row: invalid, key: invalidKey }]]) },
-      approved.remove, generation, "e".repeat(32))).toThrow("Purge replay could not verify");
+    const realmRows = new Map(verified.sourceRowsByRealm.get(canonicalJSON(witness.key.realm))!.map(item => [item.row.id, item]));
+    const removed = new Map(approved.remove.map(row => [row.id, row.rowHash]));
+    expect(() => remintPurgeWitnesses(realmRows, [{ ...witness, row: invalid, key: invalidKey }],
+      removed, generation, "e".repeat(32))).toThrow("Purge replay could not verify");
+    // Model an occupied successor ID at the lookup boundary.
+    const nextGeneration = "e".repeat(32);
+    const occupied = new Map(realmRows);
+    occupied.set(pruneId({ ...body, generation: nextGeneration }), realmRows.get(ids[0]!)!);
+    expect(() => remintPurgeWitnesses(occupied, [witness], removed, generation, nextGeneration)).toThrow("Purge replay could not verify");
     expect(() => planPurge(home, { entryId: ids[0]! })).toThrow("lose an unrelated prune proof");
     const partial = [{ id: targets[0]!.id, rowHash: targets[0]!.rowHash }, { id: prune.id, rowHash: witness.key.rowHash }];
     await expectPeerRefusal(home, approved, partial, "lose an unrelated prune proof");
@@ -556,6 +678,9 @@ test("purge resumes a sealed stage with a re-minted multi-target prune and vault
     const successorPrune = validatePruneRow(JSON.parse(stageLog.trimEnd().split("\n").at(-1)!), successor, "synced");
     expect(successorPrune.id).not.toBe(prune.id);
     expect(successorPrune).toEqual({ ...prune, generation: successor, id: successorPrune.id });
+    expect(readPlacementProjection(join(home, "purge-stage-" + successor, "install"), replacement.epochHash).states).toEqual([
+      expect.objectContaining({ held: true, reasons: ["person-local"], key: { ...witness.key, id: successorPrune.id, rowHash: hashJSON(successorPrune) } }),
+    ]);
     expect(() => validatePruneRow(prune, successor, "synced")).toThrow();
     expect(stageLog.slice(0, stageLog.lastIndexOf(canonicalJSON(successorPrune)))).toBe(before.split("\n").filter(line => !line || JSON.parse(line).id !== f.allowed).join("\n"));
     expect(await resumePurge(home)).toMatchObject({ epochHash: replacement.epochHash });

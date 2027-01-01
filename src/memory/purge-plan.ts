@@ -2,12 +2,12 @@ import { platform } from "node:os";
 import { assertPurgeSidecarsClosed, decodePurgeHandleProof, type PurgeHandleOptions, type PurgeHandleProof } from "./purge-handles.ts";
 import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 export { assertPurgeMatcherPlatform } from "./purge-matcher.ts";
-import { purgeSurvivorSegments, remintPurgeWitnesses } from "./purge-replay.ts";
+import { preparePurgeReplay, purgeSurvivorSegments } from "./purge-replay.ts";
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 import { validatePlacementBaseV2 } from "./sync-placement-format.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { openPurgeMatcher, previewPurgeMatches, revalidatePurgeSidecars, type PurgeSidecarMatch, type PurgeSidecarSource } from "./purge-matcher.ts";
-import { previewOwnedSyncPlacementSources, previewPurgeSources, type PlacementReplaySegment, type PlacementSourcePreview,
+import { previewOwnedPurgeSources, previewPurgeSources, type PlacementReplaySegment,
   type PlacementSourceRow, type PlacementSpecialSourceRow } from "./sync-placement-capture.ts";
 import { placementCheckpointPending } from "./sync-placement-checkpoint-storage.ts";
 import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
@@ -93,9 +93,7 @@ function unreachedLocations(hasSidecars: boolean): string[] {
     hasSidecars ? "capture and candidates outside the selected matches" : "capture and candidates"];
 }
 
-type PurgeSource = Pick<PlacementSourcePreview, "home" | "base" | "activeHead" | "markerHash" | "assertSourcesUnchanged">;
-
-function collectPurgeSources<T extends PurgeSource>(source: T, evidence: ReturnType<typeof purgeEvidence>, entryId: string,
+function collectPurgeSources(source: ReturnType<typeof previewPurgeSources>, evidence: ReturnType<typeof purgeEvidence>, entryId: string,
   matchFile?: string, announced?: readonly PurgeRow[], proofOptions?: PurgeHandleOptions) {
   if (!ID.test(entryId)) throw new Error("Purge preview requires a full 32-character entry ID; check the identifier with amem show.");
   const epoch = source.activeHead;
@@ -138,21 +136,26 @@ export function planPeerLocalPurge(home: string, announced: readonly PurgeRow[])
   return collectPurgeSources(previewPurgeSources(home, evidence.add), evidence, announced[0]!.id, undefined, announced).plan;
 }
 
+type LockedPlan = ReturnType<typeof collectPurgeSources>;
+
 /** Re-read the approved curated closure while holding the placement activation owner capability. */
+export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner,
+  announced?: readonly PurgeRow[]): LockedPlan & { survivors: PlacementReplaySegment[] };
+export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner,
+  announced: readonly PurgeRow[] | undefined, successorGeneration: string): LockedPlan & { replay: ReturnType<typeof preparePurgeReplay> };
 export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner, announced?: readonly PurgeRow[], successorGeneration?: string) {
   const segments: PlacementReplaySegment[] = [];
-  const source = previewOwnedSyncPlacementSources(home, owner, segment => segments.push(segment));
-  // Locked replay still needs the original maps for witness reminting and the verified bytes for every occurrence.
-  const evidence = purgeEvidence();
-  for (const { row, key } of source.rows.values()) evidence.add(row, key.rowHash);
-  for (const { row, key } of source.specialRows.values()) evidence.add(row, key.rowHash);
+  const evidence = purgeEvidence(), witnessRealms = new Set<string>();
+  const source = previewOwnedPurgeSources(home, owner, (row, hash, key) => {
+    evidence.add(row, hash);
+    if (row.op === "prune" || row.op === "vault_link") witnessRealms.add(canonicalJSON(key.realm));
+  }, segment => segments.push(segment));
   const current = collectPurgeSources(source, evidence, approved.entryId, undefined, announced);
   if (canonicalJSON(current.plan.source) !== canonicalJSON(approved.source) || canonicalJSON(current.plan.remove) !== canonicalJSON(approved.remove)) {
     throw new Error("Purge sources or placement evidence changed after preview; run amem purge <full-entry-id> to review the current plan.");
   }
-  const witnesses = successorGeneration === undefined ? undefined
-    : remintPurgeWitnesses(current.source, current.plan.remove, current.plan.source.generation, successorGeneration);
-  return { ...current, witnesses, survivors: purgeSurvivorSegments(segments, current.plan.remove, witnesses) };
+  if (successorGeneration === undefined) return { ...current, survivors: purgeSurvivorSegments(segments, current.plan.remove) };
+  return { ...current, replay: preparePurgeReplay(segments, current.plan, successorGeneration, witnessRealms) };
 }
 
 /** Decode only the closed, content-free preview envelope. A valid seal is integrity, not authorization. */

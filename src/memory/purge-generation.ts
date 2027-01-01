@@ -26,10 +26,11 @@ import { buildGenerationIndex } from "./store.ts";
 import { readShardDescriptor } from "./shard.ts";
 import { publicPruneViewHash, readPublicPruneViewForActivation, type PublicPruneViewV1 } from "./public-prune-view.ts";
 import { decodePurgePlan, revalidatePurgePlan, type PurgePreview, type PurgeRow } from "./purge-plan.ts";
+import { writePurgeSurvivors } from "./purge-replay.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
 import { PLACEMENT_FORMAT, validatePlacementBaseV2, validatePlacementShards } from "./sync-placement-format.ts";
-import { previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { previewPurgeSources } from "./sync-placement-capture.ts";
 import { invalidateCuratedCaches } from "./curated-cache-state.ts";
 import { PLACEMENT_ACTIVE_FENCE_SCHEMA, PLACEMENT_EPOCH_SCHEMA, placementEpochHash, placementKeyId, type PlacementEpoch } from "./sync-placement-journal-format.ts";
 import { appendPlacementEvent, preparePlacementEpoch, readPlacementJournal } from "./sync-placement-journal-storage.ts";
@@ -302,7 +303,7 @@ const artifactStamp = (stat: BigIntStats) =>
   [stat.dev, stat.ino, stat.mode, stat.uid, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(":");
 
 /** Digest the entire private stage and keep native identity only in the in-process proof. */
-function captureStage(root: string) {
+export function captureStage(root: string) {
   const uid = BigInt(process.getuid?.() ?? -1), stamps = new Map<string, string>();
   const artifacts: PurgeReplayFile[] = [];
   const data = Buffer.alloc(64 * 1024);
@@ -415,16 +416,17 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
   } catch { return unavailable(); }
 }
 
+type HoldSource = Pick<PlacementProjectedState, "key" | "sourcePlacement">;
+
 function carryPurgeHolds(install: string, epochHash: string, receipt: ReturnType<typeof revalidatePurgePlan>,
-  verified: ReturnType<typeof previewSyncPlacementSources>, states: readonly PlacementProjectedState[], options: Parameters<typeof appendPlacementEvent>[4]): void {
+  verified: ReadonlyMap<string, HoldSource>, states: readonly PlacementProjectedState[], options: Parameters<typeof appendPlacementEvent>[4]): void {
   const omitted = new Set(receipt.plan.remove.map(row => row.id));
   let head = epochHash;
   for (const state of states) {
     if (!state.held || omitted.has(state.key.id)) continue;
     const predecessorKey = placementKeyId(state.key);
-    const successorKey = receipt.witnesses?.get(predecessorKey)?.key ?? state.key;
-    const key = placementKeyId(successorKey);
-    const row = verified.rows.get(key) ?? verified.specialRows.get(key);
+    const successorKey = receipt.replay.selection.witnesses.get(predecessorKey) ?? state.key;
+    const row = verified.get(placementKeyId(successorKey));
     if (!row || row.sourcePlacement !== state.sourcePlacement) {
       /* refusal-by-design: operator-knowledge an unmapped hold needs a reviewed preservation proof. */
       throw new Error("Local purge cannot map a surviving hold to the successor; keep the home closed and review the hold with amem doctor.");
@@ -450,9 +452,16 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
   writeProfileJSON(join(root, "shards.json"), scratchShards);
   const install = join(root, "install");
   mkdirSync(install, { mode: 0o700 });
-  const verification = previewSyncPlacementSources(root);
-  if (!current.witnesses || verification.specialRows.size !== current.witnesses.size
-    || [...current.witnesses.values()].some(witness => !verification.specialRows.has(placementKeyId(witness.key)))) return unavailable();
+  // The private stage is v2. Its actual rows prove the reminted identities and hold placements.
+  const verified = new Map<string, HoldSource>(), special = new Set<string>();
+  const verification = previewPurgeSources(root, (row, _hash, key, sourcePlacement) => {
+    const identity = placementKeyId(key);
+    verified.set(identity, { key, sourcePlacement });
+    if (row.op === "prune" || row.op === "vault_link") special.add(identity);
+  });
+  const witnesses = current.replay.selection.witnesses;
+  if (special.size !== witnesses.size) return unavailable();
+  for (const key of witnesses.values()) if (!special.has(placementKeyId(key))) return unavailable();
   const writerRoots = current.writers.roots;
   if (!writerRoots) return unavailable();
   const measured = assertPurgeWriterSet(current.source.home, writerRoots, current.writers.writers, "staging");
@@ -460,7 +469,7 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
     policyHash: current.source.base.policyHash, writers: measured.writers, legacySyncQuiesced: true as const };
   const normalized = planSyncPlacementActivation(context, "0".repeat(64));
   const derive = () => {
-    const recaptured = previewSyncPlacementSources(root);
+    const recaptured = previewPurgeSources(root);
     if (canonicalJSON(recaptured.base) !== canonicalJSON(verification.base)) throw new PurgeStageChanged();
     const epoch: PlacementEpoch = { schema: PLACEMENT_EPOCH_SCHEMA, publicationFormat: PLACEMENT_FORMAT,
       generation: profile.generation, homeHash: context.homeHash, contextHash: hashJSON({ ...context, writers: normalized.writers, realms: normalized.realms }),
@@ -483,7 +492,7 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
         publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash }, plan.targetProfile));
     writeProfileJSON(join(install, "sync-placement", "active.json"), { schema: PLACEMENT_ACTIVE_FENCE_SCHEMA,
       epochHash, homeHash: epoch.homeHash, generation: epoch.generation });
-    carryPurgeHolds(install, epochHash, current, verification, states, options);
+    carryPurgeHolds(install, epochHash, current, verified, states, options);
   } finally { mutation(); }
   const sourceSidecars = approvedSidecars ? revalidatePurgeSidecars(current.source.home, shards.machine.id, approvedSidecars) : undefined;
   const sidecarCut = sourceSidecars ? stageSidecarCut(current.source.home, root, sourceSidecars, inventories) : undefined;
@@ -567,18 +576,16 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   const machine = readProfileJSON(join(home, "machine.json"), LIMIT);
   const root = join(home, `purge-stage-${hex(successor.generation, ID)}`);
   if (lstatSync(root, { throwIfNoEntry: false })) return unavailable();
-  const entries = new Map<string, Buffer>();
-  for (const segment of current.survivors) {
+  const paths = new Set<string>();
+  const files: PurgeReplayFile[] = current.replay.segments.map((segment, index) => {
     const realm = replayRealmPath(segment.realm);
     const source = segment.source === "generation" ? "" : segment.source === "legacy-main" ? "legacy-main/" : "legacy/";
     if (!/^(log|local)\/[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/.test(segment.path)) return unavailable();
     const path = `${realm}/${source}${segment.path}`;
-    if (entries.has(path)) return unavailable();
-    entries.set(path, segment.bytes);
-  }
-  const files: PurgeReplayFile[] = [...entries].map(([path, bytes]) => ({
-    path, bytes: bytes.length, hash: createHash("sha256").update(bytes).digest("hex"),
-  }));
+    if (paths.has(path)) return unavailable();
+    paths.add(path);
+    return { path, ...current.replay.files[index]! };
+  });
   // The manifest carries only paths inside the private stage, lengths, and digests.
   const realms: ReplayRealm[] = current.source.base.realms.map(realm => realm.scope === "user"
     ? { scope: "user" }
@@ -597,14 +604,14 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
     const created = lstatSync(root, { bigint: true });
     try {
       const touched = new Set([root]);
-      for (const [path, bytes] of entries) {
+      writePurgeSurvivors(current.replay, (index, bytes) => {
         assertPlacementActivationOwner(owner, home);
-        const file = join(root, path), dir = dirname(file);
+        const file = join(root, files[index]!.path), dir = dirname(file);
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         for (let parent = dir; parent !== root; parent = dirname(parent)) touched.add(parent);
         const fd = openSync(file, "wx", 0o600);
         try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
-      }
+      });
       for (const dir of [...touched].sort((a, b) => b.length - a.length)) fsyncDirectory(dir);
       writeProfileJSON(join(root, "replay.json"), manifest);
       fsyncDirectory(home);
@@ -873,7 +880,7 @@ export async function applyPurge(homeInput: string, approved: PurgePreview, opti
   const plan = decodePurgePlan(canonicalJSON(approved), announced !== undefined);
   if (plan.sidecars) assertPurgeMatcherPlatform();
   const home = realPath(homeInput);
-  const directories = previewSyncPlacementSources(home).directories;
+  const directories = previewPurgeSources(home).directories;
   await withPlacementActivationFences(home, directories, async (_mutation, owner) => {
     stagePurgeReplay(home, plan, { generation: randomBytes(16).toString("hex") }, owner,
       () => options.checkpoint?.("before-seal"), () => options.checkpoint?.("intent"), announced, options);
