@@ -2,14 +2,15 @@ import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
 import { encodeShardPacks } from "../src/memory/shard-sync-format.ts";
 import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
 import { doctorReport } from "../src/memory/doctor.ts";
-import { expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { expect, spyOn, test } from "bun:test";
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalPurgeBytes, decodePurgeRemoteBinding, makePurgeAnnouncement, makePurgeRemoteBinding, makeQualifiedPurgeRemoteBinding } from "../src/memory/purge-remote-format.ts";
 import { advertisedPurgeObjects, purgePredecessorRef, purgeSuccessorRef, readPendingPurge, readPeerPurgeStatus, recordPeerPurgeStatus } from "../src/memory/purge-peer.ts";
 import { compilePurgeBindingGitObjects } from "../src/memory/sync-placement-git.ts";
-import { hashJSON } from "../src/memory/generation.ts";
+import { shardKeyHash } from "../src/memory/shard.ts";
+import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { planPeerLocalPurge } from "../src/memory/purge-plan.ts";
@@ -25,6 +26,8 @@ import { purgeRemoteGit } from "../src/memory/purge-remote-git.ts";
 import { createHash } from "node:crypto";
 import { readConfiguredPendingPurge } from "../src/memory/purge-peer-configured.ts";
 import { previewPeerPurge, confirmPeerPurge, previewPeerPurgeChain, confirmPeerPurgeChain } from "../src/memory/purge-peer-cut.ts";
+import * as generation from "../src/memory/purge-generation.ts";
+import * as locks from "../src/memory/sync-placement-activation-locks.ts";
 import { applyPurge, readFinishedRemotePurge } from "../src/memory/purge-generation.ts";
 import { planPurge } from "../src/memory/purge-plan.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
@@ -256,6 +259,151 @@ test.each(["exact", "lagging", "lagging with unpublished rows", "cold after dele
       expect([...previewSyncPlacementSources(home).rows.values()].some(item => item.row.id === unpublished)).toBe(true);
     }
     expect(await transport.predecessorHeads()).toEqual(heads);
+  } finally { f.close(); }
+}, 30_000);
+
+function pendingCut(removed: { id: string; rowHash: string }[], digit: string) {
+  const announcement = makePurgeAnnouncement(removed);
+  const binding = makePurgeRemoteBinding({ repository: "2".repeat(64),
+    predecessor: { generation: "3".repeat(32), epoch: "4".repeat(64) },
+    successor: { generation: digit.repeat(32), epoch: digit.repeat(64) }, announcement: hashJSON(announcement),
+    realms: [{ realm: "user", predecessor: "5".repeat(40), successor: "6".repeat(40) }] });
+  return { commit: digit.repeat(40), announcement, binding };
+}
+
+for (const mode of ["exact", "passive overflow", "owned overflow", "changed cut"] as const)
+  test(`#1277 peer chain receipt and rebind at the source window: ${mode}`, async () => {
+    const f = await placementActivationFixture(1, 0);
+    try {
+      const home = f.base;
+      await activateSyncPlacement(f.options("apply"));
+      writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
+      const first = pendingCut(planPurge(home, { entryId: f.allowed }).remove, "a");
+      const last = pendingCut([{ id: "e".repeat(32), rowHash: "f".repeat(64) }], "b");
+      const chain = [first, last], plan = previewPeerPurgeChain(home, chain);
+      const steps = chain.map(step => {
+        const local = planPeerLocalPurge(home, step.announcement.removed);
+        return { commit: step.commit, announcement: step.binding.announcement, removed: local.remove, source: local.source };
+      });
+      const body = { schema: "agent-mem.peer-purge-chain-plan/v1", steps };
+      expect(canonicalPurgeBytes(plan)).toEqual(canonicalPurgeBytes({ ...body, seal: hashJSON(body) }));
+      const read = async () => ({ pending: last, chain, remote: "9".repeat(64),
+        advertisement: new Map([[purgeSuccessorRef(last.binding.successor.generation, "user"), "6".repeat(40)]]) });
+      const survivors = [...previewSyncPlacementSources(home).rows.values()].map(item => item.row)
+        .filter(row => row.op === "note").filter(row => row.id !== f.allowed);
+      expect(survivors).toHaveLength(2);
+      const overflow = () => writeFileSync(join(home, "projects", shardKeyHash(f.project), "log", "one-more.jsonl"),
+        canonicalJSON(survivors.find(row => row.project === f.project)) + "\n", { mode: 0o600, flag: "wx" });
+      const bound = { bound: { kind: "rows", limit: 20_000, observed: 20_001 } };
+      // Both real cuts finish with one survivor per project. Grow only the two
+      // final receipt reads, so an earlier peer preview cannot mask their boundary.
+      const finished = generation.readFinishedRemotePurge;
+      let cuts = 0, reads = 0;
+      const capture = spyOn(generation, "readFinishedRemotePurge").mockImplementation(root => {
+        const cut = finished(root);
+        if (++cuts === 1 && mode !== "changed cut") {
+          for (const row of survivors) writeFileSync(join(home, "projects", shardKeyHash(row.project), "log", "copies.jsonl"),
+            (canonicalJSON(row) + "\n").repeat(9999), { mode: 0o600, flag: "wx" });
+          if (mode === "passive overflow") overflow();
+        }
+        return cuts === 2 && mode === "changed cut" ? { ...cut, localReceipt: "0".repeat(64) } : cut;
+      });
+      const receipt = join(home, "purge-peer-chain-receipt.json");
+      try {
+        const confirm = confirmPeerPurgeChain(home, canonicalPurgeBytes(plan), async () => {
+          if (++reads === 4 && mode === "owned overflow") overflow();
+          return read();
+        });
+        if (mode === "exact") await confirm;
+        else {
+          if (mode === "changed cut") await expect(confirm).rejects.toThrow("local plan or announcement changed");
+          else await expect(confirm).rejects.toMatchObject(bound);
+          expect(reads).toBe(mode === "passive overflow" ? 3 : 4);
+          expect(readdirSync(home)).not.toContain("purge-peer-chain-receipt.json");
+          return;
+        }
+      } finally { capture.mockRestore(); }
+      const record = { schema: "agent-mem.peer-purge-chain-receipt/v1", commits: chain.map(step => step.commit), localReceipt: finished(home).localReceipt };
+      expect(readFileSync(receipt).equals(canonicalPurgeBytes({ ...record, seal: hashJSON(record) }))).toBe(true);
+      const rebind = await previewConfiguredSuccessorRebind(home, activationOwnRoot, read);
+      const bytes = canonicalPurgeBytes(rebind);
+      expect(await confirmConfiguredSuccessorRebind(home, activationOwnRoot, bytes, read)).toEqual(rebind);
+      let proofs = 0;
+      await expect(confirmConfiguredSuccessorRebind(home, activationOwnRoot, bytes, async () => {
+        if (++proofs === 3) overflow(); // only the owned preview sees the new row
+        return read();
+      })).rejects.toMatchObject(bound);
+      expect(proofs).toBe(3);
+      // Source refusal precedes both the missing chain receipt and conflicting removal hashes.
+      const conflicting = pendingCut([{ ...first.announcement.removed[0]!, rowHash: "0".repeat(64) }], "c");
+      await expect(previewConfiguredSuccessorRebind(home, activationOwnRoot, async () =>
+        ({ ...await read(), chain: [first, conflicting] }))).rejects.toMatchObject(bound);
+      await expect(confirmConfiguredSuccessorRebind(home, activationOwnRoot, bytes, read)).rejects.toMatchObject(bound);
+    } finally { f.close(); }
+  }, 120_000);
+
+test("#1277 rebind checks both row kinds and preserves the current passive-only dependency check", async () => {
+  const f = await placementActivationFixture();
+  try {
+    const home = f.base;
+    await activateSyncPlacement(f.options("apply"));
+    writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
+    const old = planPurge(home, { entryId: f.allowed });
+    await applyPurge(home, old);
+    const store = openShardStore({ memoryDir: home, project: f.project });
+    try {
+      const target = store.vaultEntries(f.project).find(entry => entry.view.id === f.declined)!;
+      store.recordVaultLink(f.declined, "notes/synthetic.md", f.project, target.rowHash);
+    } finally { store.close(); }
+    const source = previewSyncPlacementSources(home), cut = readFinishedRemotePurge(home);
+    const pending = pendingCut(old.remove, "a"), remote = "b".repeat(64);
+    const ref = purgeSuccessorRef(pending.binding.successor.generation, "user");
+    const read = async () => ({ pending, remote, advertisement: new Map([[ref, "6".repeat(40)]]) });
+    const preview = () => previewConfiguredSuccessorRebind(home, activationOwnRoot, read);
+    const approved = await preview(), bytes = canonicalPurgeBytes(approved);
+    const expected = sealSuccessorRebind({ localEpoch: cut.successor.epoch, localGeneration: cut.successor.generation,
+      localReceipt: cut.localReceipt, remote, repository: pending.binding.repository, announcement: hashJSON(pending.announcement),
+      bindingCommit: pending.commit, successorGeneration: pending.binding.successor.generation, successorEpoch: pending.binding.successor.epoch,
+      policy: source.base.policyHash, writers: hashJSON(activePlacementWriterContext(home, activationOwnRoot).measurement.writers),
+      heads: [{ realm: "user", oid: "6".repeat(40) }], removed: old.remove });
+    expect(bytes).toEqual(canonicalPurgeBytes(expected));
+    for (const item of [[...source.rows.values()][0]!, [...source.specialRows.values()][0]!]) {
+      const changed = async () => ({ ...await read(), pending: pendingCut([...old.remove, { id: item.key.id, rowHash: item.key.rowHash }], "a") });
+      await expect(previewConfiguredSuccessorRebind(home, activationOwnRoot, changed)).rejects.toThrow("local cut or successor proof differs");
+      await locks.withPlacementActivationFences(home, source.directories, async (_mutation, owner) => {
+        await expect(previewConfiguredSuccessorRebind(home, activationOwnRoot, changed, owner)).rejects.toThrow("local cut or successor proof differs");
+      });
+    }
+    const { seal: _seal, schema: _schema, ...body } = approved;
+    for (const field of ["writers", "policy"] as const) {
+      const stale = sealSuccessorRebind({ ...body, [field]: "0".repeat(64) });
+      await expect(confirmConfiguredSuccessorRebind(home, activationOwnRoot, canonicalPurgeBytes(stale), read))
+        .rejects.toThrow("local cut or successor proof differs");
+    }
+    let calls = 0;
+    await expect(confirmConfiguredSuccessorRebind(home, activationOwnRoot, bytes, async () => {
+      const proof = await read();
+      if (++calls > 1) proof.advertisement.set(ref, "9".repeat(40));
+      return proof;
+    })).rejects.toThrow("verified binding unavailable or changed");
+    const stale = spyOn(generation, "readFinishedRemotePurge").mockReturnValue({ ...cut, successor: { ...cut.successor, epoch: "0".repeat(64) } });
+    try { await expect(preview()).rejects.toThrow("local cut or successor proof differs"); }
+    finally { stale.mockRestore(); }
+
+    // Characterize #1277's open question. Use an ordinary store write after the
+    // passive checks and immediately before the real locks. The owned check skips dependents.
+    const enter = locks.withPlacementActivationFences;
+    let dependent = "";
+    const fence = spyOn(locks, "withPlacementActivationFences").mockImplementationOnce((root, dirs, work) => {
+      const writer = openShardStore({ memoryDir: home, project: f.project });
+      try { dependent = writer.note({ ...inspectionNote("late promotion", f.project), promotedFrom: f.allowed }); }
+      finally { writer.close(); }
+      return enter(root, dirs, work);
+    });
+    try { expect(await confirmConfiguredSuccessorRebind(home, activationOwnRoot, bytes, read)).toEqual(approved); }
+    finally { fence.mockRestore(); }
+    expect(dependent).toHaveLength(32);
+    await expect(preview()).rejects.toThrow(`amem purge ${dependent}`);
   } finally { f.close(); }
 }, 30_000);
 
