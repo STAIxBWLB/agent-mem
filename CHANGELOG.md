@@ -35,7 +35,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - **Purge.** The existing rule still applies: `amem purge --confirm --plan <file>` needs the curated and sync format floors to equal the running version. A plan saved with `--match-file` needs the same for capture and candidates. A home at floor 0.71.1 must be raised to 0.72.0 before 0.72.0 can confirm a purge, and 0.71.1 then refuses that home. Finish an interrupted purge with the version that started it before upgrading.
 - **Settings, MCP, hooks and plugin.** No changes.
 - **CLI and JSON.** `amem project import --json` adds `unresolvedTargets`, and `wouldAdd` now counts only new notes. An export edited to remove a note no longer drops its dependents on import. Scripts that relied on that must delete those rows from the file.
-- **Host API.** `HOST_API_VERSION` stays at 1. The root and `./platform` exports are unchanged. Refused locator write errors gain `step`. The dependency ranges in agent-hub 0.75.0, vault-mem 0.26.4 and agent-review 0.38.0 accept 0.72.0.
+- **Host API.** `HOST_API_VERSION` stays at 1. The root and `./platform` export names are unchanged. `CandidateStore` gains `visitRetained(project, visit)`, which 0.71.1 does not have, so a host that calls it needs 0.72.0. Refused locator write errors gain `step`. The dependency ranges in agent-hub 0.75.0, vault-mem 0.26.4 and agent-review 0.38.0 accept 0.72.0.
 
 ## 0.71.1
 
