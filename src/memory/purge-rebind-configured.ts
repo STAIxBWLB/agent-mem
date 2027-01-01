@@ -32,9 +32,9 @@ export async function previewConfiguredSuccessorRebind(home: string, ownRoot: st
   if (conflict || known.size > 1000) return unavailable();
   const removed = [...known].map(([id, rowHash]) => ({ id, rowHash })).sort((a, b) => a.id.localeCompare(b.id));
   if (source.activeHead !== cut.successor.epoch || cut.removed.some(item => known.get(item.id) !== item.rowHash)) return unavailable();
-  // A complete local source proves all selected rows gone. Dependency closure was reviewed during the cut.
   if (present) return unavailable();
-  if (!owner && planPeerLocalPurge(home, removed).remove.length) return unavailable();
+  // A writer can add a dependent after preview. Repeat the whole-home check under the activation locks.
+  if (planPeerLocalPurge(home, removed, owner).remove.length) return unavailable();
   const writers = activePlacementWriterContext(home, ownRoot);
   const heads = proof.pending.binding.realms.map(realm => {
     const oid = proof.advertisement.get(purgeSuccessorRef(proof.pending.binding.successor.generation, realm.realm));
