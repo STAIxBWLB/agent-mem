@@ -126,12 +126,27 @@ function ownedDirectory(dir: string): BigIntStats {
 export const PLACEMENT_METADATA_OBJECTS_PER_SCOPE = 16;
 /** Whole-home safety cap on metadata objects; the 8 MiB metadata-bytes cap below bounds the metadata file bytes read. */
 export const PLACEMENT_METADATA_OBJECTS_TOTAL = 4096;
+const PLACEMENT_CAPTURE_MAX_FILES = 20_000;
+
+interface RenewalVerification {
+  prepare(directories: string[]): void;
+  witness(dir: string, key: PlacementKey): void;
+}
+
+// Keep per-file rechecks outside the generator scope. A completed realm must not pin its segments.
+function sourceFileCheck(file: string, before: BigIntStats): () => void {
+  return () => {
+    const now = lstatSync(file, { bigint: true });
+    if (now.isSymbolicLink() || !now.isFile() || now.nlink !== 1n || !same(before, now)) fail();
+  };
+}
+
 /** ponytail: capture holds the whole home in memory, capped at 16 metadata objects per scope, 4096 and 8 MiB of
  * metadata across the home, 2048 project directory entries, 256 captured/selected realms and 64 MiB/20000 source
  * rows across all realms (#414 raised 8 MiB; a 23 MB/10,248-row home was refused).
  * #550 measured 250 activated realms (about 2,250 objects) at 257 ms and +15 MB RSS. Larger homes need a reviewed
  * chunked/streaming activation proof; no input is silently omitted at this ceiling. */
-function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment): Generator<void, PlacementSourcePreview, void> {
+function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment, renewal?: RenewalVerification): Generator<void, PlacementSourcePreview, void> {
   let selection: PlacementRealm[] | undefined;
   if (selected !== undefined) {
     if (!Array.isArray(selected) || types.isProxy(selected)) fail();
@@ -165,7 +180,7 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       while (at < out.length) { const count = readSync(fd, out, at, out.length - at, at); if (!count) fail(); at += count; }
       const after = lstatSync(file, { bigint: true }); if (!same(opened, fstatSync(fd, { bigint: true })) || !same(opened, after)) fail();
       metadataBytes += out.length; facts.push([file, stamp(opened), digest(out)]);
-      sourceChecks.push(() => { const now=lstatSync(file,{bigint:true}); if(!now.isFile()||now.isSymbolicLink()||now.nlink!==1n||!same(opened,now)) fail(); }); return out;
+      sourceChecks.push(sourceFileCheck(file, opened)); return out;
     } finally { closeSync(fd); }
   };
   const json = (file: string, optional = false): any => {
@@ -206,7 +221,13 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     if (name === "profile.lock" && sourceOwner) { assertPlacementActivationOwner(sourceOwner, home); continue; }
     if (lstatSync(join(home, name), { throwIfNoEntry: false })) throw pendingSourceError(home, name);
   }
-  const reader = new SegmentReader(2 * PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, { maxSourceBytes: PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, maxRows: PLACEMENT_CAPTURE_MAX_ROWS });
+  if (renewal) {
+    if (!activeHead) fail();
+    sourceChecks.push(() => { if (lstatSync(join(home, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false })) fail(); });
+  }
+  const reader = new SegmentReader(2 * PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, {
+    maxSourceBytes: PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, maxRows: PLACEMENT_CAPTURE_MAX_ROWS, maxFiles: PLACEMENT_CAPTURE_MAX_FILES,
+  });
   const rows = new Map<string, PlacementSourceRow>(), specialRows = new Map<string, PlacementSpecialSourceRow>(), sourceRowsByRealm = new Map<string, readonly PruneSourceRow[]>();
   const directories = [home], prefixes: PlacementPublicationSource[] = [];
   const realms: SyncPlacementActivationContext["realms"][number][] = [];
@@ -224,6 +245,9 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       || seal.sourceDigest !== hashJSON({ sources: sources.sources, legacyCommit: sources.legacyCommit })
       || json(join(dir, "machine.json"))?.id !== machine.id) fail();
     const hasMain = !!lstatSync(join(dir, "legacy-main"), { throwIfNoEntry: false });
+    if (renewal && !hasMain) sourceChecks.push(() => {
+      if (lstatSync(join(dir, "legacy-main"), { throwIfNoEntry: false })) fail();
+    });
     const profile: BoundProfile = { kind: "generation", home, dir, generation: base.profile.generation, selectorRevision: hashJSON(base.profile),
       sharded: true, legacyHome: join(dir, "legacy"), ...(hasMain ? { legacyMainHome: join(dir, "legacy-main") } : {}) };
     for (const root of [profile.legacyHome!, ...(hasMain ? [profile.legacyMainHome!] : [])]) {
@@ -278,7 +302,7 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       facts.push([dir, segment.source, segment.path, sourceLength, sourceHash, segment.stamp]);
       const fileStamp=lstatSync(file,{bigint:true});
       if(canonicalJSON(stamp(fileStamp))!==segment.stamp) fail();
-      sourceChecks.push(() => { const now=lstatSync(file,{bigint:true}); if(now.isSymbolicLink()||!now.isFile()||now.nlink!==1n||!same(fileStamp,now)) fail(); });
+      sourceChecks.push(sourceFileCheck(file, fileStamp));
       if (!segment.stamp || !["generation", "legacy-local", "legacy-main"].includes(segment.source)) fail();
       const physical: unknown = JSON.parse(segment.stamp);
       if (!Array.isArray(physical) || physical.length !== 5 || !physical.every(value => typeof value === "string" && /^[0-9]+$/.test(value))) fail();
@@ -314,26 +338,45 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     for (const source of special.values()) {
       yield;
       if (presence.has(source.key.id)) fail();
-      specialRows.set(placementKeyId(source.key), source);
+      if (renewal) renewal.witness(dir, source.key);
+      else specialRows.set(placementKeyId(source.key), source);
     }
-    sourceRowsByRealm.set(canonicalJSON(identity), [...presence.values()]);
-    for (const source of presence.values()) {
-      yield;
-      const key = { realm: identity, id: source.row.id, rowHash: hashJSON(source.row) };
-      rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
-        intrinsicLocal: source.row.op === "settle" || source.row.op === "note" && source.row.tier === "short" });
+    if (renewal) {
+      reader.resetRealmRows();
+    } else {
+      sourceRowsByRealm.set(canonicalJSON(identity), [...presence.values()]);
+      for (const source of presence.values()) {
+        yield;
+        const key = { realm: identity, id: source.row.id, rowHash: hashJSON(source.row) };
+        rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
+          intrinsicLocal: source.row.op === "settle" || source.row.op === "note" && source.row.tier === "short" });
+      }
     }
     const bindingHash = hashJSON(facts.slice(beforeFacts));
     realms.push({ ...identity, bindingHash });
   };
-  if (!selection || selection.some(item => item.scope === "user")) { scopeObjects = 0; yield* realm(join(home, "user"), { scope: "user" }); }
-  const projectsDir = join(home, "projects");
-  let projectSnapshot: ReturnType<typeof projectDirectorySnapshot>;
-  try { projectSnapshot = projectDirectorySnapshot(projectsDir); }
-  catch (error) {
-    if (error instanceof ProjectDirectoryBoundError) throw new PlacementSourceBoundError({ kind: error.kind, limit: error.limit, observed: error.observed });
-    throw error;
+  const snapshotProjects = () => {
+    try { return projectDirectorySnapshot(join(home, "projects")); }
+    catch (error) {
+      if (error instanceof ProjectDirectoryBoundError) throw new PlacementSourceBoundError({ kind: error.kind, limit: error.limit, observed: error.observed });
+      throw error;
+    }
+  };
+  // Freeze the complete inventory before the first renewal group. Other previews keep user-first
+  // validation and the same position of project facts in the source hash (including purge plans).
+  let inventory: ReturnType<typeof snapshotProjects> | undefined;
+  let inventoryError: unknown;
+  if (renewal) {
+    try { inventory = snapshotProjects(); }
+    catch (error) { inventoryError = error; } // Preserve the user realm's refusal precedence.
+    if (inventory) {
+      const projects = inventory.entries.filter(entry => entry.hasGeneration).map(entry => entry.dir);
+      if (projects.length + 1 <= PLACEMENT_REALM_LIMIT) renewal.prepare([home, join(home, "user"), ...projects].sort());
+    }
   }
+  if (!selection || selection.some(item => item.scope === "user")) { scopeObjects = 0; yield* realm(join(home, "user"), { scope: "user" }); }
+  if (renewal && !inventory) throw inventoryError;
+  const projectSnapshot = inventory ?? snapshotProjects();
   facts.push(...projectDirectorySourceFacts(projectSnapshot));
   sourceChecks.push(() => projectSnapshot.assertUnchanged());
   const homeRealmCount = projectSnapshot.entries.filter(entry => entry.hasGeneration).length + 1;
@@ -374,8 +417,8 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     directories: directories.sort(), prefixes, rows, specialRows, sourceRowsByRealm };
 }
 /** The synchronous activation and preview APIs drain the identical source steps without scheduling changes. */
-function sourcePreview(home: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?: PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment): PlacementSourcePreview {
-  const steps = sourcePreviewSteps(home, selected, pending, policyVersion, ownerProof, sourceOwner, retainReplaySegment);
+function sourcePreview(home: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?: PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment, renewal?: RenewalVerification): PlacementSourcePreview {
+  const steps = sourcePreviewSteps(home, selected, pending, policyVersion, ownerProof, sourceOwner, retainReplaySegment, renewal);
   let next = steps.next(); while (!next.done) next = steps.next(); return next.value;
 }
 /** The transport releases its caller's event loop between bounded source collection steps. */
@@ -411,8 +454,13 @@ export function previewSelectedSyncPlacementSources(home: string, selected: read
 export function previewOwnedSyncPlacementSources(home:string,owner:PlacementActivationOwner,retainReplaySegment?: RetainReplaySegment):PlacementSourcePreview {
   assertPlacementActivationOwner(owner,home);return previewSources(home,owner,retainReplaySegment);
 }
-function previewSources(home:string,owner?:PlacementActivationOwner,retainReplaySegment?: RetainReplaySegment):PlacementSourcePreview {
-  try { assertPlacementRuntime(home); const preview = sourcePreview(home,undefined,[],undefined,undefined,owner,retainReplaySegment); preview.assertSourcesUnchanged(); return preview; }
+/** Renewal needs a stable source proof, never a partial preview usable by publication or purge. */
+export function verifyRenewalSources(home: string, owner: PlacementActivationOwner | undefined, renewal: RenewalVerification): () => void {
+  if (owner) assertPlacementActivationOwner(owner, home);
+  return previewSources(home, owner, undefined, renewal).assertSourcesUnchanged;
+}
+function previewSources(home:string,owner?:PlacementActivationOwner,retainReplaySegment?: RetainReplaySegment, renewal?: RenewalVerification):PlacementSourcePreview {
+  try { assertPlacementRuntime(home); const preview = sourcePreview(home,undefined,[],undefined,undefined,owner,retainReplaySegment,renewal); preview.assertSourcesUnchanged(); return preview; }
   catch (error) {
     if (error && typeof error === "object" && !types.isProxy(error)) {
       if (error instanceof SyncPlacementJournalError) throw error;

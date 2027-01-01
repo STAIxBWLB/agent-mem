@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, unlinkSync } from "node:fs";
+import { appendFileSync, renameSync, truncateSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
@@ -8,7 +8,7 @@ import { resolvePlacementWindow } from "../src/memory/sync-placement-checkpoint-
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import * as activationModule from "../src/memory/sync-placement-activation.ts";
 import { WriterRenewalError } from "../src/memory/sync-placement-writer-renewal.ts";
-import { openShardStore } from "../src/memory/store.ts";
+import { entryId, openShardStore } from "../src/memory/store.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { inspectSyncPlacement } from "../src/memory/sync-placement-inspection.ts";
 import { activePlacementWriterContext } from "../src/sync-placement-writer-context.ts";
@@ -22,10 +22,13 @@ import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.
 import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
 import { appendPlacementEvent } from "../src/memory/sync-placement-journal-storage.ts";
-import { captureSyncPlacementContext, placementCaptureContextHash, previewSyncPlacementSources, previewOwnedSyncPlacementSources, PlacementSourceBoundError } from "../src/memory/sync-placement-capture.ts";
+import { captureSyncPlacementContext, placementCaptureContextHash, previewSyncPlacementSources, previewOwnedSyncPlacementSources, verifyRenewalSources, PlacementSourceBoundError } from "../src/memory/sync-placement-capture.ts";
 import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import type { PlacementActivationOwner } from "../src/memory/sync-placement-activation-proof.ts";
-import { canonicalJSON } from "../src/memory/generation.ts";
+import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
+import { SegmentReader } from "../src/memory/bridge.ts";
+import { pruneId, type PruneRow } from "../src/memory/prune.ts";
+import * as writerContext from "../src/sync-placement-writer-context.ts";
 import { shardKeyHash } from "../src/memory/shard.ts";
 import { measureSyncPlacementWriters } from "../src/memory/sync-placement-writers.ts";
 import { realPath } from "../src/memory/platform.ts";
@@ -488,3 +491,251 @@ test("#804: dry-run supplies a quote-safe exact renewal command and spends no re
   const applied = await activateSyncPlacement({ ...f.options("apply"), writerRoots: [activationOwnRoot, f.extra, additional] });
   expect(applied).toMatchObject({ sequence: 1, remainingRevisions: 63 });
 });
+
+// Activate first. The six original physical rows remain in the five legacy project logs.
+async function splitRenewal(rows: number) {
+  const f = await placementActivationFixture(4, 0);
+  cleanup.push(f.close);
+  await activateSyncPlacement(f.options("apply"));
+  floor(f.base);
+  const seeds = [...previewSyncPlacementSources(f.base).rows.values()].map(s => s.row).filter(row => row.op === "note");
+  expect(seeds).toHaveLength(6);
+  const projects = [...new Set(seeds.map(s => s.project))].sort();
+  expect(projects).toHaveLength(5);
+  const files: string[] = [];
+  let remaining = rows - seeds.length;
+  for (const [i, project] of projects.entries()) {
+    const { id: _id, ...template } = seeds.find(s => s.project === project)!;
+    const file = join(f.base, "projects", shardKeyHash(project), "log", template.machine + ".jsonl");
+    const count = Math.ceil(remaining / (projects.length - i));
+    const lines: string[] = [];
+    for (let n = 0; n < count; n++) {
+      const row = { ...template, text: "synthetic renewal " + n + " " + "x".repeat(1500) };
+      lines.push(canonicalJSON({ ...row, id: entryId(row) }));
+    }
+    appendFileSync(file, lines.join("\n") + "\n", { mode: 0o600 });
+    files.push(file);
+    remaining -= count;
+  }
+  const options = f.options("apply");
+  options.writerRoots = [activationOwnRoot, install(f.root, "replacement")];
+  return { ...f, files, optionsForApply: options };
+}
+
+for (const rows of [20_000, 20_001]) test("#1276 split renewal " + rows, async () => {
+  const f = await splitRenewal(rows);
+  const sample = (phase: string) => {
+    if (!process.env.AMEM_TEST_RENEWAL_RSS) return;
+    Bun.gc(true);
+    const { heapUsed, arrayBuffers, rss } = process.memoryUsage();
+    console.info(JSON.stringify({ rows, phase, heapUsed, arrayBuffers, rss, peakKiB: process.resourceUsage().maxRSS }));
+  };
+  sample("before");
+  f.optionsForApply.authorize = () => { sample("proof retained"); return true; };
+  try {
+    expect(await activateSyncPlacement(f.optionsForApply)).toMatchObject({ renewed: true, sequence: 1 });
+  } finally { sample("after"); }
+}, 90_000);
+
+test("#1276 passive preview, precommit resume and frozen commit above the aggregate limit", async () => {
+  const f = await splitRenewal(20_001);
+  const epoch = readEffectiveSyncPlacementWriters(f.base).epochHash;
+  const preview = { ...f.optionsForApply, mode: "dry-run" as const };
+  const before = inspectionFilesystemSnapshot(f.base);
+  expect(await activateSyncPlacement(preview)).toMatchObject({ recoveryReady: true, applyCommand: expect.any(String) });
+  expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+  expect(() => previewSyncPlacementSources(f.base)).toThrow("rows bound (observed 20001, limit 20000)");
+  const preserved = () => ({
+    epoch: records(f.base, epoch),
+    journal: readPlacementJournal(f.base, epoch).records,
+    projection: readPlacementProjection(f.base, epoch),
+    machine: readFileSync(join(f.base, "machine.json")),
+    head: readFileSync(join(f.base, "profile.json")),
+    sources: f.files.map(file => Bun.SHA256.hash(readFileSync(file), "hex")),
+  });
+  const original = preserved();
+  f.optionsForApply.renewalCheckpoint = phase => { if (phase === "revision-fsync") throw Error("before commit"); };
+  await expect(activateSyncPlacement(f.optionsForApply)).rejects.toThrow();
+  const pending = join(f.base, "user", "prune-plans", "pending-local-" + "b".repeat(16) + ".json");
+  mkdirSync(join(f.base, "user", "prune-plans"), { recursive: true, mode: 0o700 });
+  writeFileSync(pending, "{}", { mode: 0o600 });
+  await expect(activateSyncPlacement(f.options("resume"))).rejects.toMatchObject({ causeClass: "pending" });
+  unlinkSync(pending);
+  let started = false;
+  const resume = f.options("resume");
+  resume.renewalCheckpoint = phase => {
+    if (phase === "commit-started") { started = true; throw Error("one commit byte"); }
+  };
+  await expect(activateSyncPlacement(resume)).rejects.toThrow();
+  expect(started).toBe(true);
+  writeFileSync(pending, "{}", { mode: 0o600 });
+  expect(await activateSyncPlacement(f.options("resume"))).toMatchObject({ renewed: true, epochHash: epoch, sequence: 1 });
+  expect(existsSync(pending)).toBe(true);
+  expect(preserved()).toEqual(original);
+}, 120_000);
+
+test("#1276 physical row budget spans both legacy halves and generation before coalescing", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const dir = join(f.base, "projects", shardKeyHash(f.project)), main = join(dir, "legacy-main");
+  const row = [...previewSyncPlacementSources(f.base).rows.values()][0]!.row;
+  const line = canonicalJSON(row) + "\n";
+  mkdirSync(join(main, "log"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(main, "machine.json"), readFileSync(join(dir, "machine.json")), { mode: 0o600 });
+  writeFileSync(join(main, "log", row.machine + ".jsonl"), line, { mode: 0o600 });
+  const log = join(dir, "log", row.machine + ".jsonl");
+  writeFileSync(log, "\n" + line.repeat(19_997), { mode: 0o600 });
+  expect(await activateSyncPlacement(f.options("dry-run"))).toMatchObject({ recoveryReady: true });
+  appendFileSync(log, line);
+  const bound = { kind: "rows", observed: 20_001, limit: 20_000 };
+  const before = inspectionFilesystemSnapshot(f.base);
+  const result = await activateSyncPlacement(f.options("dry-run"));
+  expect(result).toMatchObject({ recoveryReady: false, sourceBlocker: { kind: "bound", bound } });
+  expect(result).not.toHaveProperty("applyCommand");
+  await expect(activateSyncPlacement(f.options("apply"))).rejects.toMatchObject({ bound });
+  expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+}, 60_000);
+
+test("#1276 empty entries and bytes are charged across realms before any write", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const early = join(f.base, "user", "log", "early.jsonl");
+  writeFileSync(early, "\n".repeat(8192), { mode: 0o600 });
+  const large = join(f.base, "projects", shardKeyHash(f.project), "log", "large.jsonl");
+  writeFileSync(large, "", { mode: 0o600 });
+  truncateSync(large, 64 * 1024 * 1024 - 4096);
+  await expect(activateSyncPlacement(f.options("apply"))).rejects.toMatchObject({ bound: { kind: "bytes", limit: 64 * 1024 * 1024 } });
+  unlinkSync(large);
+  for (const dir of [join(f.base, "user"), join(f.base, "projects", shardKeyHash(f.project))]) {
+    for (let i = 0; i < 10_000; i++) writeFileSync(join(dir, "log", "empty-" + i), "", { mode: 0o600 });
+  }
+  await expect(activateSyncPlacement(f.options("apply"))).rejects.toMatchObject({
+    bound: { kind: "source-files", limit: 20_000, observed: 20_001 },
+  });
+  expect(existsSync(join(f.base, "sync-placement-writer-renewal.json"))).toBe(false);
+  expect(readEffectiveSyncPlacementWriters(f.base).revisionSequence).toBe(0);
+}, 60_000);
+
+for (const change of ["append", "replace", "remove", "legacy-main", "inventory", "alias", "pending"] as const)
+test("#1276 later project read invalidates earlier evidence on " + change, async () => {
+  const f = await fixture();
+  floor(f.base);
+  const user = join(f.base, "user"), early = join(user, "log", "early.jsonl");
+  writeFileSync(early, "\n", { mode: 0o600 });
+  const read = SegmentReader.prototype.read;
+  let injected = false;
+  const spy = spyOn(SegmentReader.prototype, "read").mockImplementation(function(this: SegmentReader, file, ...args) {
+    const segment = read.call(this, file, ...args);
+    if (!injected && file.startsWith(join(f.base, "projects") + "/")) {
+      injected = true;
+      switch (change) {
+        case "append": appendFileSync(early, "\n"); break;
+        case "replace":
+          writeFileSync(early + ".new", "\n", { mode: 0o600 });
+          renameSync(early + ".new", early);
+          break;
+        case "remove": unlinkSync(early); break;
+        case "legacy-main": mkdirSync(join(user, "legacy-main"), { mode: 0o700 }); break;
+        case "inventory": mkdirSync(join(f.base, "projects", "f".repeat(16)), { mode: 0o700 }); break;
+        case "alias": appendFileSync(join(f.base, "aliases.jsonl"), "\n", { mode: 0o600 }); break;
+        case "pending":
+          mkdirSync(join(user, "prune-plans"), { recursive: true, mode: 0o700 });
+          writeFileSync(join(user, "prune-plans", "pending-log-new.json"), "{}", { mode: 0o600 });
+      }
+    }
+    return segment;
+  });
+  try {
+    await expect(activateSyncPlacement(f.options("apply"))).rejects.toThrow();
+    expect(injected).toBe(true);
+    expect(existsSync(join(f.base, "sync-placement-writer-renewal.json"))).toBe(false);
+    expect(readEffectiveSyncPlacementWriters(f.base).revisionSequence).toBe(0);
+  } finally { spy.mockRestore(); }
+}, 60_000);
+
+test("#1276 dry run rechecks completed groups after writer measurement and rejects a forged owner", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const visitor = { prepare() {}, witness() {} };
+  expect(() => verifyRenewalSources(f.base, {} as PlacementActivationOwner, visitor)).toThrow();
+  const measure = writerContext.previewActivePlacementWriters;
+  const spy = spyOn(writerContext, "previewActivePlacementWriters").mockImplementation((...args) => {
+    const result = measure(...args);
+    appendFileSync(join(f.base, "aliases.jsonl"), "\n", { mode: 0o600 });
+    return result;
+  });
+  try {
+    const result = await activateSyncPlacement(f.options("dry-run"));
+    expect(spy).toHaveBeenCalled();
+    expect(result).toMatchObject({ recoveryReady: false, sourceBlocker: { kind: "unreadable-source" } });
+    expect(result).not.toHaveProperty("applyCommand");
+  } finally { spy.mockRestore(); }
+}, 60_000);
+
+// A valid sealed one-row plan and its prior selector. Only the project has the corresponding witness.
+function selectorHistory(f: Awaited<ReturnType<typeof fixture>>, dir: string) {
+  const prior = JSON.parse(readFileSync(join(f.base, "profile.json"), "utf8"));
+  const machine = JSON.parse(readFileSync(join(f.base, "machine.json"), "utf8")).id;
+  const at = "2026-10-01T00:00:00.000Z", id = "a".repeat(32), rowHash = "b".repeat(64);
+  const body: Omit<PruneRow, "id"> = {
+    schema: "agent-mem.prune/v1", op: "prune", actor: "person", generation: prior.generation, machine,
+    at, cutoff: at, placement: "synced", targets: [{ id, rowHash, expiredAt: at, basis: { kind: "note", id, rowHash } }],
+  };
+  const payload = { ...body, id: pruneId(body) };
+  const plan = {
+    schema: "agent-mem.prune-plan/v1", generation: prior.generation, project: f.project,
+    selectorRevision: hashJSON(prior), policyRevision: "synthetic", rows: [{ placement: "synced", payload }],
+    counts: { eligible: 1, selected: 1, local: 0, synced: 1 }, hasMore: false,
+  };
+  const plans = join(dir, "prune-plans"), seal = hashJSON(plan);
+  mkdirSync(join(plans, "selector-history"), { recursive: true, mode: 0o700 });
+  const selector = join(plans, "selector-history", seal + ".json");
+  writeFileSync(join(plans, seal + ".json"), canonicalJSON({ ...plan, seal }), { mode: 0o600 });
+  writeFileSync(selector, canonicalJSON(prior), { mode: 0o600 });
+  return { selector, payload };
+}
+
+test("#1276 home witnesses can match a later project, realm witnesses cannot cross it", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const { payload } = selectorHistory(f, f.base);
+  const dir = join(f.base, "projects", shardKeyHash(f.project));
+  expect(await activateSyncPlacement(f.options("dry-run"))).toMatchObject({ sourceBlocker: { kind: "unreadable-prune-plans" } });
+  appendFileSync(join(dir, "log", payload.machine + ".jsonl"), canonicalJSON(payload) + "\n", { mode: 0o600 });
+  selectorHistory(f, dir);
+  expect(await activateSyncPlacement(f.options("dry-run"))).toMatchObject({ recoveryReady: true });
+  selectorHistory(f, join(f.base, "user"));
+  await expect(activateSyncPlacement(f.options("apply"))).rejects.toMatchObject({ causeClass: "unreadable-prune-plans" });
+  writeFileSync(join(dir, "generation.json"), "{}", { mode: 0o600 });
+  await expect(activateSyncPlacement(f.options("apply"))).rejects.toMatchObject({ causeClass: "source" });
+}, 60_000);
+
+test("#1276 in-place nested history drift after the scan blocks the first intent", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const { selector, payload } = selectorHistory(f, f.base);
+  appendFileSync(join(f.base, "projects", shardKeyHash(f.project), "log", payload.machine + ".jsonl"),
+    canonicalJSON(payload) + "\n", { mode: 0o600 });
+  const apply = f.options("apply");
+  let changed = false;
+  apply.authorize = () => { appendFileSync(selector, "\n"); changed = true; return true; };
+  await expect(activateSyncPlacement(apply)).rejects.toThrow();
+  expect(changed).toBe(true);
+  expect(existsSync(join(f.base, "sync-placement-writer-renewal.json"))).toBe(false);
+}, 60_000);
+
+test("#1276 reader keeps cumulative file and double-read allowances across row resets", async () => {
+  const f = await fixture();
+  const file = join(f.root, "one.jsonl");
+  writeFileSync(file, "1\n", { mode: 0o600 });
+  const reader = new SegmentReader(8, { maxRows: 1, maxFiles: 2 });
+  for (let i = 0; i < 2; i++) {
+    reader.reserveSourceFiles(1);
+    expect(reader.read(file).offset).toBe(2);
+    reader.resetRealmRows();
+  }
+  expect(reader.inspectionMetrics()).toEqual({ sourceBytes: 4, rows: 0 });
+  expect(reader.metrics().bytesRead).toBe(8);
+  expect(() => reader.reserveSourceFiles(1)).toThrow();
+  expect(() => reader.read(file)).toThrow();
+}, 60_000);
