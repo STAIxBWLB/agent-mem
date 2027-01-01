@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -9,7 +9,8 @@ import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
-import { canonicalJSON, hashJSON, validateVaultLinkRow } from "../src/memory/generation.ts";
+import { canonicalJSON, hashJSON, validateVaultLinkRow, vaultLinkId } from "../src/memory/generation.ts";
+import * as generationIndex from "../src/memory/generation-index.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { acquireMutation, assertMutationHandle } from "../src/memory/mutation.ts";
@@ -18,14 +19,16 @@ import { applyPurge, resumePurge, readPurgeReplacement, readPurgeState, stagePur
 import { pruneId, validatePruneRow, type PruneRow } from "../src/memory/prune.ts";
 import { purgeSurvivorSegments, remintPurgeWitnesses } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
-import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
+import { decodePurgePlan, planPeerLocalPurge, planPurge, purgeEvidence, revalidatePurgePlan, type PurgePreview, type PurgeRow } from "../src/memory/purge-plan.ts";
 import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
-import { openShardStore } from "../src/memory/store.ts";
+import { entryId, MEMORY_SCHEMA, openShardStore, type GoalEntry, type NoteEntry } from "../src/memory/store.ts";
 import { syncMemory } from "../src/memory/sync.ts";
-import { appendPlacementEvent } from "../src/memory/sync-placement-journal-storage.ts";
+import { appendPlacementEvent, readPlacementJournal } from "../src/memory/sync-placement-journal-storage.ts";
+import { SYNC_PLACEMENT_WRITER_ROOTS_FILE } from "../src/memory/sync-placement-writer-roots.ts";
+import { SyncPlacementWriterError } from "../src/memory/sync-placement-writers.ts";
 import { readPlacementProjection } from "../src/memory/sync-placement-journal.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
-import { previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
+import { previewPurgeSources, previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
 import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { createPlacementInspectionFixture, inspectionFilesystemSnapshot, inspectionNote } from "./fakes/sync-placement-inspection.ts";
 
@@ -50,6 +53,138 @@ test("purge preview seals the exact target and promotion closure without modifyi
     expect(JSON.stringify(plan)).not.toContain("synthetic purge target");
     expect(plan.next).toContain("Rotate or revoke");
     expect(f.snapshot()).toEqual(before);
+  } finally { f.close(); }
+}, 30_000);
+
+test("compact closure links earlier and later projects across more than 20,000 entries", () => {
+  // Exercise only the graph. The home-wide source walk must still refuse at physical row 20,001.
+  const evidence = purgeEvidence();
+  const note = (project: string, text: string, promotedFrom?: string) => {
+    const body: Omit<NoteEntry, "id"> = { ...inspectionNote(text, project), schema: MEMORY_SCHEMA,
+      at: "2026-01-01T00:00:00.000Z", machine: "a".repeat(16), promotedFrom };
+    return { ...body, id: entryId(body) };
+  };
+  const target = note("last", "target"), earlier = note("first", "copy", target.id);
+  const later = note("last", "copy", earlier.id);
+  const add = (row: NoteEntry) => evidence.add(row, hashJSON(row));
+  add(earlier);
+  for (const project of ["first", "last"]) {
+    for (let i = 0; i < 10_000; i++) add(note(project, "unrelated " + i));
+  }
+  add(target);
+  add(later);
+  expect(evidence.closure(target.id)).toEqual([target, earlier, later].map(row => ({ id: row.id, rowHash: hashJSON(row) }))
+    .sort((a, b) => a.id.localeCompare(b.id)));
+}, 120_000);
+
+test("ordinary dependents precede a vault witness collected first, even for an absent peer parent", () => {
+  const evidence = purgeEvidence(), at = "2026-01-01T00:00:00.000Z", machine = "a".repeat(16);
+  const parent = { id: "1".repeat(32), rowHash: "2".repeat(64) };
+  const link = { schema: "agent-mem.vault-link/v1", op: "vault_link", generation: "b".repeat(32), at, machine,
+    actor: "person", placement: "local", target: parent.id, rowHash: parent.rowHash, project: "first", path: "notes/first.md" } as const;
+  const witness = { ...link, id: vaultLinkId(link) };
+  evidence.add(witness, hashJSON(witness));
+  const goal: Omit<GoalEntry, "id"> = { schema: MEMORY_SCHEMA, op: "goal", project: "second", scope: "project", title: "second",
+    milestones: [], dependsOn: [parent.id], actor: "person", at, machine };
+  const child = { ...goal, id: entryId(goal) };
+  evidence.add(child, hashJSON(child));
+  expect(() => evidence.closure(parent.id, [parent])).toThrow("amem purge " + child.id);
+  expect(() => evidence.closure(parent.id, [parent, { id: child.id, rowHash: hashJSON(child) }])).toThrow("amem purge " + witness.id);
+});
+
+test("a purge proof rechecks an earlier file after walking the last realm", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    f.store.close();
+    const full = previewSyncPlacementSources(f.home);
+    const evidence = purgeEvidence();
+    const proof = previewPurgeSources(f.home, evidence.add);
+    expect(proof.base).toEqual(full.base);
+    expect(proof.markerHash).toBe(full.markerHash);
+    proof.assertSourcesUnchanged();
+    const user = [...full.rows.values()].find(item => item.key.realm.scope === "user")!;
+    const log = join(f.home, "user", "legacy", "log", user.row.machine + ".jsonl");
+    expect(readFileSync(log, "utf8")).toContain(user.row.id);
+    appendFileSync(log, "\n");
+    expect(() => proof.assertSourcesUnchanged()).toThrow("source bindings changed");
+  } finally { f.close(); }
+}, 30_000);
+
+async function expectPeerRefusal(home: string, approved: PurgePreview, announced: PurgeRow[], message: string) {
+  const { directories } = previewSyncPlacementSources(home);
+  expect(() => planPeerLocalPurge(home, announced)).toThrow(message);
+  await withPlacementActivationFences(home, directories, async (_mutation, owner) => {
+    expect(() => revalidatePurgePlan(home, approved, owner, announced)).toThrow(message);
+  });
+}
+
+test("passive and locked purge agree on the sealed cross-realm plan and peer refusal order", async () => {
+  const f = await createPlacementInspectionFixture({ seed(store, project) {
+    const target = store.note(inspectionNote("first project", project));
+    const shared = store.note({ ...inspectionNote("promotion", project, "shared"), promotedFrom: target });
+    const child = store.note({ ...inspectionNote("second project", project + "-other"), promotedFrom: shared });
+    return { target, shared, child };
+  } });
+  try {
+    f.store.close();
+    const { base, markerHash, rows, directories } = previewSyncPlacementSources(f.home);
+    const remove = [...rows.values()].map(({ key: { id, rowHash } }) => ({ id, rowHash }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const local = planPurge(f.home, { entryId: f.ids.target! });
+    expect(local.remove).toEqual(remove);
+    expect(local.source.binding).toBe(hashJSON([markerHash, base.sourceHash, base.aliasesHash, base.homeHash, base.policyHash]));
+    const peer = planPeerLocalPurge(f.home, remove);
+    await withPlacementActivationFences(f.home, directories, async (_mutation, owner) => {
+      for (const [plan, announced] of [[local, undefined], [peer, remove]] as const) {
+        const locked = revalidatePurgePlan(f.home, plan, owner, announced);
+        expect(locked.plan).toEqual(plan);
+        expect(locked.survivors.every(segment => !segment.bytes.length)).toBe(true);
+      }
+    });
+    const target = remove.find(row => row.id === f.ids.target)!;
+    await expectPeerRefusal(f.home, peer, [target], "amem purge " + f.ids.shared);
+    await expectPeerRefusal(f.home, peer, [{ ...target, rowHash: "0".repeat(64) }], "local row hash differs");
+  } finally { f.close(); }
+}, 30_000);
+
+test("journal and writer checks precede ambiguous IDs, which precede a missing purge target", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    f.store.close();
+    const { directories, rows } = previewSyncPlacementSources(f.home);
+    const key = [...rows.values()].find(item => item.row.id === f.ids.project)!.key;
+    const plan = planPurge(f.home, { entryId: key.id });
+    const missing = "f".repeat(32);
+    expect(() => planPurge(f.home, { entryId: missing })).toThrow("full purge ID was not found");
+    // Inject conflicting provenance after validation. A hand-edited ID on disk fails earlier in checkedEntry.
+    const coalesce = generationIndex.coalesceGenerationSource;
+    const conflict = spyOn(generationIndex, "coalesceGenerationSource").mockImplementation((prior, row, segment) => {
+      const source = coalesce(prior, row, segment);
+      return row.id === f.ids.user ? { ...source, row: { ...row, id: key.id } } : source;
+    });
+    const check = async (expected: string | typeof SyncPlacementWriterError) => {
+      expect(() => planPurge(f.home, { entryId: missing })).toThrow(expected);
+      await withPlacementActivationFences(f.home, directories, async (_mutation, owner) => {
+        expect(() => revalidatePurgePlan(f.home, { ...plan, entryId: missing }, owner)).toThrow(expected);
+      });
+    };
+    try {
+      await check("ambiguous row provenance");
+      const locator = join(f.home, SYNC_PLACEMENT_WRITER_ROOTS_FILE);
+      writeFileSync(locator, "{}", { flag: "wx", mode: 0o600 });
+      await check(SyncPlacementWriterError);
+      rmSync(locator);
+      const mutation = acquireMutation(f.home, f.home)!;
+      try {
+        expect(() => appendPlacementEvent(f.home, f.epochHash, {
+          kind: "hold", requestId: "a".repeat(64), effectHash: "b".repeat(64), key, sourcePlacement: "synced", reason: "person-local",
+        }, f.epochHash, { mutation, assertCurrent() {}, phase(step) {
+          if (step === "intent-fsync") throw Error("interrupt append");
+        } })).toThrow();
+      } finally { mutation(); }
+      expect(readPlacementJournal(f.home, f.epochHash).pending).toBe(true);
+      await check("cannot verify the active split placement sources");
+    } finally { conflict.mockRestore(); }
   } finally { f.close(); }
 }, 30_000);
 
@@ -407,6 +542,9 @@ test("purge resumes a sealed stage with a re-minted multi-target prune and vault
     expect(() => remintPurgeWitnesses({ ...verified, specialRows: new Map([["invalid", { ...witness, row: invalid, key: invalidKey }]]) },
       approved.remove, generation, "e".repeat(32))).toThrow("Purge replay could not verify");
     expect(() => planPurge(home, { entryId: ids[0]! })).toThrow("lose an unrelated prune proof");
+    const partial = [{ id: targets[0]!.id, rowHash: targets[0]!.rowHash }, { id: prune.id, rowHash: witness.key.rowHash }];
+    await expectPeerRefusal(home, approved, partial, "lose an unrelated prune proof");
+    await expectPeerRefusal(home, approved, [partial[0]!, { ...partial[1]!, rowHash: "0".repeat(64) }], "local row hash differs");
     expect(planPurge(home, { entryId: f.declined }).remove.map(row => row.id)).toContain(vaultId);
     await expect(applyPurge(home, approved, { checkpoint(at) {
       if (at === "after-seal") throw Error("witness stage sealed");

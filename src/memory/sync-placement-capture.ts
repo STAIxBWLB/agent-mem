@@ -133,11 +133,43 @@ interface RenewalVerification {
   witness(dir: string, key: PlacementKey): void;
 }
 
-// Keep per-file rechecks outside the generator scope. A completed realm must not pin its segments.
+type PurgeVisitor = (row: Entry | PruneRow | VaultLinkRow, rowHash: string) => void;
+type SourceConsumer = { renewal: RenewalVerification; purge?: never } | { purge: PurgeVisitor; renewal?: never };
+
+// Rechecks must outlive the walk without keeping a generator, decoded rows or segment bytes alive.
+function sourceDirectoryCheck(dir: string, before: BigIntStats): () => void {
+  return () => {
+    const now = ownedDirectory(dir);
+    if (now.dev !== before.dev || now.ino !== before.ino) fail();
+  };
+}
+function sourceFolderCheck(dir: string, before: BigIntStats | undefined): () => void {
+  return () => {
+    const now = lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+    if (before ? !now || !same(before, now) : now !== undefined) fail();
+  };
+}
 function sourceFileCheck(file: string, before: BigIntStats): () => void {
   return () => {
     const now = lstatSync(file, { bigint: true });
     if (now.isSymbolicLink() || !now.isFile() || now.nlink !== 1n || !same(before, now)) fail();
+  };
+}
+
+function sourceRecheck(home: string, root: BigIntStats, checks: readonly (() => void)[],
+  base: PlacementSourcePreview["base"], configuration: ReturnType<typeof loadAmemConfig>["config"], policyVersion: string | undefined,
+  markers: PlacementActivationMarkerSnapshot, ownerProof?: PlacementActivationCaptureProof, sourceOwner?: PlacementActivationOwner) {
+  // ponytail: passive checks rely on native inode/size/ctime identity for the hashed prefixes.
+  // Immutable descriptor-bound source blocks are the upgrade path for hostile same-user raw writers.
+  return () => {
+    try {
+      const currentDefaults = memoryPolicySnapshot({ names: DENY_NAMES, segments: DENY_SEGMENTS });
+      if (!currentDefaults || hashJSON({ config: configuration, defaults: currentDefaults, policyVersion }) !== base.policyHash) fail();
+      const now = ownedDirectory(home); if (now.dev !== root.dev || now.ino !== root.ino) fail();
+      for (const check of checks) check();
+      if (ownerProof) activationSourceMarkers(ownerProof, home, markers);
+      if (sourceOwner) assertPlacementActivationOwner(sourceOwner, home);
+    } catch { fail(); }
   };
 }
 
@@ -146,7 +178,8 @@ function sourceFileCheck(file: string, before: BigIntStats): () => void {
  * rows across all realms (#414 raised 8 MiB; a 23 MB/10,248-row home was refused).
  * #550 measured 250 activated realms (about 2,250 objects) at 257 ms and +15 MB RSS. Larger homes need a reviewed
  * chunked/streaming activation proof; no input is silently omitted at this ceiling. */
-function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment, renewal?: RenewalVerification): Generator<void, PlacementSourcePreview, void> {
+function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment, consumer?: SourceConsumer): Generator<void, PlacementSourcePreview, void> {
+  const { renewal, purge } = consumer ?? {};
   let selection: PlacementRealm[] | undefined;
   if (selected !== undefined) {
     if (!Array.isArray(selected) || types.isProxy(selected)) fail();
@@ -163,11 +196,11 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
   if (pendingByPath.size !== pending.length) fail();
   const directoryFact = (dir: string) => {
     const stat = ownedDirectory(dir); facts.push([dir, "directory", String(stat.dev), String(stat.ino), String(stat.uid)]);
-    sourceChecks.push(() => { const now=ownedDirectory(dir); if(now.dev!==stat.dev||now.ino!==stat.ino) fail(); });
+    sourceChecks.push(sourceDirectoryCheck(dir, stat));
   };
   const bytes = (file: string, optional = false): Buffer | undefined => {
     const before = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    if (!before) { if (!optional) fail(); facts.push([file, null]); sourceChecks.push(() => { if(lstatSync(file,{throwIfNoEntry:false})) fail(); }); return undefined; }
+    if (!before) { if (!optional) fail(); facts.push([file, null]); sourceChecks.push(sourceFolderCheck(file, undefined)); return undefined; }
     if (++scopeObjects > PLACEMENT_METADATA_OBJECTS_PER_SCOPE) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_METADATA_OBJECTS_PER_SCOPE, observed: scopeObjects });
     if (++metadataObjects > PLACEMENT_METADATA_OBJECTS_TOTAL) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_METADATA_OBJECTS_TOTAL, observed: metadataObjects });
     if (before.size > 262144n) throw new PlacementSourceBoundError({ kind: "metadata-bytes", limit: 262144, observed: Number(before.size) });
@@ -223,7 +256,7 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
   }
   if (renewal) {
     if (!activeHead) fail();
-    sourceChecks.push(() => { if (lstatSync(join(home, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false })) fail(); });
+    sourceChecks.push(sourceFolderCheck(join(home, PUBLIC_PRUNE_INTENT), undefined));
   }
   const reader = new SegmentReader(2 * PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, {
     maxSourceBytes: PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, maxRows: PLACEMENT_CAPTURE_MAX_ROWS, maxFiles: PLACEMENT_CAPTURE_MAX_FILES,
@@ -245,16 +278,14 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       || seal.sourceDigest !== hashJSON({ sources: sources.sources, legacyCommit: sources.legacyCommit })
       || json(join(dir, "machine.json"))?.id !== machine.id) fail();
     const hasMain = !!lstatSync(join(dir, "legacy-main"), { throwIfNoEntry: false });
-    if (renewal && !hasMain) sourceChecks.push(() => {
-      if (lstatSync(join(dir, "legacy-main"), { throwIfNoEntry: false })) fail();
-    });
+    if (renewal && !hasMain) sourceChecks.push(sourceFolderCheck(join(dir, "legacy-main"), undefined));
     const profile: BoundProfile = { kind: "generation", home, dir, generation: base.profile.generation, selectorRevision: hashJSON(base.profile),
       sharded: true, legacyHome: join(dir, "legacy"), ...(hasMain ? { legacyMainHome: join(dir, "legacy-main") } : {}) };
     for (const root of [profile.legacyHome!, ...(hasMain ? [profile.legacyMainHome!] : [])]) {
       directoryFact(root); bytes(join(root, "machine.json"), true);
       for(const folder of ["log","local"]) {
         const file=join(root,folder), s=lstatSync(file,{bigint:true,throwIfNoEntry:false});
-        sourceChecks.push(() => { const now=lstatSync(file,{bigint:true,throwIfNoEntry:false}); if(s ? !now||!same(s,now) : now!==undefined) fail(); });
+        sourceChecks.push(sourceFolderCheck(file, s));
       }
     }
     // #462: the legacy halves are read as steps, so this collector yields between their segments.
@@ -263,7 +294,7 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       yield;
       directoryFact(join(dir, folder));
       const folderPath=join(dir,folder), folderStamp=lstatSync(folderPath,{bigint:true});
-      sourceChecks.push(() => { if(!same(folderStamp,lstatSync(folderPath,{bigint:true}))) fail(); });
+      sourceChecks.push(sourceFolderCheck(folderPath, folderStamp));
       if(folder === "local") bytes(join(dir,folder,`publisher-boundary-${machine.id}.json`),true);
       for (const name of reader.listFiles(join(dir, folder))) {
         yield;
@@ -339,20 +370,23 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       yield;
       if (presence.has(source.key.id)) fail();
       if (renewal) renewal.witness(dir, source.key);
+      else if (purge) purge(source.row, validatePlacementKey(source.key).rowHash);
       else specialRows.set(placementKeyId(source.key), source);
     }
     if (renewal) {
-      // Folder rechecks share retainSpecial's scope. Drop the decoded witnesses before the next realm.
       special.clear();
       reader.resetRealmRows();
     } else {
-      sourceRowsByRealm.set(canonicalJSON(identity), [...presence.values()]);
+      if (!purge) sourceRowsByRealm.set(canonicalJSON(identity), [...presence.values()]);
       for (const source of presence.values()) {
         yield;
         const key = { realm: identity, id: source.row.id, rowHash: hashJSON(source.row) };
-        rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
+        if (purge) purge(source.row, validatePlacementKey(key).rowHash);
+        else rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
           intrinsicLocal: source.row.op === "settle" || source.row.op === "note" && source.row.tier === "short" });
       }
+      // Purge counts every physical line across the home, even after releasing this realm.
+      if (purge) reader.clearPrefixes();
     }
     const bindingHash = hashJSON(facts.slice(beforeFacts));
     realms.push({ ...identity, bindingHash });
@@ -380,7 +414,7 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
   if (renewal && !inventory) throw inventoryError;
   const projectSnapshot = inventory ?? snapshotProjects();
   facts.push(...projectDirectorySourceFacts(projectSnapshot));
-  sourceChecks.push(() => projectSnapshot.assertUnchanged());
+  sourceChecks.push(projectSnapshot.assertUnchanged);
   const homeRealmCount = projectSnapshot.entries.filter(entry => entry.hasGeneration).length + 1;
   if (homeRealmCount > PLACEMENT_REALM_LIMIT) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_REALM_LIMIT, observed: homeRealmCount });
   for (const { name, dir, hasGeneration } of projectSnapshot.entries) {
@@ -403,24 +437,14 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
   const contextBase: PlacementSourcePreview["base"] = { ...base,
     homeHash: homeIdentityHash(home, root, pinnedHomeHash(home, activeHead, !!ownerProof)), sourceHash: hashJSON(facts),
     aliasesHash: digest(aliases ?? Buffer.alloc(0)), policyHash: hashJSON({ config: configuration, defaults, policyVersion }), realms };
-  // ponytail: passive checks rely on native inode/size/ctime identity for the hashed prefixes.
-  // Immutable descriptor-bound source blocks are the upgrade path for hostile same-user raw writers.
-  const assertSourcesUnchanged = () => {
-    try {
-      const currentDefaults = memoryPolicySnapshot({ names: DENY_NAMES, segments: DENY_SEGMENTS });
-      if (!currentDefaults || hashJSON({ config: configuration, defaults: currentDefaults, policyVersion }) !== contextBase.policyHash) fail();
-      const now = ownedDirectory(home); if (now.dev !== root.dev || now.ino !== root.ino) fail();
-      for (const check of sourceChecks) check();
-      if (ownerProof) activationSourceMarkers(ownerProof,home,actualMarkers);
-      if(sourceOwner)assertPlacementActivationOwner(sourceOwner,home);
-    } catch { fail(); }
-  };
+  const assertSourcesUnchanged = sourceRecheck(home, root, sourceChecks, contextBase, configuration, policyVersion,
+    actualMarkers, ownerProof, sourceOwner);
   return { home, base: contextBase, assertSourcesUnchanged, ...(activeHead ? { activeHead } : {}), markerHash, markers,
     directories: directories.sort(), prefixes, rows, specialRows, sourceRowsByRealm };
 }
 /** The synchronous activation and preview APIs drain the identical source steps without scheduling changes. */
-function sourcePreview(home: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?: PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment, renewal?: RenewalVerification): PlacementSourcePreview {
-  const steps = sourcePreviewSteps(home, selected, pending, policyVersion, ownerProof, sourceOwner, retainReplaySegment, renewal);
+function sourcePreview(home: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?: PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment, consumer?: SourceConsumer): PlacementSourcePreview {
+  const steps = sourcePreviewSteps(home, selected, pending, policyVersion, ownerProof, sourceOwner, retainReplaySegment, consumer);
   let next = steps.next(); while (!next.done) next = steps.next(); return next.value;
 }
 /** The transport releases its caller's event loop between bounded source collection steps. */
@@ -441,6 +465,11 @@ function pinnedHomeHash(home: string, activeHead: string | undefined, activating
 export function previewSyncPlacementSources(home: string): PlacementSourcePreview {
   return previewSources(home);
 }
+/** Purge receives only the complete source proof. A visitor cannot authorize a partial plan. */
+export function previewPurgeSources(home: string, visit: PurgeVisitor) {
+  const { base, activeHead, markerHash, assertSourcesUnchanged, home: resolved } = previewSources(home, undefined, undefined, { purge: visit });
+  return { home: resolved, base, activeHead, markerHash, assertSourcesUnchanged };
+}
 /** Read-only selected source facts for an offline prospective checkpoint preview; no writer authority. */
 export function previewSelectedSyncPlacementSources(home: string, selected: readonly PlacementRealm[]): PlacementSourcePreview {
   try { assertPlacementRuntime(home); const preview = sourcePreview(home, selected); preview.assertSourcesUnchanged(); return preview; }
@@ -459,10 +488,10 @@ export function previewOwnedSyncPlacementSources(home:string,owner:PlacementActi
 /** Renewal needs a stable source proof, never a partial preview usable by publication or purge. */
 export function verifyRenewalSources(home: string, owner: PlacementActivationOwner | undefined, renewal: RenewalVerification): () => void {
   if (owner) assertPlacementActivationOwner(owner, home);
-  return previewSources(home, owner, undefined, renewal).assertSourcesUnchanged;
+  return previewSources(home, owner, undefined, { renewal }).assertSourcesUnchanged;
 }
-function previewSources(home:string,owner?:PlacementActivationOwner,retainReplaySegment?: RetainReplaySegment, renewal?: RenewalVerification):PlacementSourcePreview {
-  try { assertPlacementRuntime(home); const preview = sourcePreview(home,undefined,[],undefined,undefined,owner,retainReplaySegment,renewal); preview.assertSourcesUnchanged(); return preview; }
+function previewSources(home:string,owner?:PlacementActivationOwner,retainReplaySegment?: RetainReplaySegment, consumer?: SourceConsumer):PlacementSourcePreview {
+  try { assertPlacementRuntime(home); const preview = sourcePreview(home,undefined,[],undefined,undefined,owner,retainReplaySegment,consumer); preview.assertSourcesUnchanged(); return preview; }
   catch (error) {
     if (error && typeof error === "object" && !types.isProxy(error)) {
       if (error instanceof SyncPlacementJournalError) throw error;

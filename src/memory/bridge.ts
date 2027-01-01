@@ -78,6 +78,10 @@ export class SegmentReader {
   resetRealmRows(): void {
     this.remainingRows = this.sourceRowLimit ?? Infinity;
     this.sourceRows = 0;
+    this.clearPrefixes();
+  }
+  /** Forget cached segment bytes without replenishing any inspection allowance. */
+  clearPrefixes(): void {
     this.prefixes.clear();
   }
   inspectionMetrics(): { sourceBytes: number; rows: number } { return { sourceBytes: this.sourceBytes, rows: this.sourceRows }; }

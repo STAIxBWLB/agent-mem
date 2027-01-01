@@ -7,7 +7,8 @@ import type { PlacementActivationOwner } from "./sync-placement-activation-proof
 import { validatePlacementBaseV2 } from "./sync-placement-format.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { openPurgeMatcher, previewPurgeMatches, revalidatePurgeSidecars, type PurgeSidecarMatch, type PurgeSidecarSource } from "./purge-matcher.ts";
-import { previewOwnedSyncPlacementSources, previewSyncPlacementSources, type PlacementReplaySegment, type PlacementSourcePreview } from "./sync-placement-capture.ts";
+import { previewOwnedSyncPlacementSources, previewPurgeSources, type PlacementReplaySegment, type PlacementSourcePreview,
+  type PlacementSourceRow, type PlacementSpecialSourceRow } from "./sync-placement-capture.ts";
 import { placementCheckpointPending } from "./sync-placement-checkpoint-storage.ts";
 import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
 import { readPlacementJournal, placementWriterJournalToken } from "./sync-placement-journal-storage.ts";
@@ -31,31 +32,40 @@ export interface PurgePreview {
   seal: string;
 }
 
-function closure(source: PlacementSourcePreview, entryId: string, announced?: readonly PurgeRow[]): PurgeRow[] {
-  const rows = new Map<string, { rowHash: string; target: boolean }>();
+type Evidence = PurgeRow & { target: boolean; refs: string[]; pruneTargets?: string[] };
+
+/** Project one validated realm at a time. Keep the two insertion orders until journal and writer checks have passed. */
+export function purgeEvidence() {
+  const ordinary: Evidence[] = [], special: Evidence[] = [];
+  function add(row: PlacementSourceRow["row"] | PlacementSpecialSourceRow["row"], rowHash: string) {
+    const id = row.id;
+    if (row.op === "prune") {
+      special.push({ id, rowHash, target: false, refs: row.targets.flatMap(item => [item.id, item.basis.id]),
+        pruneTargets: row.targets.map(item => item.id) });
+    } else if (row.op === "vault_link") {
+      special.push({ id, rowHash, target: false, refs: [row.target] });
+    } else {
+      // A separately authored successor survives when only its optional supersedes pointer names the target.
+      const refs = row.op === "note" ? [row.promotedFrom] : row.op === "goal" ? row.dependsOn
+        : [row.target, row.op === "supersede" ? row.by : row.op === "suggest" ? row.by?.split(":").at(-1) : undefined];
+      ordinary.push({ id, rowHash, target: row.op === "note" || row.op === "goal",
+        refs: refs.filter((ref): ref is string => !!ref && ID.test(ref)) });
+    }
+  }
+  return { add, closure: (entryId: string, announced?: readonly PurgeRow[]) => closure(ordinary, special, entryId, announced) };
+}
+
+function closure(ordinary: Evidence[], special: Evidence[], entryId: string, announced?: readonly PurgeRow[]): PurgeRow[] {
+  const rows = new Map<string, Evidence>();
   const edges = new Map<string, Set<string>>();
-  const prunes: { id: string; targets: string[] }[] = [];
-  const track = (id: string, rowHash: string, target: boolean, refs: readonly (string | undefined)[]) => {
-    const prior = rows.get(id);
-    if (prior && (prior.rowHash !== rowHash || prior.target !== target)) return ambiguous();
-    rows.set(id, { rowHash, target });
-    for (const ref of refs) if (ref && ID.test(ref)) {
+  for (const group of [ordinary, special]) for (const row of group) {
+    const prior = rows.get(row.id);
+    if (prior && (prior.rowHash !== row.rowHash || prior.target !== row.target)) return ambiguous();
+    rows.set(row.id, row);
+    for (const ref of row.refs) {
       let dependents = edges.get(ref);
       if (!dependents) edges.set(ref, dependents = new Set());
-      dependents.add(id);
-    }
-  };
-  for (const { row, key } of source.rows.values()) {
-    // A separately authored successor survives when only its optional supersedes pointer names the target.
-    const refs = row.op === "note" ? [row.promotedFrom] : row.op === "goal" ? row.dependsOn
-      : [row.target, row.op === "supersede" ? row.by : row.op === "suggest" ? row.by?.split(":").at(-1) : undefined];
-    track(row.id, key.rowHash, row.op === "note" || row.op === "goal", refs);
-  }
-  for (const { row, key } of source.specialRows.values()) {
-    if (row.op === "vault_link") track(row.id, key.rowHash, false, [row.target]);
-    else {
-      track(row.id, key.rowHash, false, row.targets.flatMap(target => [target.id, target.basis.id]));
-      prunes.push({ id: row.id, targets: row.targets.map(target => target.id) });
+      dependents.add(row.id);
     }
   }
   if (!announced && !rows.get(entryId)?.target) throw new Error("The full purge ID was not found in the admitted authored sources; check the entry with amem show.");
@@ -74,7 +84,7 @@ function closure(source: PlacementSourcePreview, entryId: string, announced?: re
     queue.push(dependent);
   }
   // Without a replacement proof, dropping a multi-target witness could reveal an unrelated entry.
-  if (prunes.some(prune => removed.has(prune.id) && prune.targets.some(target => !removed.has(target)))) return ambiguous();
+  if (special.some(row => removed.has(row.id) && row.pruneTargets?.some(target => !removed.has(target)))) return ambiguous();
   return [...removed].filter(id => rows.has(id)).sort().map(id => ({ id, rowHash: rows.get(id)!.rowHash }));
 }
 
@@ -83,7 +93,10 @@ function unreachedLocations(hasSidecars: boolean): string[] {
     hasSidecars ? "capture and candidates outside the selected matches" : "capture and candidates"];
 }
 
-function collectPurgeSources(source: PlacementSourcePreview, entryId: string, matchFile?: string, announced?: readonly PurgeRow[], proofOptions?: PurgeHandleOptions) {
+type PurgeSource = Pick<PlacementSourcePreview, "home" | "base" | "activeHead" | "markerHash" | "assertSourcesUnchanged">;
+
+function collectPurgeSources<T extends PurgeSource>(source: T, evidence: ReturnType<typeof purgeEvidence>, entryId: string,
+  matchFile?: string, announced?: readonly PurgeRow[], proofOptions?: PurgeHandleOptions) {
   if (!ID.test(entryId)) throw new Error("Purge preview requires a full 32-character entry ID; check the identifier with amem show.");
   const epoch = source.activeHead;
   if (!epoch || placementCheckpointPending(source.home, epoch)) return unavailable();
@@ -91,7 +104,7 @@ function collectPurgeSources(source: PlacementSourcePreview, entryId: string, ma
   const journal = readPlacementJournal(source.home, epoch);
   if (journal.pending || journal.publicationReservation) return unavailable();
   const writers = readEffectiveSyncPlacementWriters(source.home);
-  const remove = closure(source, entryId, announced);
+  const remove = evidence.closure(entryId, announced);
   const sidecars = matchFile === undefined ? null : previewPurgeMatches(source.home, validatePlacementBaseV2(source.base.profile, source.base.shards).shards.machine.id, openPurgeMatcher(matchFile));
   const handleProof = sidecars && proofOptions && platform() === "linux"
     ? assertPurgeSidecarsClosed(revalidatePurgeSidecars(source.home, validatePlacementBaseV2(source.base.profile, source.base.shards).shards.machine.id,
@@ -114,19 +127,26 @@ function collectPurgeSources(source: PlacementSourcePreview, entryId: string, ma
 
 export function planPurge(home: string, input: { entryId: string; matchFile?: string; savedHandleProof?: PurgeHandleOptions }): PurgePreview {
   if (!ID.test(input.entryId)) throw new Error("Purge preview requires a full 32-character entry ID; check the identifier with amem show.");
-  return collectPurgeSources(previewSyncPlacementSources(home), input.entryId, input.matchFile, undefined, input.savedHandleProof).plan;
+  const evidence = purgeEvidence();
+  return collectPurgeSources(previewPurgeSources(home, evidence.add), evidence, input.entryId, input.matchFile, undefined, input.savedHandleProof).plan;
 }
 
 /** The complete local admitted source proves absent announced IDs; effects stay limited to present matches. */
 export function planPeerLocalPurge(home: string, announced: readonly PurgeRow[]): PurgePreview {
   if (!announced.length || announced.length > 1000 || announced.some(row => !ID.test(row.id) || !HASH.test(row.rowHash))) return unavailable();
-  return collectPurgeSources(previewSyncPlacementSources(home), announced[0]!.id, undefined, announced).plan;
+  const evidence = purgeEvidence();
+  return collectPurgeSources(previewPurgeSources(home, evidence.add), evidence, announced[0]!.id, undefined, announced).plan;
 }
 
 /** Re-read the approved curated closure while holding the placement activation owner capability. */
 export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner, announced?: readonly PurgeRow[], successorGeneration?: string) {
   const segments: PlacementReplaySegment[] = [];
-  const current = collectPurgeSources(previewOwnedSyncPlacementSources(home, owner, segment => segments.push(segment)), approved.entryId, undefined, announced);
+  const source = previewOwnedSyncPlacementSources(home, owner, segment => segments.push(segment));
+  // Locked replay still needs the original maps for witness reminting and the verified bytes for every occurrence.
+  const evidence = purgeEvidence();
+  for (const { row, key } of source.rows.values()) evidence.add(row, key.rowHash);
+  for (const { row, key } of source.specialRows.values()) evidence.add(row, key.rowHash);
+  const current = collectPurgeSources(source, evidence, approved.entryId, undefined, announced);
   if (canonicalJSON(current.plan.source) !== canonicalJSON(approved.source) || canonicalJSON(current.plan.remove) !== canonicalJSON(approved.remove)) {
     throw new Error("Purge sources or placement evidence changed after preview; run amem purge <full-entry-id> to review the current plan.");
   }
