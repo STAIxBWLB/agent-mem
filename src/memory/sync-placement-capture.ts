@@ -342,6 +342,8 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
       else specialRows.set(placementKeyId(source.key), source);
     }
     if (renewal) {
+      // Folder rechecks share retainSpecial's scope. Drop the decoded witnesses before the next realm.
+      special.clear();
       reader.resetRealmRows();
     } else {
       sourceRowsByRealm.set(canonicalJSON(identity), [...presence.values()]);
