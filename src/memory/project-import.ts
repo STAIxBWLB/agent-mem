@@ -71,21 +71,32 @@ function link(children: Map<string, string[]>, parent: string, child: string) {
 // Promotion preserves all three fields, even across a demotion and a second promotion.
 const promotionKey = (at: string, machine: string, text: string) => JSON.stringify([at, machine, text]);
 
+// importNote matches an older import by project, time and text within its owning store.
+// Project and shared notes have separate owners only on split storage.
+const legacyKey = (store: MemoryStore, note: NoteInput, at: string) =>
+  JSON.stringify([store.profile.sharded && note.scope, note.project, at, note.text]);
+
 function checkStoredRelations(store: MemoryStore, accepted: Map<string, ImportedNote>, refused: string[]) {
   const missing = new Set<string>(), copies = new Map<string, string[]>(), candidates = new Set<string>();
+  // Keep only tuples from the input file, even if the home holds many older imports.
+  const existing = new Set<string>(), unmatched = new Set<string>();
+  if (!accepted.size) return { missing, existing, unmatched };
   for (const row of accepted.values()) {
+    unmatched.add(legacyKey(store, row.note, row.at));
     for (const target of relationTargets(row)) if (!accepted.has(target)) missing.add(target);
     if (row.note.promotedFrom) {
       link(copies, row.note.promotedFrom, row.id);
       if (!accepted.has(row.note.promotedFrom)) candidates.add(promotionKey(row.at, row.machine, row.note.text));
     }
   }
-  if (!copies.size && !missing.size) return missing;
-
+  const checkPromotions = copies.size > 0;
   const forgotten = new Set<string>(), matches = new Map<string, string>();
   const stored = store[STORED_NOTES](missing, row => {
-    if (row.op === "forget") forgotten.add(row.target);
+    if (checkPromotions && row.op === "forget") forgotten.add(row.target);
     if (row.op !== "note") return;
+    if (accepted.has(row.id)) existing.add(row.id);
+    if (row.source === "claude-mem") unmatched.delete(legacyKey(store, row, row.at));
+    if (!checkPromotions) return;
     if (row.promotedFrom) link(copies, row.promotedFrom, row.id);
     if (candidates.size) {
       const key = promotionKey(row.at, row.machine, row.text);
@@ -105,7 +116,7 @@ function checkStoredRelations(store: MemoryStore, accepted: Map<string, Imported
     if (!parent) continue;
     if (descendants.has(parent) || missing.has(parent) && forgottenKeys.has(promotionKey(at, machine, note.text))) refused.push(id);
   }
-  return missing;
+  return { missing, existing, unmatched };
 }
 
 function unchangedAfterNormalization(note: NoteInput): boolean {
@@ -193,7 +204,7 @@ export async function importProject(store: MemoryStore, opts: {
     // A refused target cannot authorize its dependents. Propagate removals before any append,
     // regardless of file order, in linear time even when a long relation chain is refused.
     const dependents = new Map<string, string[]>(), refused: string[] = [];
-    const missing = checkStoredRelations(store, accepted, refused);
+    const { missing, existing, unmatched } = checkStoredRelations(store, accepted, refused);
     for (const imported of accepted.values()) for (const target of relationTargets(imported)) {
       link(dependents, target, imported.id);
       if (pending.has(target) && !accepted.has(target)) refused.push(imported.id);
@@ -206,11 +217,19 @@ export async function importProject(store: MemoryStore, opts: {
     }
     for (const row of accepted.values()) if (relationTargets(row).some(target => missing.has(target))) result.unresolvedTargets++;
     result.provenance = provenance(accepted.values());
-    const existing = new Set(store.portableNotes(opts.project).map(note => note.id));
-    result.wouldAdd = [...accepted.keys()].filter(id => !existing.has(id)).length;
+    // Expiry can evict an ID from the legacy index while its authored line remains.
+    const additions: ImportedNote[] = [];
+    for (const row of accepted.values()) {
+      if (existing.has(row.id)) continue;
+      const key = legacyKey(store, row.note, row.at);
+      if (!unmatched.has(key)) continue;
+      if (row.note.source === "claude-mem") unmatched.delete(key);
+      additions.push(row);
+    }
+    result.wouldAdd = additions.length;
     if (opts.confirm === true) {
       store.assertImportable([...accepted.values()].map(imported => imported.note));
-      for (const imported of accepted.values()) {
+      for (const imported of additions) {
         const written = store.importNote(imported.note, imported.at, { machine: imported.machine, expectedId: imported.id });
         if (written.added) result.added++;
       }
