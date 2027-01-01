@@ -122,14 +122,15 @@ function withoutAbandonment(metric: string) {
   return JSON.stringify(JSON.parse(metric).filter(([key]: [string]) => key !== "abandonedChildren"));
 }
 
-function unreadableSeededJit(row: Call, compiled: boolean) {
-  return !compiled && "masked" in row && row.arm === "jit" && row.event !== "SessionStart" &&
+function unreadableSeeded(row: Call, compiled: boolean): boolean {
+  return "masked" in row && row.event !== "SessionStart" &&
+    (compiled ? row.arm === "compiled" && row.hookRuntime === "pair" : row.arm === "jit") &&
     row.outcome === "unfinished" && row.ownRow === "unreadable" && row.rows.length === 0 &&
     row.spoolAfter === 0 && abandoned(row.metric);
 }
 
 async function recoverOrRetain(row: Call, fixture: Fixture, compiled: boolean, home?: string): Promise<boolean> {
-  if (abandoned(row.metric) && row.reap && (unreadableSeededJit(row, compiled) || !workersGone(row.reap))) {
+  if (abandoned(row.metric) && row.reap && (unreadableSeeded(row, compiled) || !workersGone(row.reap))) {
     retainedFixtures.push({ row, fixture, compiled, home });
     return true;
   }
@@ -230,7 +231,7 @@ export async function verifyFallbackCapture(f: Fixture, run: number, home: strin
 
 export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: string, notices = warnings) {
   const needsReap = abandoned(row.metric);
-  const reread = unreadableSeededJit(row, compiled);
+  const reread = unreadableSeeded(row, compiled);
   if (row.event === "SessionStart" || !reread && (row.outcome !== "unfinished" || row.spoolAfter !== 1) &&
       (!needsReap || row.outcome !== "complete" || row.spoolAfter !== 0)) return;
   const metric = needsReap && row.metric ? withoutAbandonment(row.metric) : row.metric;
@@ -369,8 +370,9 @@ function pendingMatch(ref: Call, native: Call) {
 export function attributeComparison(ref: Call, native: Call, verdict: { equal: boolean; differing: string[] }, notices = warnings) {
   ref = effective.get(ref) ?? ref;
   native = effective.get(native) ?? native;
-  if (abandoned(ref.metric) || abandoned(native.metric))
-    return { side: "unresolved", reason: rereadFailures.get(ref) ?? "worker-exit-unproved", excepted: false };
+  const failed = abandoned(ref.metric) ? ref : abandoned(native.metric) ? native : undefined;
+  if (failed)
+    return { side: "unresolved", reason: rereadFailures.get(failed) ?? "worker-exit-unproved", excepted: false };
   const valid = validNative(native) && (!("cache" in native) || !("run" in verdict) || native.run === verdict.run);
   if (valid) warnSlowCall(`compiled ${native.event} ${"cache" in native ? native.cache : "seeded"} ${native.run}`, native.wallMs, notices);
   if (comparableAfterRecovery(ref, native, valid === true)) return { side: "recovered",

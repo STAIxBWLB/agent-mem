@@ -335,9 +335,18 @@ test("#1146 snapshot diagnostics disclose only fixed categories and do not chang
   } finally { f.close(); }
 });
 
-test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact final rows", async () => {
-  const f = hookFixture();
+function seededWorker() {
   const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdout: "ignore", stderr: "ignore" });
+  const reap = reapProof({ abandonedChildren: 1, workerReapEvidence: [
+    { pid: child.pid, signature: processSignature(child.pid), groupKill: true }] });
+  return { reap, async stop() {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await child.exited;
+  } };
+}
+
+test.each(["jit", "compiled"])("#1146 unreadable seeded %s snapshot needs the exited worker and exact final rows", async arm => {
+  const f = hookFixture(), worker = seededWorker(), compiled = arm === "compiled";
   try {
     await f.seed();
     const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
@@ -350,15 +359,13 @@ test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact fin
       signal: null, wallMs: 90, rssMB: 60, stdoutBytes: 0, home: homePaths(f.base), rows: rows.map(comparableRow).sort(),
       ownRow: "exactly-one", spoolAfter: 0, metric: '[["drained",1]]', outcome: "complete", transpilerFiles: 0,
       masked: { stdout: "", stderr: "" } };
-    const reap = reapProof({ abandonedChildren: 1, workerReapEvidence: [
-      { pid: child.pid, signature: processSignature(child.pid), groupKill: true }] });
-    expect(reap).toHaveLength(1);
-    const snapshot: CallResult = { ...native, arm: "jit", hookRuntime: undefined, outcome: "unfinished", rows: [],
-      ownRow: "unreadable", metric: '[["abandonedChildren",1],["drained",0]]', reap };
+    expect(worker.reap).toHaveLength(1);
+    const snapshot: CallResult = { ...native, arm, hookRuntime: compiled ? "pair" : undefined, outcome: "unfinished", rows: [],
+      ownRow: "unreadable", metric: '[["abandonedChildren",1],["drained",0]]', reap: worker.reap };
     const check = async (patch: Partial<CallResult> = {}, reason?: string) => {
       const row = { ...snapshot, ...patch };
-      await recoverCall(row, f, row.arm === "compiled", process.env.HOME, []);
-      const [ref, candidate] = row.arm === "compiled" ? [{ ...native, arm: "jit", hookRuntime: undefined }, row] as const : [row, native] as const;
+      await recoverCall(row, f, compiled, process.env.HOME, []);
+      const [ref, candidate] = compiled ? [{ ...native, arm: "jit", hookRuntime: undefined }, row] as const : [row, native] as const;
       const result = attributeComparison(ref, candidate, compareCalls([ref], [candidate]), []);
       if (reason) expect(result).toMatchObject({ side: "unresolved", reason, excepted: false });
       return result.excepted;
@@ -367,21 +374,33 @@ test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact fin
       const logged = spyOn(console, "log").mockImplementation(() => {});
       try {
         expect(await check(patch, reason)).toBe(false);
-        expect(logged.mock.calls).toEqual([[JSON.stringify({ kind: "queued-recovery-failed", label: "jit PreToolUse seeded 8", error: reason })]]);
+        expect(logged.mock.calls).toEqual([[JSON.stringify({ kind: "queued-recovery-failed", label: arm + " PreToolUse seeded 8", error: reason })]]);
       } finally { logged.mockRestore(); }
     };
-    await refused("worker-exit-unproved");
-    process.kill(-child.pid, "SIGKILL");
-    await child.exited;
-    expect(await check()).toBe(true);
-    await refused("worker-exit-unproved", { reap: undefined });
-    expect(await check({ ownRow: "none" })).toBe(false);
-    expect(await check({ metric: native.metric, reap: undefined })).toBe(false);
-    expect(await check({ event: "SessionStart" })).toBe(false);
-    expect(await check({ arm: "compiled", hookRuntime: "pair" })).toBe(false);
-
     const read = spyOn(CaptureStore.prototype, "readPage");
     try {
+      await refused("worker-exit-unproved");
+      await worker.stop();
+      await refused("worker-exit-unproved", { reap: undefined });
+      await refused("worker-exit-unproved", { reap: [] });
+      expect(await check({ ownRow: "none" })).toBe(false);
+      expect(await check({ metric: native.metric, reap: undefined })).toBe(false);
+      expect(await check({ event: "SessionStart" })).toBe(false);
+      expect(await check({ arm: compiled ? "jit" : "compiled" })).toBe(false);
+      if (compiled) expect(await check({ hookRuntime: "parent" })).toBe(false);
+      expect(await check({ exit: 1 })).toBe(false);
+      expect(await check({ signal: "SIGTERM" })).toBe(false);
+      expect(await check({ masked: { stdout: "output", stderr: "" } })).toBe(false);
+      expect(await check({ metric: '[["abandonedChildren",1],["captureDrops",1]]' })).toBe(false);
+      expect(await check({ rows: native.rows.slice(0, 1) })).toBe(false);
+      const { masked, ...call } = snapshot;
+      const timed: CallSample = { ...call, ...masked, event: "PreToolUse", cache: "miss", projectCache: "miss",
+        spoolBefore: { active: 0, reserve: 0 }, cwdEntries: 0, captureRowsBefore: 0, marks: [] };
+      await recoverCall(timed, f, compiled, process.env.HOME, []);
+      expect(read).not.toHaveBeenCalled();
+      expect(await check()).toBe(true);
+      expect(read).toHaveBeenCalledTimes(1);
+
       const saved = rows as unknown as ReturnType<CaptureStore["readPage"]>["rows"];
       read.mockReturnValueOnce({ rows: saved.filter(row => row.agent !== "fixture") });
       await refused("row-mismatch");
@@ -391,6 +410,8 @@ test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact fin
       await refused("row-identity");
       read.mockReturnValueOnce({ rows: saved.map(row => ({ ...row, id: 1 })) });
       await refused("row-identity");
+      read.mockReturnValueOnce({ rows: saved.map(row => row.agent === "fixture" ? row : { ...row, id: 0 }) });
+      await refused("row-identity");
       read.mockReturnValueOnce({ rows: saved.map(row => ({ ...row, session: "wrong" })) });
       await refused("row-identity");
       read.mockImplementation(() => { throw Object.assign(new Error("private/path"), { code: "SQLITE_IOERR_READ" }); });
@@ -398,6 +419,9 @@ test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact fin
       read.mockImplementation(() => { throw new Error("private/path"); });
       await refused("store-uncoded");
     } finally { read.mockRestore(); }
+    const other = join(f.base, "capture.db");
+    writeFileSync(other, "invalid", { flag: "wx" });
+    try { await refused("store-other"); } finally { rmSync(other); }
     const spool = join(f.base, "hook-spool");
     writeFileSync(spool, "");
     try { await refused("spool-incomplete"); } finally { rmSync(spool); }
@@ -406,9 +430,56 @@ test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact fin
     await refused("late-receipt");
     expect(readHookSpoolStatus(f.base).active.files).toBe(1);
   } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    await child.exited;
+    await worker.stop();
     f.close();
+  }
+});
+
+test.each(["saved", "missing"])("#1146 queued JIT and unreadable compiled snapshots with the compiled row %s", async state => {
+  const jit = hookFixture(), compiled = hookFixture();
+  const jitWorker = seededWorker(), compiledWorker = seededWorker();
+  try {
+    await jit.seed();
+    await compiled.seed();
+    const event = "UserPromptSubmit", session = "aot-UserPromptSubmit-1";
+    expect(await stageHookCapture(event, { cwd: jit.cwd, hook_event_name: event, session_id: session,
+      tool_name: "Bash", tool_input: { command: "echo 1" }, prompt: "aot 1" }, { base: jit.base, cwd: jit.cwd })).toBeDefined();
+    if (state === "saved") {
+      const store = new CaptureStore({ memoryDir: compiled.base, project: compiled.project, cwd: compiled.cwd });
+      try {
+        store.append({ project: compiled.project, agent: "claude", event, session: captureSessionKey(session),
+          tool: "Bash", status: "ok", excerpt: "aot 1" });
+      } finally { store.close(); }
+    }
+    const ref: CallResult = { arm: "jit", event, run: 1, exit: 0, signal: null, wallMs: 91, rssMB: 60, stdoutBytes: 0,
+      home: homePaths(jit.base), rows: (await captureRows(jit)).map(comparableRow), ownRow: "none", spoolAfter: 1,
+      metric: '[["abandonedChildren",1],["drained",0]]', outcome: "unfinished", transpilerFiles: 0,
+      masked: { stdout: "", stderr: "" }, reap: jitWorker.reap };
+    const native: CallResult = { ...ref, arm: "compiled", hookRuntime: "pair", home: homePaths(compiled.base), rows: [],
+      ownRow: "unreadable", snapshotReadError: "busy", spoolAfter: 0, reap: compiledWorker.reap };
+    const notices: string[] = [];
+    const judge = (reference = ref) => attributeComparison(reference, native, compareCalls([reference], [native]), []);
+    expect(judge().excepted).toBe(false);
+    await jitWorker.stop();
+    await recoverCall(ref, jit, false, process.env.HOME, notices);
+    expect(readHookSpoolStatus(jit.base).active.files).toBe(0);
+    expect(notices).toHaveLength(1);
+    expect(judge()).toMatchObject({ reason: "worker-exit-unproved", excepted: false });
+    await compiledWorker.stop();
+    await recoverCall(native, compiled, true, process.env.HOME, notices);
+    expect(notices).toHaveLength(1);
+    if (state === "saved") {
+      expect(judge()).toMatchObject({ side: "recovered", reason: "queued-capture-verified", excepted: true });
+    } else {
+      expect(judge()).toMatchObject({ side: "unresolved", reason: "row-identity", excepted: false });
+    }
+    // An unproved JIT worker still takes precedence, even when the compiled read failed.
+    expect(judge({ ...ref, reap: undefined })).toMatchObject({ reason: "worker-exit-unproved", excepted: false });
+  } finally {
+    await jitWorker.stop();
+    await compiledWorker.stop();
+    jit.close();
+    compiled.close();
   }
 });
 
