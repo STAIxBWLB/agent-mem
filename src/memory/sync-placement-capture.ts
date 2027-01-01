@@ -30,7 +30,7 @@ import { PLACEMENT_SOURCE_MAX_BYTES, PLACEMENT_SOURCE_MAX_ROWS } from "./sync-pl
 import { cooperativeYield } from "./sync-placement-yield.ts";
 import { projectDirectorySnapshot, projectDirectorySourceFacts, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, ProjectDirectoryBoundError } from "./sync-placement-project-directories.ts";
 
-/** Home-wide source capture ceilings. Every file is read twice (bytes, then a stable recheck), so the read budget is 2x. */
+/** The byte ceiling spans the home. Each file is read twice (bytes, then a stable recheck). */
 export const PLACEMENT_CAPTURE_MAX_SOURCE_BYTES = PLACEMENT_SOURCE_MAX_BYTES, PLACEMENT_CAPTURE_MAX_ROWS = PLACEMENT_SOURCE_MAX_ROWS;
 /** Source capture refusal before any effect. Code stays "bound" for existing callers; the message names the phase and bound. */
 export class PlacementSourceBoundError extends SyncPlacementJournalError {
@@ -379,7 +379,6 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     }
     if (renewal) {
       special.clear();
-      reader.resetRealmRows();
     } else {
       if (!purge) sourceRowsByRealm.set(canonicalJSON(identity), [...presence.values()]);
       for (const source of presence.values()) {
@@ -391,9 +390,9 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
         } else rows.set(placementKeyId(key), { key, row: source.row, sourcePlacement: source.placement,
           intrinsicLocal: source.row.op === "settle" || source.row.op === "note" && source.row.tier === "short" });
       }
-      // Purge counts every physical line across the home, even after releasing this realm.
-      if (purge) reader.clearPrefixes();
     }
+    // The generation and both legacy folders share one physical row allowance.
+    if (renewal || purge) reader.resetRealmRows();
     const bindingHash = hashJSON(facts.slice(beforeFacts));
     realms.push({ ...identity, bindingHash });
   };
