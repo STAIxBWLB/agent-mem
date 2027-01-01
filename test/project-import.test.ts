@@ -10,6 +10,7 @@ import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { syncOutboundContent } from "../src/memory/sync-screen.ts";
 import { exportProject } from "../src/memory/project-export.ts";
 import { importProject } from "../src/memory/project-import.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
 import { appendAlias, ensureShardDescriptor, shardDir } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteEntry, type NoteInput } from "../src/memory/store.ts";
@@ -75,8 +76,12 @@ for (const storage of ["legacy", "generation"] as const) {
       const preview = await importProject(store, opts);
       expect(preview).toMatchObject({ applied: false, read: 7, added: 0, skipped: { invalid: 0, policy: 0 } });
       expect(authoredLogs(store.dir)).toEqual(before);
-      const confirmed = await importProject(store, { ...opts, confirm: true });
+      let screened = 0;
+      const confirmed = await importProject(store, { ...opts, confirm: true, policy: () => { screened++; return true; } });
+      expect(screened).toBe(7);
+      expect(confirmed).toMatchObject({ provenance: { source: { person: 7 } }, skipped: preview.skipped });
       counts.push([preview.wouldAdd, confirmed.wouldAdd, confirmed.added]);
+      expect((await importProject(store, opts)).wouldAdd).toBe(0);
     }
     expect(counts).toEqual([[0, 0, 0], [1, 1, 1], [2, 2, 2]]);
   }, 30_000);
@@ -97,6 +102,27 @@ for (const storage of ["legacy", "generation"] as const) {
     expect(authoredLogs(target.store.dir)).toEqual(before);
   });
 
+  test(`#1286 ${storage} an expired promotion keeps its original hidden on re-import`, async () => {
+    const target = await portableHome(storage), { store } = target;
+    const id = target.note("Original without expiry", { task: `${project}#2@1` });
+    const { id: original, ...body } = store.portableNotes(project)[0]!;
+    expect(original).toBe(id);
+    expect(body.expires).toBeUndefined();
+    const copy = store.promote(id, "person", project)!;
+    expect(store.demote(copy, "person", project, "2025-01-01T00:00:01.000Z")?.id).toBe(copy);
+    target.advance();
+    expect(store.list()).toEqual([]);
+    if (storage === "legacy") expect(store.derivedTables().entries).toEqual([]);
+    const before = authoredLogs(store.dir);
+    const from = await craftedFile(target.dir, "original.jsonl", [body]);
+    const opts = { project, from, policy: () => true };
+    expect((await importProject(store, opts)).wouldAdd).toBe(0);
+    expect(authoredLogs(store.dir)).toEqual(before);
+    expect((await importProject(store, { ...opts, confirm: true })).added).toBe(0);
+    expect(authoredLogs(store.dir)).toEqual(before);
+    expect(store.list()).toEqual([]);
+  });
+
   test(`#1286 ${storage} preview respects a legacy source match with a different ID`, async () => {
     const target = await portableHome(storage);
     target.note("Same observation", { source: "claude-mem", tier: "long" });
@@ -112,6 +138,32 @@ for (const storage of ["legacy", "generation"] as const) {
     const first = await importProject(empty.store, both);
     const applied = await importProject(empty.store, { ...both, confirm: true });
     expect([preview.wouldAdd, confirmed.added, first.wouldAdd, applied.added]).toEqual([0, 0, 1, 1]);
+  });
+
+  test(`#1286 ${storage} CLI preview and confirmation leave a held note for later promotion`, async () => {
+    const target = await portableHome(storage), previous = process.env.AMEM_HOME;
+    const task = `${project}#1@1`;
+    const held = target.note("Awaiting promotion", { task });
+    expect(target.store.settle(task, "person")).toBe(0);
+    const other = target.note("Explicit promotion", { project: memoryProjectKey(target.dir), expires: "2099-01-01T00:00:00.000Z" });
+    const body = noteBody(), from = await craftedFile(target.dir, "independent.jsonl", [body]);
+    const before = authoredLogs(target.store.dir);
+    try {
+      process.env.AMEM_HOME = target.base;
+      const args = ["project", "import", project, "--from", from, "--json"];
+      const ctx = { cwd: target.dir, env: {}, stdinTTY: false };
+      expect(JSON.parse(await runCli(args, ctx))).toMatchObject({ applied: false, wouldAdd: 1 });
+      expect(authoredLogs(target.store.dir)).toEqual(before);
+      expect(JSON.parse(await runCli([...args, "--confirm"], ctx))).toMatchObject({ applied: true, added: 1 });
+      const after = authoredLogs(target.store.dir), log = `log/${target.store.machine.id}.jsonl`;
+      expect(Object.keys(after).sort()).toEqual([...Object.keys(before), log].sort());
+      expect(after).toMatchObject(before);
+      expect(JSON.parse(after[log]!)).toEqual({ ...body, id: craftedId(body) });
+      // Promoting a different note runs normal reconciliation for the held decision.
+      await runCli(["promote", other], ctx);
+      const rows = authoredLogs(target.store.dir)[log]!.trim().split("\n").map(line => JSON.parse(line));
+      expect(rows.filter(row => row.promotedFrom === held)).toHaveLength(1);
+    } finally { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; }
   });
 
   test(`#1285 ${storage} preserves a forgotten origin across two promotions`, async () => {
@@ -289,6 +341,7 @@ test("a split target routes an imported alias note to its existing alias shard",
   cleanup.push(() => restored.close());
   expect(await importProject(restored, { from: file, project, policy: () => true, confirm: true })).toMatchObject({ read: 2, added: 2, skipped: { invalid: 0 } });
   expect(restored.portableNotes(project).find(note => note.id === aliased)?.project).toBe(alias);
+  expect((await importProject(restored, { from: file, project, policy: () => true })).wouldAdd).toBe(0);
 });
 
 test("a split import refuses an unopened alias owner before appending its canonical row", async () => {

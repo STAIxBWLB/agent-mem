@@ -2393,7 +2393,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (op === "import") {
       if (typeof options["--from"] !== "string") throw new Error("usage: amem project import <key> --from <file.jsonl> [--confirm] [--allow-shared]");
       const key = resolveAlias(memoryHome(), requested), policy = policyOf();
-      const store = curatedStore(key, { screen: note => policy.screenStandalone(note) ? "promote" : "keep", createAliases: true });
+      const store = curatedStore(key, { deferPromotions: true, screen: note => policy.screenStandalone(note) ? "promote" : "keep", createAliases: true });
       try {
         const result = await importProject(store, { from: options["--from"], project: key, confirm: options["--confirm"] === true,
           allowShared: options["--allow-shared"] === true, policy: note => policy.screenStandalone(note) });

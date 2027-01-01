@@ -20,6 +20,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - `amem project import` now restores notes whose original or superseded note was left out of a portable JSONL file. It reports unresolved links, rejects dependents of refused rows and checks promotion chains for local forgets. JSONL export withholds a promoted copy if its stored original fails the screen. Refs #1285.
 
+- `amem project import` now counts only new notes in its preview. Hidden originals and expired notes already in the log stay out of the count, and confirmation no longer appends expired notes a second time. Preview and confirmation leave pending promotions for a later command. Refs #1286.
+
 - Same-epoch writer renewal on an active, sealed home can now verify more than 20,000 nonblank source rows in total. The 20,000-row limit applies to each complete realm (the user realm or one project) and the check reads one realm at a time. The whole home must still fit within 64 MiB of source data and 20,000 file entries. Initial activation, admission, publication and purge keep their limits, and storage and wire formats are unchanged. Refs #1276.
 
 ## 0.71.1
