@@ -7,10 +7,10 @@
 import { createHash } from "node:crypto";
 // SQLITE_OPEN_URI explicitly: Bun's `{ readonly: true }` omits it, and a Linux SQLite built without SQLITE_USE_URI reads the URI as a file name.
 import { constants as sqlite, Database } from "bun:sqlite";
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { effectiveAliases } from "./aliases.ts";
-import { lifecycleOf } from "./lifecycle.ts";
+import { aliasLogPath, effectiveAliases } from "./aliases.ts";
+import { lifecycleOf } from "./lifecycle-log.ts";
 import { countProjectCuratedNotes, CURATED_COUNT_FRESHNESS_BYTES } from "./read-curated-entries.ts";
 import { lifecyclePath, lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
 import { aliasCommandFor, shellWord } from "./roots.ts";
@@ -125,7 +125,8 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
   // Evidence that could not be read is named and blocks advice; it is never read as "none".
   const unreadable: string[] = [];
   let aliases = new Map<string, string>();
-  try { aliases = effectiveAliases(home); } catch { unreadable.push("alias log"); }
+  // A link to nothing is damage here, where other readers take it for no aliases.
+  try { if (lstatSync(aliasLogPath(home), { throwIfNoEntry: false })?.isSymbolicLink()) statSync(aliasLogPath(home)); aliases = effectiveAliases(home); } catch { unreadable.push("alias log"); }
   let own = new Map<string, LifecycleState>();
   try { own = lifecycleStates(home); } catch { unreadable.push("lifecycle log"); }
   const state = lifecycleOf(own, aliases);
@@ -156,7 +157,7 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
 
   if (oldKey === newKey) return result("same-key", "Both names are one key; nothing changes.", "Nothing to do.");
   // #889: forgotten is terminal whatever the other evidence says, so stale or missing indexes never hide it.
-  if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
+  if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", `${unreadable.includes("alias log") ? "The alias log could not be read, so the keys aliased to each other are not known here. " : ""}A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.`,
     "No join is possible; keep the keys apart.");
   if (unreadable.length) {
     const effect = `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`;

@@ -1,6 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { SHARD_SCHEMA, effectiveAliases, resolveAlias } from "./aliases.ts";
-import { lifecyclePath, lifecycleStates, listLifecycle, type LifecycleKind, type LifecycleOp, type LifecycleState } from "./lifecycle-log.ts";
+import { lifecycleOf, lifecyclePath, lifecycleStates, listLifecycle, type LifecycleKind, type LifecycleOp, type LifecycleState } from "./lifecycle-log.ts";
 import { readShardDescriptor, shardKeyHash } from "./shard.ts";
 
 export { lifecyclePath, lifecycleStates, listLifecycle, type LifecycleKind, type LifecycleOp, type LifecycleState };
@@ -16,9 +16,6 @@ const KINDS: readonly string[] = ["archive", "unarchive", "forget"];
  *   and a person's own file deletion are for); the op is the record that the person asked for it.
  */
 
-const SEVERITY: Record<LifecycleState, number> = { active: 0, archived: 1, forgotten: 2 };
-const worse = (a: LifecycleState, b: LifecycleState): LifecycleState => SEVERITY[a] >= SEVERITY[b] ? a : b;
-
 /**
  * The state of `key`, alias-aware in both directions: the worse of the key's own state and its canonical key's. An op is recorded on the canonical key, so
  * an alias to an archived or forgotten project is that state, and a key forgotten before it became an alias of an active project stays forgotten (its own
@@ -31,11 +28,6 @@ export function projectState(base: string, key: string): LifecycleState {
 /** One pass over both logs, then a lookup per key for a walk of many shards: `state(key)` is exactly `projectState(base, key)`. */
 export function lifecycleResolver(base: string): (key: string) => LifecycleState {
   return lifecycleOf(lifecycleStates(base), effectiveAliases(base));
-}
-
-/** The same lookup over both maps as a caller already read them. */
-export function lifecycleOf(states: ReadonlyMap<string, LifecycleState>, aliases: ReadonlyMap<string, string>): (key: string) => LifecycleState {
-  return key => worse(states.get(key) ?? "active", states.get(aliases.get(key) ?? key) ?? "active");
 }
 
 /** Refuses a project the person archived or forgot; the one check every writable capture open, recall and brief shares. */

@@ -52,3 +52,9 @@ export function lifecycleStates(base: string): Map<string, LifecycleState> {
   return states;
 }
 
+const SEVERITY: Record<LifecycleState, number> = { active: 0, archived: 1, forgotten: 2 };
+const worse = (a: LifecycleState, b: LifecycleState): LifecycleState => SEVERITY[a] >= SEVERITY[b] ? a : b;
+/** `lifecycleResolver` over both maps as a caller already read them. */
+export function lifecycleOf(states: ReadonlyMap<string, LifecycleState>, aliases: ReadonlyMap<string, string>): (key: string) => LifecycleState {
+  return key => worse(states.get(key) ?? "active", states.get(aliases.get(key) ?? key) ?? "active");
+}

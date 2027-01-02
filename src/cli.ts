@@ -2259,9 +2259,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   if (sub === "project" && parsed.path[1] === "keep-separate") {
     // #581: end a project-key transition for this directory without joining the keys. Preview without --confirm.
     const home = memoryHome(), key = transitionKey(policyCwd);
-    const transition = projectTransition(home, policyCwd, key, previous => curatedCount(home, previous, shardDir));
-    // The transition check never throws, so an alias log that cannot be read is refused here and not taken for "no transition" (#1314).
-    if (!transition) listAliases(home);
+    const transition = projectTransition(home, policyCwd, key, previous => curatedCount(home, previous, shardDir), true);
     if (!transition) throw new NoTransitionRefusal("no project key transition for this directory: nothing to keep apart. Run amem status to see the bound project.");
     if (options["--confirm"] !== true) {
       const preview = { preview: true, previousKey: transition.previousKey, key: transition.key, previousCuratedNotes: transition.previousCuratedNotes, file: rootsLogPath(home), confirmCommand: "amem project keep-separate --confirm" };

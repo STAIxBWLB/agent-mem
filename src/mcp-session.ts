@@ -86,12 +86,15 @@ export async function stdioMcpSessionOptions(
     recordStartup(bound.base, measureStartup());
     const finish = observeMcpPhase(bound.base, peaks, "preload");
     try { await options.preload(); } finally { finish(); }
-    const memory = construct(bound, peaks);
+    // Without a readable alias log the session still starts, and every call names the cause until the log can be read (#1314).
+    let memory: MemoryMcp | undefined;
+    const open = () => memory ??= construct(bound, peaks);
+    try { open(); } catch (error) { if (!(error instanceof AliasLogError)) throw error; }
     return {
       version: options.version, skills: options.skills, failureText,
-      tools: Object.fromEntries(MCP_TOOLS.map(({ name }) => [name, (args: Record<string, unknown>) => bound.run(() => memory.tools[name](args))])) as McpOptions["tools"],
-      onEmitted: (name, id, value) => bound.run(() => memory.onEmitted(name, id, value)),
-      close: () => bound.run(memory.close),
+      tools: Object.fromEntries(MCP_TOOLS.map(({ name }) => [name, (args: Record<string, unknown>) => bound.run(() => open().tools[name](args))])) as McpOptions["tools"],
+      onEmitted: (name, id, value) => bound.run(() => memory?.onEmitted(name, id, value)),
+      close: () => bound.run(() => memory?.close()),
     };
   });
 }

@@ -1,10 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { runHook } from "../src/hooks.ts";
-import { failureText } from "../src/mcp-session.ts";
+import { failureText, stdioMcpSessionOptions } from "../src/mcp-session.ts";
 import { aliasLogPath, aliasedKeys, appendAlias, appendUnalias, effectiveAliases, listAliases, resolveAlias } from "../src/memory/aliases.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
@@ -41,6 +42,14 @@ function repo(root: string, key?: string) {
   for (const args of [["init", "-q"], ...(key ? [["remote", "add", "origin", `https://${key}.git`]] : [])]) expect(memoryGitSync(args, { cwd }).status).toBe(0);
   return cwd;
 }
+/** Lets the first `reads` reads of the log pass and fails every later one. */
+async function failingAfter(log: string, reads: number, work: () => unknown) {
+  const read = fs.readFileSync, spy = spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
+    if (String(path).endsWith("aliases.jsonl") && reads-- <= 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    return read(path, ...rest);
+  }) as never);
+  try { await work(); } finally { spy.mockRestore(); }
+}
 const SESSIONS: Record<string, string>[] = [{}, { CLAUDECODE: "1" }];
 
 test("a missing alias log means no aliases, and a malformed line is still skipped (AC1, AC4)", () => {
@@ -65,9 +74,6 @@ test("an alias log that cannot be read is refused by every reader and writer of 
     try { for (const call of calls) expect(call).toThrow("EACCES"); } finally { chmodSync(log, 0o600); }
   }
   expect(listAliases(base)).toHaveLength(1);
-  // A link to nothing is a damaged log, not a missing one.
-  renameSync(log, `${log}.kept`); symlinkSync(join(base, "gone"), log);
-  for (const call of calls) expect(call).toThrow("ENOENT");
 });
 
 test("a shard store refuses and the project reader is incomplete instead of leaving out the older key (AC2)", async () => {
@@ -98,7 +104,11 @@ test("a marked session and an MCP client name the cause, and compare cannot deci
     expect(compared.conflicts.length).toBeGreaterThan(0);
     const open = JSON.stringify(compareProjectKeys(base, OLD, NEW));
     expect(open).toContain("alias log"); expect(open).not.toContain("lifecycle log");
+    expect(compared.effect).toContain("The alias log could not be read");
   });
+  // Comparison takes a link to nothing for damage.
+  rmSync(log); symlinkSync(join(base, "gone"), log);
+  expect(compareProjectKeys(base, OLD, NEW).effect).toContain("alias log");
 });
 
 test("doctor still reports, with the cause at every check of the project (AC3)", async () => {
@@ -124,6 +134,11 @@ test("commands that resolve the project on their own name the cause too (AC3)", 
   expect(memoryGitSync(["remote", "add", "origin", `https://${NEW}.git`], { cwd }).status).toBe(0);
   const run = (argv: string[], env: Record<string, string>) => runCli(argv, { cwd, env: { HOME: root, AMEM_HOME: base, ...env }, stdinTTY: true });
   expect(await run(["project", "keep-separate"], {})).toContain(`keep ${memoryProjectKey(cwd)} apart`);
+  await failingAfter(log, 0, async () => { await expect(run(["project", "keep-separate"], {})).rejects.toThrow("EIO"); });
+  // The log fails after the transcript was opened.
+  const sessions = join(root, ".pi", "agent", "sessions", "s"); mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, "a.jsonl"), `${JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: new Date().toISOString(), cwd })}\n`);
+  await failingAfter(log, 1, async () => { expect(JSON.parse(await run(["ingest", "pi", "--json"], {}))).toMatchObject({ files: 1, reason: "aliases_unreadable" }); });
   await broken(log, async () => {
     for (const env of SESSIONS) for (const argv of [["project", "keep-separate"], ["migrate", "--sync-placement", "--admit", ".", "--dry-run"]]) {
       await expect(run(argv, env)).rejects.toThrow(REFUSED);
@@ -147,6 +162,7 @@ test("a lookup by id is incomplete, and the console shows the cause instead of a
     expect([found.entries.size, found.incomplete]).toEqual([0, true]);
     const provider = await plugin.open({ home: root, log: () => {} });
     try {
+      expect(await provider.snapshot({ after: 0, panel: "search", q: "lesson" })).toMatchObject({ hits: [{ detail: expect.stringMatching(REFUSED), link: { panel: "review" } }], total: 1 });
       for (const panel of ["review", "find"]) expect(await provider.snapshot({ after: 0, panel })).toMatchObject({ error: expect.stringMatching(REFUSED) });
     } finally { await provider.close(); }
   });
@@ -171,3 +187,16 @@ test("a hook never fails over it, and the event is captured once the log can be 
   } finally { capture.close(); }
   expect(readFileSync(log, "utf8")).toBe(before);
 }, 30_000);
+
+test("a stdio MCP session starts without the log, names the cause at each call and works after the repair (AC3)", async () => {
+  const { root, base, log } = home(), cwd = repo(root, NEW), env = { HOME: root, AMEM_HOME: base };
+  let options: Awaited<ReturnType<typeof stdioMcpSessionOptions>> | undefined;
+  const search = async () => options!.tools.amem_search({ query: "lesson" });
+  await broken(log, async () => {
+    options = await stdioMcpSessionOptions({ cwd, env }, { version: "0.0.0", skills: false, preload: async () => undefined });
+    const error = await search().then(() => undefined, (failure: unknown) => failure);
+    expect(options.failureText!(error)).toMatch(REFUSED);
+  });
+  expect(await search()).toMatchObject({ hits: [] });
+  await options!.close?.();
+});

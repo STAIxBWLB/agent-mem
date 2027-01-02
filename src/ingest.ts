@@ -608,6 +608,8 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     result.reason ??= "source_bound";
   };
   const fail = (reason: NonNullable<IngestReceipt["reason"]>, remaining = false) => { result.errors++; result.reason ??= reason; result.remaining ||= remaining; };
+  /** An alias log that cannot be read stops every source, so it is the reason to show whatever else failed (#1314). */
+  const aliasFailure = (error: unknown) => { if (error instanceof AliasLogError) result.reason = "aliases_unreadable"; };
   // An unsupported writer version explains its records better than the generic schema reason, so it replaces only that one; cursors and replay are untouched.
   // The version is screened by the current policy every time it would be reported, including one restored from a cursor written under an older policy.
   const unsupported = async (version: string, screen: (value: unknown) => Promise<boolean>) => {
@@ -1019,7 +1021,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         }
         progressed = position.offset > from;
         if (position.offset < initial.size) sourceRemaining = true;
-      } catch { fail("source_unavailable", true); }
+      } catch (error) { aliasFailure(error); fail("source_unavailable", true); }
       finally {
         try { cursor?.close(); }
         finally {
@@ -1049,7 +1051,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
     // Also recover a cache made unavailable by an earlier interrupted ingest, even at EOF.
     prepareBrief(!preparedThrough, true);
-  } catch (error) { fail(error instanceof AliasLogError ? "aliases_unreadable" : "scope_changed"); }
+  } catch (error) { aliasFailure(error); fail("scope_changed"); }
   finally { try { rotation?.close(); } finally { capture?.close(); } }
   return result;
 }

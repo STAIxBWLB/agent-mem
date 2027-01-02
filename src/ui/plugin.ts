@@ -637,6 +637,8 @@ export const plugin = {
         }
         ctx.log(`amem: ${input.panel} for ${project ?? "project"} failed: ${errorText(e)}`);
         // #525: a realm outside the activated inventory names its class and remedy; everything else keeps the generic sentence.
+        // The command palette shows hits only.
+        if (input.panel === "search" && e instanceof AliasLogError) return { hits: [{ id: "aliases", kind: "problem", title: "Memory cannot be searched", detail: e.message, link: { panel: "review", params: {} } }], total: 1 };
         return framed({ project: project ?? null, error: e instanceof PlacementRealmRefusal || e instanceof AliasLogError ? e.message : e instanceof MemorySettingsError ? e.clientText : "Memory is unavailable for this project right now; details are in the terminal." });
       } finally {
         if (retryCache && input.panel === "recap" && diagnostic.reason) try { ctx.log(`amem: recap cache miss: ${diagnostic.reason}`); } catch { /* diagnostics never fail a snapshot */ }

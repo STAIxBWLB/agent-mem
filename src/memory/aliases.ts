@@ -1,4 +1,4 @@
-import { appendFileSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lifecycleStates } from "./lifecycle-log.ts";
 
@@ -48,19 +48,17 @@ export class AliasLogError extends Error {
 }
 /**
  * Every alias and unalias op in order (the full history); a malformed or unknown line is skipped, never fatal. Only a missing log means no aliases: one that is there
- * but cannot be read, a link to nothing included, is refused (#1314), because an aliased key would otherwise pass for a current one.
+ * but cannot be read is refused (#1314), because an aliased key would otherwise pass for a current one.
  */
 export function listAliases(base: string): AliasLogOp[] {
   let text = "";
   try { text = readFileSync(aliasLogPath(base), "utf8"); } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if ((code === "ENOENT" || code === "ENOTDIR") && !isLink(aliasLogPath(base))) return [];
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
     throw new AliasLogError(code);
   }
   return parseAliases(text);
 }
-
-const isLink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
 
 export function parseAliases(text: string): AliasLogOp[] {
   const ops: AliasLogOp[] = [];
