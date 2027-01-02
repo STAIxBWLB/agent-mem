@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { hookFixture, recapDeadlineProbe } from "./fakes/hooks-fixture.ts";
-import { drainHookCaptures, hookPendingCount } from "../src/hook-spool.ts";
+import { drainHookCaptures, hookPendingCount, stageHookCapture } from "../src/hook-spool.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
 import { rssSourcesKnown, validRssSources } from "../src/hook-resources.ts";
 import { HANDLER_MS } from "../src/hooks.ts";
@@ -395,3 +395,35 @@ const spawn=Bun.spawn.bind(Bun);Bun.spawn=(argv,options)=>Array.isArray(argv)&&a
     for (let index = 0; index < 20; index++) expect(retained.filter(row => row.capture.excerpt === `pressure ${index}`)).toHaveLength(1);
   } finally { reportHookMetrics(f, "slow-drain:" + event); f.close(); }
 });
+
+// The worker can drain several times in one hook. Each read of the alias log in it fails once in turn.
+test("#1314 a hook stores nothing more after its worker could not read the alias log, in a later drain either", async () => {
+  let failures = 0; const late: number[] = [];
+  for (let reads = 0; reads < 25; reads++) {
+    const f = hookFixture(), log = join(f.root, "events"), preload = join(f.root, "fault.ts"), transcript = join(f.root, "transcript.jsonl");
+    try {
+      writeFileSync(log, "");
+      writeFileSync(preload, `import {appendFileSync,readFileSync} from 'node:fs';
+const note=text=>appendFileSync(${JSON.stringify(log)},text+'\\n');let left=${reads};
+globalThis.__aliasRead=()=>{if(process.argv.some(arg=>arg.endsWith('session-brief-worker.ts'))&&left--===0){note('FAIL');throw Object.assign(new Error('EIO: i/o error'),{code:'EIO'});}};
+globalThis.__append=()=>note('APPEND');
+const spawn=Bun.spawn.bind(Bun);Bun.spawn=(argv,options)=>Array.isArray(argv)&&String(argv[2]).endsWith('session-brief-worker.ts')?spawn([argv[0],argv[1],'--preload',${JSON.stringify(preload)},...argv.slice(2)],options):spawn(argv,options);
+Bun.plugin({name:'alias-fault',setup(builder){
+ const change=(filter,...pairs)=>builder.onLoad({filter},({path})=>{let contents=readFileSync(path,'utf8');for(const [anchor,next] of pairs){if(contents.split(anchor).length!==2)throw Error('alias fault anchor changed');contents=contents.replace(anchor,next);}return {loader:'ts',contents};});
+ change(/[/]memory[/]aliases\\.ts$/,['  try { text = readFileSync(aliasLogPath(base), "utf8"); }','  try { (globalThis as any).__aliasRead(); text = readFileSync(aliasLogPath(base), "utf8"); }']);
+ // The drain at a publication waits for the worker here, so that it always runs before the final one.
+ change(/[/]session-brief-worker\\.ts$/,['        const appended = store!.append(input, appendOptions);','        (globalThis as any).__append(); const appended = store!.append(input, appendOptions);'],['      if (!waitForReady && (!receiptReady || !captureReady)) return false;\\n','']);
+}});
+`);
+      writeFileSync(transcript, ["one", "two"].map(title => JSON.stringify({ type: "ai-title", aiTitle: title, timestamp: new Date().toISOString() }) + "\n").join(""));
+      await f.seed();
+      for (const text of ["first pending", "second pending"]) await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Read", tool_response: text }, { cwd: f.cwd, base: f.base });
+      const result = f.runFunctional("Stop", { transcript_path: transcript }, { BUN_OPTIONS: `--preload=${preload}` });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      const events = readFileSync(log, "utf8").trim().split("\n"), failed = events.indexOf("FAIL");
+      if (failed < 0) { expect([reads, events.filter(event => event === "APPEND").length > 1, events]).toEqual([reads, true, events]); break; }
+      failures++; if (events.slice(failed).includes("APPEND")) late.push(reads);
+    } finally { f.close(); }
+  }
+  expect([late, failures > 3, failures < 25]).toEqual([[], true, true]);
+}, 60_000);

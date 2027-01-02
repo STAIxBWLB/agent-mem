@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lifecycleStates } from "./lifecycle-log.ts";
+import { canonicalPath } from "./platform.ts";
 
 export const SHARD_SCHEMA = "agent-hub.memory.shard/v1";
 
@@ -49,18 +50,21 @@ export class AliasLogError extends Error {
     this.name = "AliasLogError";
   }
 }
-/** The failed reads of each home's log in this process. Some callers go on after one, as eviction does, which then keeps every Record. */
-const failed = new Map<string, { count: number; error: AliasLogError }>();
-/** Counts a failed read and gives the error to throw. */
+interface AliasWatch { base: string; error?: AliasLogError }
+/** The watches in use. A caller that is done with one only drops it. */
+const watches = new Set<WeakRef<AliasWatch>>();
+/** The error for a failed read of the home's log, which every watch on that home keeps. Some callers go on after one, as eviction does, which then keeps every Record. */
 export function aliasLogFailure(base: string, error: unknown): AliasLogError {
-  const failure = new AliasLogError((error as NodeJS.ErrnoException).code);
-  failed.set(base, { count: (failed.get(base)?.count ?? 0) + 1, error: failure });
+  const failure = new AliasLogError((error as NodeJS.ErrnoException).code), home = watches.size ? canonicalPath(base) : base;
+  for (const ref of watches) { const watch = ref.deref(); if (!watch) watches.delete(ref); else if (watch.base === home) watch.error ??= failure; }
   return failure;
 }
 /** A check that throws once any read of the home's log has failed since this call, also one whose caller went on. An intake makes it before each row it stores. */
 export function aliasWatch(base: string): () => void {
-  const before = failed.get(base)?.count ?? 0;
-  return () => { const now = failed.get(base); if (now && now.count !== before) throw now.error; };
+  for (const ref of watches) if (!ref.deref()) watches.delete(ref);
+  const watch: AliasWatch = { base: canonicalPath(base) };
+  watches.add(new WeakRef(watch));
+  return () => { if (watch.error) throw watch.error; };
 }
 /**
  * Every alias and unalias op in order (the full history); a malformed or unknown line is skipped, never fatal. Only a missing log means no aliases: one that is there

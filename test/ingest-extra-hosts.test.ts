@@ -743,21 +743,22 @@ for (const kind of ["agy", "opencode"] as const) for (const initial of ["absent"
 
 // Each read of the alias log fails once in turn. A stored Record past its retention makes every append read the log for eviction too.
 test("#1314 gemini: no message is stored after the alias log could not be read, and found input remains", async () => {
-  const read = fs.readFileSync, append = CaptureStore.prototype.append; let failures = 0, late = 0, stopped = 0;
-  for (let reads = 0; reads < 60; reads++) {
+  const read = fs.readFileSync, append = CaptureStore.prototype.append; let failures = 0, late = 0;
+  // With a cutoff the last message is skipped, so nothing is stored after the first one.
+  for (const since of [undefined, at(1)]) for (let reads = 0; reads < 60; reads++) {
     const f = fixture(), project = memoryProjectKey(f.cwd), past = Date.parse(at(1)) - 120 * 86_400_000, kept = new CaptureStore({ memoryDir: f.base, project, cwd: f.cwd, now: () => past });
     kept.append({ project, agent: "gemini", event: "Record", excerpt: "amem: decision | - | old", at: new Date(past).toISOString() } as never); kept.close();
     writeFileSync(join(f.base, "aliases.jsonl"), "");
-    geminiSession(f, "proj", f.cwd, [header("s1"), gem("m1", "user", "public question", 1), gem("m2", "gemini", "public answer", 2)]);
+    geminiSession(f, "proj", f.cwd, [header("s1"), gem("m1", "user", "public question", 1), gem("m2", "gemini", "public answer", since ? 0 : 2)]);
     let left = reads, failed = false;
     const spies = [spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
       if (String(path).endsWith("aliases.jsonl") && left-- === 0) { failed = true; throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" }); }
       return read(path, ...rest);
     }) as never), spyOn(CaptureStore.prototype, "append").mockImplementation(function (this: CaptureStore, ...args: never[]) { if (failed) late++; return (append as (...args: never[]) => never).apply(this, args); } as never)];
-    let result; try { result = await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env }); } finally { for (const spy of spies) spy.mockRestore(); }
+    let result; try { result = await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env, ...(since ? { since } : {}) }); } finally { for (const spy of spies) spy.mockRestore(); }
     if (!failed) break;
     failures++;
-    if (result.reason === "aliases_unreadable") { stopped++; expect([reads, result.remaining]).toEqual([reads, reads > 0]); } else expect([reads, result.imported]).toEqual([reads, 2]);
+    expect([reads, result.reason, result.remaining]).toEqual([reads, "aliases_unreadable", reads > 0]);
   }
-  expect([late, failures > 3, failures < 60, stopped > 2]).toEqual([0, true, true, true]);
+  expect([late, failures > 6, failures < 100]).toEqual([0, true, true]);
 }, 60_000);

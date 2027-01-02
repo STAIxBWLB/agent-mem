@@ -633,6 +633,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         }
         seen.ids.push(receipt);
       }
+      steady(); // The last append can have met it too.
       seen.stamp = stampPrefix + session.stamp;
       if (cursorDir) { try { saveSeen(seenFile(cursorDir, kind, session.source), seen); } catch { fail("cursor_busy"); } }
     }

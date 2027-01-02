@@ -7,7 +7,7 @@ import { realPath } from "./platform.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { KINDS, looksSecret, type Kind, type MemoryStore } from "./store.ts";
-import { aliasedKeys, resolveAlias, shardDir, shardMachineDir } from "./shard.ts";
+import { aliasedKeys, aliasWatch, resolveAlias, shardDir, shardMachineDir } from "./shard.ts";
 import { CAPTURE_WINDOWS } from "./capture-internal.ts";
 import { toolRetentionDays } from "./capture-windows.ts";
 import { openCaptureStoreIfPresent } from "./capture-open.ts";
@@ -112,7 +112,9 @@ export async function importClaudeMemCapture(opts: { base: string; project: stri
     assertProjectActive(opts.base, project);
     store = openCaptureStoreIfPresent({ memoryDir: opts.base, project, cwd: opts.cwd, now: () => now });
     state = store ? join(store.dir, "import-state.json") : undefined;
+    const steady = aliasWatch(opts.base);
     const ensureStore = () => {
+      steady();
       if (!store) {
         store = new CaptureStore({ memoryDir: opts.base, project, cwd: opts.cwd, now: () => now }); state = join(store.dir, "import-state.json");
         context.cutoff = cutoffFor(store[CAPTURE_WINDOWS]().tool);

@@ -7,11 +7,12 @@ import { runCli } from "../src/cli.ts";
 import { runHook } from "../src/hooks.ts";
 import { failureText, mcpSessionOptions, stdioMcpSessionOptions } from "../src/mcp-session.ts";
 import { readDeadline } from "../src/memory/read-deadline.ts";
-import { aliasLogPath, aliasedKeys, appendAlias, appendUnalias, effectiveAliases, listAliases, resolveAlias } from "../src/memory/aliases.ts";
+import { aliasLogPath, aliasWatch, aliasedKeys, appendAlias, appendUnalias, effectiveAliases, listAliases, resolveAlias } from "../src/memory/aliases.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
+import { holdScope } from "../src/memory/candidate-pending.ts";
 import { compareProjectKeys } from "../src/memory/project-compare.ts";
 import { projectComparisonText } from "../src/memory/project-compare-text.ts";
 import { readCuratedEntries, readProjectCurrentViews } from "../src/memory/read-curated-entries.ts";
@@ -264,4 +265,14 @@ test("a shared MCP session keeps the project of its first call, also when that c
     const shown = JSON.stringify(await search());
     expect(shown).toContain(`Lesson of ${NEW}`); expect(shown).not.toContain(`Lesson of ${OLD}`);
   } finally { await options.close!(); }
+});
+
+test("a watch keeps a failed read that eviction survives, also a directory in place of the log, and only for its home (AC3)", async () => {
+  const { base, log } = home(), timing = { ageMs: 1, graceMs: 1 } as never, steady = aliasWatch(base), other = aliasWatch(join(base, "..", "other"));
+  expect(holdScope(base, NEW, timing)).not.toBeNull(); steady();
+  await broken(log, () => { expect(holdScope(base, NEW, timing)).toBeNull(); });
+  expect(steady).toThrow("(EISDIR)"); other(); aliasWatch(base)();
+  // A link is no failed read. Eviction keeps every Record there for another reason.
+  const linked = aliasWatch(base); symlinkSync("missing", log);
+  expect(holdScope(base, NEW, timing)).toBeNull(); linked();
 });

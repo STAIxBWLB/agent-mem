@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { hookCaptureScope, hookLegacyCaptureScope, hookSpoolReplayInternals as spool, type HookSpoolOwnedFile } from "./hook-spool.ts";
-import { aliasedKeys, resolveAlias } from "./memory/aliases.ts";
+import { aliasedKeys, AliasLogError, aliasWatch, resolveAlias } from "./memory/aliases.ts";
 import { buildCaptureBriefCache } from "./brief-capture.ts";
 import { CaptureTempBlockedError, captureBriefNeedsRefresh, captureBriefRefreshRequired } from "./brief-cache.ts";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
@@ -235,6 +235,7 @@ async function survey(home: string, dirs: HookSpoolReplayPlan["source"], digest:
     for (const { entry, stat } of listPublications(dir.dir)) {
       try { out.push(await inspect(home, dir.dir, tier, entry, stat, digest)); }
       catch (error) {
+        if (error instanceof AliasLogError) throw error; // Its code can be the one of a vanished file.
         const failure = resourceFailure(error);
         if (failure) throw failure;
         /* vanished or replaced between list and open: it is simply not in this plan */
@@ -302,9 +303,11 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
     // Every checkout's limits are read before the first claim: `amem spool replay` refuses an invalid repository file with no effect (#1129 R3).
     for (const cwd of new Set(planned.filter(record => byName.has(record.name)).map(record => record.cwd))) readCaptureSettings(home, repoConfigRoot(realPath(cwd)));
     let preparedThrough = 0;
+    const steady = aliasWatch(home);
     let store: CaptureStore | undefined, storeFor: string | undefined, held: HookSpoolOwnedFile | undefined;
     try {
       for (const record of planned) {
+        steady();
         const item = byName.get(record.name);
         if (!item) { receipt.absent++; receipt.outcomes.push({ name: record.name, outcome: "absent", reason: "completed by an earlier run of this plan, or removed or drained by someone else; nothing was appended for it" }); continue; }
         const retain = (reason: string) => { receipt.retained++; receipt.outcomes.push({ name: record.name, outcome: "retained", reason }); };

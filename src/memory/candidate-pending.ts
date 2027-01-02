@@ -128,7 +128,8 @@ function holdProjects(base: string, key: string): string[] | null {
   try {
     const stat = lstatSync(file, { throwIfNoEntry: false });
     if (!stat) return [key];
-    if (!stat.isFile()) return null;
+    if (stat.isSymbolicLink()) return null;
+    if (!stat.isFile()) throw Object.assign(new Error("not a regular file"), { code: "EISDIR" });
     text = readFileSync(file, "utf8");
   } catch (error) { throw aliasLogFailure(base, error); }
   const aliases = foldAliases(parseAliases(text)), canonical = aliases.get(key) ?? key;

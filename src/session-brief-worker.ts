@@ -88,6 +88,8 @@ export async function runWorker() {
       return true;
     };
 
+    /** One watch for the whole hook: after a failed read of the alias log no later pass stores anything. */
+    let steady = () => {};
     // Read the native receipt while scan setup runs. Publication callbacks await it only when replay can proceed.
     const drainLine = scan ? next() : Promise.resolve(line);
     const ready = (async () => {
@@ -97,6 +99,7 @@ export async function runWorker() {
       if (options.ownedGroup !== true || options.deadlineAt !== end || !(HOOK_EVENTS as readonly string[]).includes(options.event) || options.event === "SessionStart") return undefined;
       const expectedScope = hookCaptureScope(options.cwd, options.base!);
       let project: string | undefined;
+      steady = aliasWatch(options.base!);
       try { project = resolveAlias(options.base!, acceptHookProjectReceipt(options.identity, { cwd: options.cwd, base: options.base!, scope: expectedScope, timeRemaining: () => end - now() })); } catch (error) {
         if (error instanceof Error && error.cause === hookMetadataDeadline) cutoff = true;
         else failed = true;
@@ -113,6 +116,7 @@ export async function runWorker() {
       const { CaptureStore } = await captureModule;
       const { options } = context, base = options.base!, remaining = () => Math.min(end, until) - now();
       if (short(remaining())) return false;
+      try { steady(); } catch { failed = true; return false; }
       const binding = JSON.stringify([base, cwd, project]);
       if (store && storeBinding !== binding) {
         store.close(); store = undefined; preparedThrough = 0;
@@ -125,7 +129,6 @@ export async function runWorker() {
       // #385 route A: attribute this session's non-project rows. ponytail: a non-project cwd's own hook still drains its own rows
       // under that directory's fallback key (memory@..., tmp@...), which files them in a junk project; known limit, upgrade: defer them to route A.
       let committed = false;
-      const steady = aliasWatch(base);
       const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session,
         onDrainDeadline: () => { cutoff = true; } }, (input, _receipt, appendOptions) => {
         steady();
