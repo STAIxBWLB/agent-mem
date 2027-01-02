@@ -35,6 +35,7 @@ const message = (promise: Promise<string>) => promise.then(() => "ok", error => 
 const floor = (memory: string, minReader: string, surface: "curated" | "home") =>
   writeFileSync(join(memory, "formats.json"), JSON.stringify([{ surface, minReader, since: "2026-11-11" }]) + "\n");
 const open = (r: ReturnType<typeof rig>) => new MemoryStore({ memoryDir: r.memory, deferPromotions: true });
+const listed = (r: ReturnType<typeof rig>) => { const store = open(r); try { return store.list({ project: r.project }); } finally { store.close(); } };
 const preference = (project: string, text: string, over: Partial<NoteInput> = {}): NoteInput =>
   ({ op: "note", project, scope: "project", tier: "long", kind: "preference", peer: "person", source: "person", text, about: [], ...over });
 /** Every authored byte on the home, so a refusal can be shown to have written nothing (and to have created no segment directory). */
@@ -86,7 +87,7 @@ test("amem_remember queues a preference candidate without a floor, and its accep
   let id: string;
   try { id = ((await mcp.tools.amem_remember!({ kind: "preference", text: "prefer terse answers" })) as { id: string }).id; } finally { mcp.close(); }
   // Queueing wrote no curated row: the note exists only after the person accepts it.
-  expect(open(r).list({ project: r.project })).toEqual([]);
+  expect(listed(r)).toEqual([]);
   const candidates = new CandidateStore({ memoryDir: r.memory });
   try {
     expect(candidates.get(id, r.project)).toMatchObject({ status: "pending", input: { kind: "memory", noteKind: "preference" } });
@@ -94,7 +95,7 @@ test("amem_remember queues a preference candidate without a floor, and its accep
     expect(accept).toThrow(PREFERENCE_MIN_READER);
     // The refusal lands before the sidecar marks the candidate accepting, so it stays replayable rather than stranded.
     expect(candidates.get(id, r.project)!.status).toBe("pending");
-    expect(open(r).list({ project: r.project })).toEqual([]);
+    expect(listed(r)).toEqual([]);
   } finally { candidates.close(); }
 });
 
