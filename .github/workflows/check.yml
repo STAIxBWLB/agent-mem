@@ -66,13 +66,18 @@ jobs:
   test:
     needs: decision
     if: needs.decision.outputs.run_full != 'false'
+    # #1301 Runner variation matters even on the same commit. With the old weights, shard 2/4 took
+    # 1038 s and 1664 s in runs 53232428371 and 53234862647.
+    # Refreshed weights in run 53235895746 gave 1005, 1310, 1295 and 1304 s (4914 s total).
+    # The slowest exceeded 1000 s. Allowing for variation, 4914 / N x 1.4 gives 1376 s for five
+    # shards and 1147 s for six. Only the six-shard estimate is under the 1350 s target.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        shard: [1, 2, 3, 4]
-        total: [4]
+        shard: [1, 2, 3, 4, 5, 6]
+        total: [6]
     runs-on: ${{ matrix.os }}
     steps: &test-steps
       - uses: actions/checkout@v7
@@ -87,9 +92,9 @@ jobs:
           key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
           restore-keys: ${{ runner.os }}-bun-
       - run: bun install --frozen-lockfile
-      # Whole-file milliseconds from a dgx02 Linux full-suite run, balancing the Ubuntu and macOS shard totals declared below (4 and 8 since #950, #402).
+      # Whole-file times in milliseconds from a full Linux run balance 6 Ubuntu and 8 macOS shards.
       # ponytail: one weight set serves both layouts and new files use Bun's median; split per OS if a shard drifts past 1.5x the mean.
-      # Refresh on dgx02: bun test --timings=test/ci-timings.json --update-timings
+      # Refresh on remote Linux with bun test --timeout 20000 --timings=test/ci-timings.json --update-timings --max-concurrency=2
       - run: bun test --timeout 20000 --shard=${{ matrix.shard }}/${{ matrix.total }} --timings=test/ci-timings.json
   test-macos:
     needs: decision
