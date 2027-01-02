@@ -546,12 +546,15 @@ export class MemoryStore {
   vaultLinks(project: string): VaultLink[] {
     this.ensureFresh();
     if (!project.trim() || !projectScopeMatches(this, this.profile, project)) throw new Error("vault project does not match the bound store");
-    return [...this.scopeKeys(project).flatMap(key => this.generationIndex?.vaultLinks(key) ?? []), ...(this.userOverlay?.vaultLinks(project) ?? []), ...this.aliasStores.flatMap(store => store.vaultLinks(store.profile.shardKey!))];
+    // The overlay has no reconcile of its own, and a link names the key its entry was written under (#1307).
+    return [...this.scopeKeys(project).flatMap(key => [...(this.generationIndex?.vaultLinks(key) ?? []), ...(this.userOverlay?.vaultLinks(key) ?? [])]), ...this.aliasStores.flatMap(store => store.vaultLinks(store.profile.shardKey!))];
   }
   /** Exact id/hash recheck under the existing mutation fence; never follows promoted/superseded aliases. */
   recordVaultLink(id: string, path: string, project: string, rowHash: string): string {
     if (this.bootstrapOnly || !this.generationIndex) throw new Error("vault links require an active generation handle");
-    if (this.userOverlay?.vaultEntries(project).some(entry => entry.view.id === id)) return this.userOverlay.recordVaultLink(id, path, project, rowHash);
+    // A link is read by joining its entry, so a shared entry's link belongs in the overlay whichever covered key wrote the entry (#1307).
+    const sharedKey = this.userOverlay && this.scopeKeys(project).find(key => this.userOverlay!.vaultEntries(key).some(entry => entry.view.id === id));
+    if (sharedKey !== undefined) return this.userOverlay!.recordVaultLink(id, path, sharedKey, rowHash);
     const aliased = this.aliasStores.find(store => store.vaultEntries(store.profile.shardKey!).some(entry => entry.view.id === id));
     if (aliased) return aliased.recordVaultLink(id, path, aliased.profile.shardKey!, rowHash);
     return this.withMutation(() => {

@@ -43,8 +43,9 @@ if (import.meta.main) {
   if (command === "log") out({ ok: true, lines: state.log.filter(line => line.includes(args[3]!)), dataLines: state.log.length, warnings: config.warnings ?? [], issues: [] });
   if (command === "promote-from-amem" && config.live) {
     const id = args[2]!.slice(4), project = flag("--project")!, link = flag("--link-to"), title = config.titles?.[id] ?? `Note ${id.slice(0, 8)}`;
-    const { openShardStore } = await import("../../src/memory/store.ts"), { recordVaultLink } = await import("../../src/memory/vault.ts"), { createStandalonePolicy } = await import("../../src/memory/policy.ts");
-    const open = () => openShardStore({ memoryDir: process.env.AMEM_HOME!, project, screen: () => "promote" });
+    const { openShardStore } = await import("../../src/memory/store.ts"), { aliasedKeys } = await import("../../src/memory/shard.ts"), { recordVaultLink } = await import("../../src/memory/vault.ts"), { createStandalonePolicy } = await import("../../src/memory/policy.ts");
+    // A project and its aliased older keys are one merged store, as in vmem.
+    const aliases = aliasedKeys(process.env.AMEM_HOME!, project), open = () => openShardStore({ memoryDir: process.env.AMEM_HOME!, project, screen: () => "promote", reconcile: { canonical: project, aliases } });
     const reader = open(), linked = reader.vaultLinks(project).find(row => row.target === id)?.path ?? null; reader.close();
     const own = Object.keys(state.notes).find(path => state.notes[path]!.includes(`"promoted_from": "mem:${id}"`)), target = link === undefined ? own : `notes/${link}.md`;
     if (link !== undefined && state.notes[target!] === undefined) { console.error("vmem: note: unknown target"); process.exit(1); }
