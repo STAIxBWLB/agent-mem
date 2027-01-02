@@ -7,9 +7,9 @@
 import { createHash } from "node:crypto";
 // SQLITE_OPEN_URI explicitly: Bun's `{ readonly: true }` omits it, and a Linux SQLite built without SQLITE_USE_URI reads the URI as a file name.
 import { constants as sqlite, Database } from "bun:sqlite";
-import { closeSync, lstatSync, openSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { aliasedKeys, aliasLogPath, effectiveAliases } from "./aliases.ts";
+import { effectiveAliases } from "./aliases.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { countProjectCuratedNotes, CURATED_COUNT_FRESHNESS_BYTES } from "./read-curated-entries.ts";
 import { lifecyclePath, lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
@@ -120,23 +120,19 @@ const compareCommand = (a: string, b: string) => `amem alias compare ${shellWord
 const PROJECT_EXPORT_MAX_FILES_TEXT = "4,096";
 const has = (count: CompareCount) => typeof count === "number" && count > 0;
 
-/** A log the decision depends on: absent is fine (no ops), present but unreadable is not. */
-function logReadable(file: string): boolean {
-  try { if (!lstatSync(file, { throwIfNoEntry: false })) return true; closeSync(openSync(file, "r")); return true; } catch { return false; }
-}
-
 export function compareProjectKeys(home: string, oldInput: string, newInput: string, opts: { curatedFreshnessBytes?: number } = {}): ProjectKeyComparison {
   const oldKey = oldInput.trim(), newKey = newInput.trim(), add = aliasCommandFor(oldKey, newKey), retry = compareCommand(oldKey, newKey);
   // Evidence that could not be read is named and blocks advice; it is never read as "none".
   const unreadable: string[] = [];
-  if (!logReadable(aliasLogPath(home))) unreadable.push("alias log");
+  let aliases = new Map<string, string>();
+  try { aliases = effectiveAliases(home); } catch { unreadable.push("alias log"); }
   let own = new Map<string, LifecycleState>(), state: (key: string) => LifecycleState = () => "active";
   try { own = lifecycleStates(home); state = lifecycleResolver(home); } catch { unreadable.push("lifecycle log"); }
-  const aliases = effectiveAliases(home), placement = placementReader(home);
+  const placement = placementReader(home);
   const side = (key: string, label: string): ProjectKeySide => {
     let folder = false;
     try { folder = lstatSync(shardDir(home, key), { throwIfNoEntry: false })?.isDirectory() === true; } catch { unreadable.push(`${label} folder`); }
-    const result: ProjectKeySide = { key, canonical: aliases.get(key) ?? key, aliasesIn: aliasedKeys(home, key), folder, ownState: own.get(key) ?? "active", state: state(key),
+    const result: ProjectKeySide = { key, canonical: aliases.get(key) ?? key, aliasesIn: [...aliases].filter(([, target]) => target === key).map(([alias]) => alias).sort(), folder, ownState: own.get(key) ?? "active", state: state(key),
       placement: placement(key), curated: curatedOf(home, key, opts.curatedFreshnessBytes), capture: captureOf(home, key) };
     if (result.placement === "unavailable") unreadable.push(`${label} placement`);
     if (result.curated === "unavailable") unreadable.push(`${label} curated index`);

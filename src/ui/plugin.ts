@@ -40,7 +40,7 @@ import type { StandalonePolicy } from "../memory/policy.ts";
 import { applyPrune, planPrune } from "../memory/prune.ts";
 import { PRUNE_CUTOFF_ERROR, validPruneCutoff } from "../memory/prune-input.ts";
 import { pruneText } from "../memory/prune-text.ts";
-import { aliasedKeys, PlacementRealmRefusal, placementRealmGap, placementRealmView, readShardedSelection, resolveAlias, type PlacementRealmGap, type PlacementRealmView } from "../memory/shard.ts";
+import { aliasedKeys, AliasLogError, PlacementRealmRefusal, placementRealmGap, placementRealmView, readShardedSelection, resolveAlias, type PlacementRealmGap, type PlacementRealmView } from "../memory/shard.ts";
 import { machineId, MemoryStore, openShardStore, type StoreOptions, type View } from "../memory/store.ts";
 
 // The contract types this module uses, copied from agent-console src/contract.ts (api 1, additive only): src/ takes no
@@ -637,7 +637,7 @@ export const plugin = {
         }
         ctx.log(`amem: ${input.panel} for ${project ?? "project"} failed: ${errorText(e)}`);
         // #525: a realm outside the activated inventory names its class and remedy; everything else keeps the generic sentence.
-        return framed({ project: project ?? null, error: e instanceof PlacementRealmRefusal ? e.message : e instanceof MemorySettingsError ? e.clientText : "Memory is unavailable for this project right now; details are in the terminal." });
+        return framed({ project: project ?? null, error: e instanceof PlacementRealmRefusal || e instanceof AliasLogError ? e.message : e instanceof MemorySettingsError ? e.clientText : "Memory is unavailable for this project right now; details are in the terminal." });
       } finally {
         if (retryCache && input.panel === "recap" && diagnostic.reason) try { ctx.log(`amem: recap cache miss: ${diagnostic.reason}`); } catch { /* diagnostics never fail a snapshot */ }
       }

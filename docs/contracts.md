@@ -454,7 +454,7 @@ The actual stdio resource script seeds 5,001 curated and 5,001 capture rows, plu
 
 ### Reviewed alias and curated rows (#27)
 
-`aliases.jsonl` holds two op kinds: `alias` (`alias`, `key`) and `unalias` (`alias`). The latest op per alias key wins and nothing is rewritten, so an older reader that only knows `alias` ignores the removal line and shows its older view. `amem alias remove` refuses a key that is not aliased now.
+`aliases.jsonl` holds two op kinds: `alias` (`alias`, `key`) and `unalias` (`alias`). The latest op per alias key wins and nothing is rewritten, so an older reader that only knows `alias` ignores the removal line and shows its older view. A missing log means no aliases and a malformed line is skipped. A log that is there but cannot be read is refused, because an aliased key would otherwise pass for a current one (#1314). `amem alias remove` refuses a key that is not aliased now.
 
 For an aliased key the CLI and MCP exact-project filter widens to the canonical key plus every key aliased to it, for notes, goals, suggestions, search, timeline, show, vault candidates and links, candidates and counters, and work lists. Rows keep their own project in the log and read as the canonical key. The widening is opt-in through `StoreOptions.reconcile`, `CandidateStore({ reconcile })` and `WorkListStore({ aliases })`: the library default and `amem prune` keep the exact key, so a prune plan never names rows of a key it was not asked about. Under curated shards the aliased key's shard is opened read-and-own beside the canonical one (never created when absent), and a settle, forget, supersede or promote of an aliased row is appended to the shard that holds it. The MCP guard closes the session when the effective alias set changes.
 

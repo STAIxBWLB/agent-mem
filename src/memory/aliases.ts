@@ -38,10 +38,25 @@ export function appendAlias(base: string, input: { alias: string; key: string; a
   return op;
 }
 
-/** Every alias and unalias op in order (the full history); a malformed or unknown line is skipped, never fatal. */
+/** The alias log is there but cannot be read (#1314). The text holds no path, key or row, so a marked session and an MCP client see it as is. */
+export class AliasLogError extends Error {
+  constructor(code: string | undefined) {
+    // refusal-by-design: world-action make the alias log readable before any project key is resolved.
+    super(`aliases.jsonl in the memory home cannot be read (${code ?? "unknown error"}), so renamed projects are unknown. Check that it is a regular file that you can read, then retry.`);
+    this.name = "AliasLogError";
+  }
+}
+/**
+ * Every alias and unalias op in order (the full history); a malformed or unknown line is skipped, never fatal. Only a missing log means no aliases: one that is there
+ * but cannot be read is refused (#1314), because an aliased key would otherwise pass for a current one.
+ */
 export function listAliases(base: string): AliasLogOp[] {
   let text = "";
-  try { text = readFileSync(aliasLogPath(base), "utf8"); } catch { return []; }
+  try { text = readFileSync(aliasLogPath(base), "utf8"); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return [];
+    throw new AliasLogError(code);
+  }
   return parseAliases(text);
 }
 

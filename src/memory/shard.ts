@@ -19,7 +19,7 @@ const searchFts = lazyModule(() => require("./search-fts.ts") as typeof import("
  * memoryProjectKey uses the normalized remote or a local path hash. Only a reviewed, one-hop aliases.jsonl
  * operation joins keys. Never merge by display name. */
 
-export { SHARD_SCHEMA, aliasLogPath, appendAlias, appendUnalias, listAliases, effectiveAliases, resolveAlias, aliasedKeys, type AliasOp, type UnaliasOp, type AliasLogOp } from "./aliases.ts";
+export { AliasLogError, SHARD_SCHEMA, aliasLogPath, appendAlias, appendUnalias, listAliases, effectiveAliases, resolveAlias, aliasedKeys, type AliasOp, type UnaliasOp, type AliasLogOp } from "./aliases.ts";
 
 /** The directory name of one project's shard: a hash, since keys are URLs and path-hash forms. */
 export function shardKeyHash(key: string): string {

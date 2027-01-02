@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- An `aliases.jsonl` that is there but cannot be read is refused instead of taken for "no renamed projects". Commands, marked sessions, MCP clients and shard stores name the cause, a project read reports itself as incomplete, and `amem alias compare` cannot decide. Hooks still never fail: the event waits in the spool until the log can be read again. Refs #1314.
+
 ## 0.73.1
 
 ### Fixed
