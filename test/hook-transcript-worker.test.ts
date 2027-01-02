@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { hookFixture, recapDeadlineProbe } from "./fakes/hooks-fixture.ts";
+import { drainHookCaptures, hookPendingCount } from "../src/hook-spool.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
 import { rssSourcesKnown, validRssSources } from "../src/hook-resources.ts";
 import { HANDLER_MS } from "../src/hooks.ts";
@@ -267,21 +268,51 @@ test("sibling recovery attributes rows to each transcript's own cwd and excludes
   writeFileSync(sibling, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: otherCwd, content: "sibling project recap" }) + "\n");
   try {
     await f.seed();
-    const result = f.runFunctional("Stop", { session_id: "cwd-scanner-session", transcript_path: current });
-    expect(result.exitCode, result.stderr.toString()).toBe(0);
-    const currentStore = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
-    const siblingStore = new CaptureStore({ memoryDir: f.base, project: otherProject, cwd: otherCwd });
-    try {
-      expect(currentStore.readPage({ project: f.project, limit: 100 }).rows.filter(row => row.excerpt === "current session recap")).toHaveLength(1);
-      expect(currentStore.readPage({ project: f.project, limit: 100 }).rows.some(row => row.excerpt === "sibling project recap")).toBe(false);
-      expect(siblingStore.readPage({ project: otherProject, limit: 100 }).rows.filter(row => row.excerpt === "sibling project recap")).toHaveLength(1);
-      expect(siblingStore.readPage({ project: otherProject, limit: 100 }).rows.some(row => row.excerpt === "current session recap")).toBe(false);
-    } finally { currentStore.close(); siblingStore.close(); }
-    const again = f.runFunctional("Stop", { session_id: "cwd-scanner-session-again", transcript_path: current });
-    expect(again.exitCode, again.stderr.toString()).toBe(0);
-    const replayed = new CaptureStore({ memoryDir: f.base, project: otherProject, cwd: otherCwd });
-    try { expect(replayed.readPage({ project: otherProject, limit: 100 }).rows.filter(row => row.excerpt === "sibling project recap")).toHaveLength(1); }
-    finally { replayed.close(); }
+    let wasStored = false, wasPending = false;
+    for (const [call, session_id] of ["cwd-scanner-session", "cwd-scanner-session-again"].entries()) {
+      const probe = recapDeadlineProbe(f.root, "sibling"), before = readMetrics(f.base).length;
+      const result = f.runFunctional("Stop", { session_id, transcript_path: current }, probe.env);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      const metric = readMetrics(f.base).slice(before).find(row => row.kind === "hook" && row.wallMs !== undefined);
+      expect(metric).toBeDefined();
+      const stopped = probe.stopped(), reason = metric!.transcriptStopReason;
+      const deadline = stopped || reason === "deadline";
+      const currentStore = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+      const siblingStore = new CaptureStore({ memoryDir: f.base, project: otherProject, cwd: otherCwd });
+      try {
+        const own = currentStore.readPage({ project: f.project, limit: 100 }).rows;
+        const siblingRows = () => siblingStore.readPage({ project: otherProject, limit: 100 }).rows;
+        const other = siblingRows();
+        const rows = other.filter(row => row.excerpt === "sibling project recap").length;
+        const pending = hookPendingCount(otherCwd, f.base);
+        const detail = `#1299 Stop ${call + 1}: sibling rows=${rows}, pending=${pending}, probe=${stopped}, stop reason=${reason ?? "none"}`;
+        expect(reason, detail).not.toBe("unavailable");
+        if (call === 0) expect(own.filter(row => row.excerpt === "current session recap"), detail).toHaveLength(1);
+        expect(own.some(row => row.excerpt === "sibling project recap"), detail).toBe(false);
+        expect(other.some(row => row.excerpt === "current session recap"), detail).toBe(false);
+
+        // A deadline can defer discovery, but cannot excuse losing a stored or pending row.
+        if (wasStored) expect(rows, detail).toBe(1);
+        if (deadline && !wasPending) expect(rows + pending, detail).toBeLessThanOrEqual(1);
+        else expect(rows + pending, detail).toBe(1);
+        if (deadline || pending) console.warn(detail);
+        wasStored = rows === 1;
+        wasPending = pending === 1;
+
+        if (call === 1 && pending) {
+          // The pending scope includes the hook's HOME. Drain that scope without a hook deadline.
+          const home = process.env.HOME;
+          try {
+            process.env.HOME = f.env.HOME;
+            const drained = await drainHookCaptures({ cwd: otherCwd, base: f.base, project: otherProject },
+              (input, _receipt, options) => siblingStore.append(input, options));
+            expect(drained.captured, detail).toHaveLength(1);
+          } finally { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; }
+          expect(hookPendingCount(otherCwd, f.base), detail).toBe(0);
+          expect(siblingRows().filter(row => row.excerpt === "sibling project recap"), detail).toHaveLength(1);
+        }
+      } finally { currentStore.close(); siblingStore.close(); }
+    }
   } finally { reportHookMetrics(f, "sibling-cwd-attribution"); f.close(); }
 });
 
