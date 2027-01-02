@@ -290,8 +290,10 @@ export function importClaudeMem(store: MemoryStore, opts: { project: string; cha
         about: opts.nodes?.(`${title}\n${text}`) ?? [], source: "claude-mem" }, at);
       if (added) result.added++;
     };
+    const steady = aliasWatch(store.profile.home);
     for (const row of rows) {
       handle(row);
+      steady(); // Publication survives a failed read of the alias log. The next run finds the note of this row stored.
       cursor = row.id; // only fully handled rows, including every skip
     }
   } finally {

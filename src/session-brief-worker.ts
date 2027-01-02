@@ -142,9 +142,9 @@ export async function runWorker() {
       if (drained.blocked) failed = true;
       if (failed && !scan) drain({ stopReason: "failed" });
       try {
-        steady(); // The last append keeps its row, but no brief is made from it while the project is uncertain.
         if (store && captureBriefNeedsRefresh(store, preparedThrough, committed && remaining() >= 8)) {
           const { buildCaptureBriefCache } = await import("./brief-capture.ts");
+          steady(); // The last append keeps its row, but no brief is made from it while the project is uncertain.
           if (captureBriefRefreshRequired(store, preparedThrough) || remaining() >= 8) {
             buildCaptureBriefCache(store, { base, project, cwd, builtThrough: store.briefCommitId, policy: options.policy });
             preparedThrough = store.briefCommitId;

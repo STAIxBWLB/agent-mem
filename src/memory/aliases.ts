@@ -66,6 +66,13 @@ export function aliasWatch(base: string): () => void {
   watches.add(new WeakRef(watch));
   return () => { if (watch.error) throw watch.error; };
 }
+/** Runs `work`, then throws if a read of the home's log failed in it, also one that `work` survived. Its watch ends here, so a long run of calls leaves none to scan. */
+export function withAliasWatch(base: string, work: () => void): void {
+  const watch: AliasWatch = { base: canonicalPath(base) }, ref = new WeakRef(watch);
+  watches.add(ref);
+  try { work(); } finally { watches.delete(ref); }
+  if (watch.error) throw watch.error;
+}
 /**
  * Every alias and unalias op in order (the full history); a malformed or unknown line is skipped, never fatal. Only a missing log means no aliases: one that is there
  * but cannot be read is refused (#1314), because an aliased key would otherwise pass for a current one.
