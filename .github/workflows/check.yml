@@ -94,7 +94,7 @@ jobs:
       - run: bun install --frozen-lockfile
       # Whole-file times in milliseconds from a full Linux run balance 6 Ubuntu and 8 macOS shards.
       # ponytail: one weight set serves both layouts and new files use Bun's median; split per OS if a shard drifts past 1.5x the mean.
-      # Refresh on dgx02: bun test --timings=test/ci-timings.json --update-timings
+      # Refresh on remote Linux with bun test --timeout 20000 --timings=test/ci-timings.json --update-timings --max-concurrency=2
       - run: bun test --timeout 20000 --shard=${{ matrix.shard }}/${{ matrix.total }} --timings=test/ci-timings.json
   test-macos:
     needs: decision
