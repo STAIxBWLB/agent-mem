@@ -630,3 +630,30 @@ test("#1144 an interleaved Kimi capture prevents rewind at the row limit", async
   expect(second).toMatchObject({ read: 1, imported: 0, skipped: 1, remaining: false, errors: 0 });
   expect(f.rows().map(row => [row.event, row.excerpt])).toEqual([["message", "interleaved capture"]]);
 });
+
+// Every read of the alias log fails in turn, once or from then on, over two sessions with Records (and titles for Kimi).
+for (const kind of ["codex", "kimi"] as const) for (const lasting of [false, true]) test(`#1314 ${kind}: nothing is stored after the alias log could not be read ${lasting ? "any more" : "once"}`, async () => {
+  const read = fs.readFileSync, append = CaptureStore.prototype.append, wrong: string[] = []; let failures = 0, clean = false;
+  for (let reads = 0; !clean && reads < 60; reads++) {
+    let run: () => Promise<any>;
+    if (kind === "codex") { const d = discovered(2); d.source(0); d.source(1); run = () => d.ingest(); }
+    else {
+      const f = fixture("kimi"), files = ["one", "two"].map(name => {
+        const session = join(f.root, name), dir = join(session, "agents", "main"); mkdirSync(dir, { recursive: true });
+        writeFileSync(join(session, "state.json"), JSON.stringify({ id: name, cwd: f.cwd, title: `Title ${name}`, titleKind: "custom", createdAt: Date.parse(at) }));
+        writeFileSync(join(dir, "wire.jsonl"), line(f.header) + f.message(valid.replace("stale cache", name)).map(line).join("")); return join(dir, "wire.jsonl");
+      });
+      run = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, files });
+    }
+    let left = reads, failed = false, late = 0;
+    const spies = [spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
+      if (String(path).endsWith("aliases.jsonl") && (lasting ? left-- <= 0 : left-- === 0)) { failed = true; throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" }); }
+      return read(path, ...rest);
+    }) as never), spyOn(CaptureStore.prototype, "append").mockImplementation(function (this: CaptureStore, ...args: never[]) { if (failed) late++; return (append as (...args: never[]) => never).apply(this, args); } as never)];
+    let result; try { result = await run(); } finally { for (const spy of spies) spy.mockRestore(); }
+    if (!failed) { clean = true; expect(result.errors).toBe(0); break; }
+    failures++;
+    if (late || result.reason !== "aliases_unreadable" || result.files === 1 && !result.remaining) wrong.push(JSON.stringify({ reads, late, reason: result.reason, files: result.files, errors: result.errors, remaining: result.remaining }));
+  }
+  expect([clean, failures > 5, wrong]).toEqual([true, true, []]);
+}, 60_000);

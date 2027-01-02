@@ -9,7 +9,8 @@ export const KIMI_DISCOVERY_HINTS = {
 export type KimiDiscoveryLimit = keyof typeof KIMI_DISCOVERY_HINTS;
 
 /** Keep the original cutoff, formatted as an ISO timestamp. */
-export function kimiRetry(since?: string): string {
+export function ingestRetry(kind: string, since?: string): string {
   return since && Number.isFinite(Date.parse(since))
-    ? `amem ingest kimi --since ${new Date(since).toISOString()}` : "amem ingest kimi";
+    ? `amem ingest ${kind} --since ${new Date(since).toISOString()}` : `amem ingest ${kind}`;
 }
+export const kimiRetry = (since?: string): string => ingestRetry("kimi", since);

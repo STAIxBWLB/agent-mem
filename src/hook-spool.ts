@@ -15,6 +15,7 @@ import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { looksSecret } from "./memory/screen.ts";
 import { appendMetrics, type CaptureDropReason } from "./memory/metrics.ts";
 import { projectState } from "./memory/lifecycle.ts";
+import { AliasLogError } from "./memory/aliases.ts";
 import { HOOK_EVENTS, HOOK_INPUT_BYTES } from "./hook-contract.ts";
 import { isOwnAmemReadCall } from "./amem-read-tools.ts";
 const limits = lazyModule((): typeof import("./hook-limits.ts") => require("./hook-limits.ts"));
@@ -907,7 +908,8 @@ export function hookCapturePending(base: string, name: string): boolean {
 }
 
 /** `session` (a captureSessionKey) lets a repository cwd's hook attribute that session's non-project rows to its project (#385 route A). */
-export async function drainHookCaptures(options: Options & { project: string; expectedScope?: string; current?: string; timeRemaining?: () => number; replayBudget?: HookReplayBudget; session?: string; onDrainDeadline?: () => void },
+/** A hook keeps what it cannot store for a later retry. With `stopAtAliasLog` an alias log that cannot be read ends the drain with that error (#1314). */
+export async function drainHookCaptures(options: Options & { project: string; stopAtAliasLog?: boolean; expectedScope?: string; current?: string; timeRemaining?: () => number; replayBudget?: HookReplayBudget; session?: string; onDrainDeadline?: () => void },
   append: (input: CaptureInput, receipt: string, options: ReturnType<typeof hookAppendOptions>) => CaptureAppend): Promise<{ captured: string[]; blocked: number }> {
   const budget = options.replayBudget ?? hookReplayBudget();
   if (!Number.isSafeInteger(budget.files) || budget.files < 0 || budget.files > HOOK_REPLAY_MAX_FILES
@@ -1011,7 +1013,7 @@ export async function drainHookCaptures(options: Options & { project: string; ex
       }
       if (owns(claim)) { rmSync(claim.file); captured.push(name); }
       else blocked++;
-    } catch { blocked++; } // Transient failure keeps the unique claim for a later idempotent retry.
+    } catch (error) { if (options.stopAtAliasLog && error instanceof AliasLogError) throw error; blocked++; } // Transient failure keeps the unique claim for a later idempotent retry.
     finally { if (file) closeSync(file.fd); }
   }
   return { captured, blocked };

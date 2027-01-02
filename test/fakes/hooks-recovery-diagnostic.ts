@@ -34,9 +34,9 @@ Bun.plugin({name:'numeric-recovery-diagnostic',setup(b){b.onLoad({filter:/(hooks
  add('    if (options.timeRemaining && options.timeRemaining() < 8','globalThis.__recoveryNote(21,options.timeRemaining?.()??-1,captured.length,blocked);');
  add('        append(input, opts.receipt, opts);','globalThis.__recoveryNote(22,options.timeRemaining?.()??-1);');
  add('      if (owns(claim)) { rmSync(claim.file); captured.push(name); }','globalThis.__recoveryNote(23,options.timeRemaining?.()??-1);');
- const caught='    } catch { blocked++; } // Transient failure';
+ const caught='    } catch (error) { if (options.stopAtAliasLog && error instanceof AliasLogError) throw error; blocked++; } // Transient failure';
  if(contents.split(caught).length!==2)throw new Error('recovery catch anchor changed');
- contents=contents.replace(caught,'    } catch(error) { globalThis.__recoveryNote(24, /lock|busy/i.test(error?.message??"")?1:2); blocked++; } // Transient failure');
+ contents=contents.replace(caught,'    } catch(error) { globalThis.__recoveryNote(24, /lock|busy/i.test(error?.message??"")?1:2); if (options.stopAtAliasLog && error instanceof AliasLogError) throw error; blocked++; } // Transient failure');
  add('  const queued = inventory.filter(row => !retired.has(row.name));','globalThis.__recoveryNote(25,inventory.length,retired.size);');
  add('  let fd: number | undefined, created: OwnedFile | undefined;','globalThis.__recoveryNote(27,Number(deferred),Number(backlog));');
  }

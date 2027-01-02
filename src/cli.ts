@@ -30,7 +30,7 @@ import { deterministicRowScreen } from "./memory/sync-screen.ts";
 import { VaultPromoteRefusal } from "./memory/vmem-client.ts";
 import { vaultCandidates, vaultCandidatesText, vaultCandidatesAllText } from "./memory/vault.ts";
 import type { IngestKind, IngestReceipt } from "./ingest.ts";
-import { KIMI_DISCOVERY_HINTS, kimiRetry } from "./memory/kimi-ingest.ts";
+import { ingestRetry, KIMI_DISCOVERY_HINTS } from "./memory/kimi-ingest.ts";
 import { importClaudeMemCapture, importClaudeMemWorkState } from "./memory/import.ts";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { types } from "node:util";
@@ -734,7 +734,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       }
       const result = await ingestHost(kind, { cwd: context.cwd ?? process.cwd(), base: memoryHome(context.env ?? process.env), env: context.env ?? process.env,
         ...(transcript ? { transcript } : {}), ...(typeof parsed.options["--since"] === "string" ? { since: parsed.options["--since"] as string } : {}) });
-      return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind, result as IngestReceipt, outputStyle(context, parsed.options), reportWidth(context));
+      return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind, result as IngestReceipt, outputStyle(context, parsed.options), reportWidth(context),
+        typeof parsed.options["--since"] === "string" ? parsed.options["--since"] : undefined);
     }
     const { ingestTranscript } = await import("./ingest.ts");
     const thread = kind === "codex" ? await codexThread(context) : undefined;
@@ -2863,7 +2864,7 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     if (action) report.bullet(state === "attention" ? "warn" : "absent", action);
     if (limit) report.bullet("warn", limit + (result.remaining ? " Run the same ingest command again to finish reachable work." : " Repeating this command cannot extend discovery."));
   }
-  if (result.remaining || reason === "cursor_busy" || reason === "scope_changed") report.next(kind === "kimi" ? kimiRetry(since) : `amem ingest ${kind}`);
+  if (result.remaining || reason === "cursor_busy" || reason === "scope_changed") report.next(ingestRetry(kind, since));
   report.line(""); report.line(`Summary: ${result.imported} imported, ${result.skipped} skipped, ${result.errors} errors`);
   return report.render(s.color).join("\n");
 }

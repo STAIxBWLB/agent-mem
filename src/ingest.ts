@@ -621,6 +621,8 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     || options.files !== undefined && (!Array.isArray(options.files) || options.files.length > MAX_FILES || options.files.some(file => typeof file !== "string" || !isAbsolute(file) || file.includes("\0")))
     || options.since !== undefined && !Number.isFinite(Date.parse(options.since))) { fail("source_bound"); return result; }
   const since = options.since === undefined ? undefined : new Date(options.since).toISOString();
+  /** Whether the sources are still being read, so a failure between two of them leaves some. */
+  let unopened = false;
   let capture: CaptureStore | undefined, rotation: ReturnType<typeof lease> = undefined;
   try {
     const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), aliases = effectiveAliases(base);
@@ -672,8 +674,9 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       try { if (marker && readFileSync(marker, "utf8") === digest) return; } catch { /* not handled yet */ }
       const handled = () => { const target = join(store().dir, "ingest", `${hash(`kimi-title\n${canonical}`)}.title`); writeFileSync(target + ".tmp", digest, { mode: 0o600 }); renameSync(target + ".tmp", target); };
       const input: CaptureInput = { project, agent: "kimi", event: "Title", excerpt: title, at, session };
-      if (looksSecret(stripPrivateSpans(title)) || !await policy.screen(input)) { result.skipped++; if (capture) handled(); return; }
+      const allowed = !looksSecret(stripPrivateSpans(title)) && await policy.screen(input);
       guard();
+      if (!allowed) { result.skipped++; if (capture) handled(); return; }
       const appended = store().append(input, { receipt: digest });
       if ("spooled" in appended) result.spooled++; else if (appended.already) result.skipped++; else result.imported++;
       if (!("spooled" in appended)) handled();
@@ -780,6 +783,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     };
     let attempted = 0, unfinished = tour.scope === "own";
     let hasUnreadInput = false;
+    unopened = true;
     for (const { file, id: sourceId } of ordered) {
       if (budget <= 0 || records >= maxRecords) break;
       if (attempted && current) prepareBrief(attempted === 1);
@@ -883,7 +887,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
               if (!stagedReceipts.has(pending.receipt)) stagedReceipts.set(pending.receipt, { fresh: !pending.duplicate, checked: false, current });
               if (!pending.duplicate) freshThisCall.add(pending.receipt);
             }
-            if (stagedReceipts.size) await drainHookCaptures({ cwd, base, project, policy: options.policy }, (input, receipt, appendOptions) => {
+            if (stagedReceipts.size) await drainHookCaptures({ cwd, base, project, policy: options.policy, stopAtAliasLog: true }, (input, receipt, appendOptions) => {
               const staged = stagedReceipts.get(receipt);
               staged?.current();
               const appended = store().append(input, appendOptions);
@@ -1046,6 +1050,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         }
       }
     }
+    unopened = false;
     // Nothing more is stored for a project that is no longer certain.
     if (result.reason === "aliases_unreadable") return result;
     const completeTour = tour.offset >= candidates.length;
@@ -1057,7 +1062,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
     // Also recover a cache made unavailable by an earlier interrupted ingest, even at EOF.
     prepareBrief(!preparedThrough, true);
-  } catch (error) { aliasFailure(error); fail("scope_changed"); }
+  } catch (error) { fail("scope_changed", aliasFailure(error) && unopened); }
   finally { try { rotation?.close(); } finally { capture?.close(); } }
   return result;
 }

@@ -235,6 +235,19 @@ test("a stdio MCP session starts without the log, names the cause at each call a
     const error = await write().then(() => undefined, (failure: unknown) => failure);
     expect(options!.failureText!(error)).toMatch(/cannot be read \(EISDIR\).*check the current state before you repeat the call/);
   });
+  // So is one where only a single read on its way fails, whichever it is.
+  let failures = 0;
+  for (let reads = 0; reads < 60; reads++) {
+    let left = reads, failed = false; const plain = fs.readFileSync;
+    const once = spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
+      if (String(path).endsWith("aliases.jsonl") && left-- === 0) { failed = true; throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" }); }
+      return plain(path, ...rest);
+    }) as never);
+    let error: unknown; try { await write(); } catch (failure) { error = failure; } finally { once.mockRestore(); }
+    if (!failed) break;
+    failures++; expect([reads, options!.failureText!(error)]).toEqual([reads, expect.stringMatching(/cannot be read \(EIO\).*check the current state/)]);
+  }
+  expect(failures).toBeGreaterThan(3); expect(failures).toBeLessThan(60);
   await options!.close?.();
 });
 
