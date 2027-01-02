@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -573,17 +573,19 @@ test("#1121 a slow config read does not spend the transcript scan's budget, and 
   const f = await fallbackFixture(), id = "current-session", path = join(f.root, id + ".jsonl");
   writeFileSync(join(f.base, "capture-config.json"), JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14 }));
   writeFileSync(path, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), content: "current tail recap", sessionId: id, cwd: f.root }) + "\n");
-  let reads = 0;
-  const spy = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
-    if (String(file).endsWith("capture-config.json")) { reads++; Bun.sleepSync(40); }
-    return (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(file, options);
-  }) as typeof fs.readFileSync);
+  // #1296: the scan's own 30 ms limit reads this clock, so only the config read spends time, however slow the runner is.
+  let reads = 0, clock = performance.now();
   try {
+    spyOn(performance, "now").mockImplementation(() => clock);
+    spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (String(file).endsWith("capture-config.json")) { reads++; clock += 40; }
+      return (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(file, options);
+    }) as typeof fs.readFileSync);
     for (const cachePresent of [true, false]) {
       if (!cachePresent) rmSync(briefCacheFile(f.binding, 2));
       reads = 0;
       const result = await sessionStartBrief({ ...f.options, timeRemaining: () => 1000, transcript: { path, sessionId: id, source: "compact" } });
       expect(result.context).toContain("current tail recap"); expect(reads).toBe(1);
     }
-  } finally { spy.mockRestore(); }
+  } finally { mock.restore(); }
 });
