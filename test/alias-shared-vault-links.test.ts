@@ -54,10 +54,10 @@ for (const when of ["before", "after"] as const) for (const shard of ["current",
     const written = rows(f.base);
     expect(written.map(({ shard, project }) => [shard, project])).toEqual([["user", OLD]]);
     withStore(f.base, NEW, store => expect(store.vaultLinks(NEW)).toEqual([expect.objectContaining({ id, target: f.shared, project: OLD, path: "notes/shared.md" })]));
-    if (shard !== "user only") {
-      // Project import opens its store this way; each alias store then reads the user shard as well.
-      const project = shard === "current" ? NEW : OLD, importing = openShardStore({ memoryDir: f.base, project, deferPromotions: true, createAliases: true, reconcile: { canonical: project, aliases: [project === NEW ? OLD : NEW] } });
-      try { expect(importing.vaultLinks(project).map(row => row.id)).toEqual([id]); } finally { importing.close(); }
+    if (shard === "current") {
+      // Project import opens its store this way; the alias store then reads the user shard as well. It would create a missing shard.
+      const importing = openShardStore({ memoryDir: f.base, project: NEW, deferPromotions: true, createAliases: true, reconcile: { canonical: NEW, aliases: [OLD] } });
+      try { expect(importing.vaultLinks(NEW).map(row => row.id)).toEqual([id]); } finally { importing.close(); }
     }
     expect(link(f.base, NEW, f.shared)).toBe(id);
     expect(rows(f.base)).toEqual(written);
@@ -70,5 +70,6 @@ for (const when of ["before", "after"] as const) for (const shard of ["current",
     const ids = (await offered()).map(view => view.id);
     expect(ids).not.toContain(f.shared);
     expect(ids).toContain(f.other);
+    expect(existsSync(shardDir(f.base, NEW))).toBe(shard === "current");
   });
 }
