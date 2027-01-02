@@ -908,7 +908,7 @@ export function hookCapturePending(base: string, name: string): boolean {
 }
 
 /** `session` (a captureSessionKey) lets a repository cwd's hook attribute that session's non-project rows to its project (#385 route A). */
-/** A hook keeps what it cannot store for a later retry. With `stopAtAliasLog` an alias log that cannot be read ends the drain with that error (#1314). */
+/** A hook keeps what it cannot store for a later retry. An alias log that cannot be read ends the drain, with `stopAtAliasLog` by throwing that error (#1314). */
 export async function drainHookCaptures(options: Options & { project: string; stopAtAliasLog?: boolean; expectedScope?: string; current?: string; timeRemaining?: () => number; replayBudget?: HookReplayBudget; session?: string; onDrainDeadline?: () => void },
   append: (input: CaptureInput, receipt: string, options: ReturnType<typeof hookAppendOptions>) => CaptureAppend): Promise<{ captured: string[]; blocked: number }> {
   const budget = options.replayBudget ?? hookReplayBudget();
@@ -1013,7 +1013,7 @@ export async function drainHookCaptures(options: Options & { project: string; st
       }
       if (owns(claim)) { rmSync(claim.file); captured.push(name); }
       else blocked++;
-    } catch (error) { if (options.stopAtAliasLog && error instanceof AliasLogError) throw error; blocked++; } // Transient failure keeps the unique claim for a later idempotent retry.
+    } catch (error) { if (error instanceof AliasLogError) { if (options.stopAtAliasLog) throw error; blocked++; break; } blocked++; } // Transient failure keeps the unique claim for a later idempotent retry.
     finally { if (file) closeSync(file.fd); }
   }
   return { captured, blocked };

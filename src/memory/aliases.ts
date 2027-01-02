@@ -49,6 +49,19 @@ export class AliasLogError extends Error {
     this.name = "AliasLogError";
   }
 }
+/** The failed reads of each home's log in this process. Some callers go on after one, as eviction does, which then keeps every Record. */
+const failed = new Map<string, { count: number; error: AliasLogError }>();
+/** Counts a failed read and gives the error to throw. */
+export function aliasLogFailure(base: string, error: unknown): AliasLogError {
+  const failure = new AliasLogError((error as NodeJS.ErrnoException).code);
+  failed.set(base, { count: (failed.get(base)?.count ?? 0) + 1, error: failure });
+  return failure;
+}
+/** A check that throws once any read of the home's log has failed since this call, also one whose caller went on. An intake makes it before each row it stores. */
+export function aliasWatch(base: string): () => void {
+  const before = failed.get(base)?.count ?? 0;
+  return () => { const now = failed.get(base); if (now && now.count !== before) throw now.error; };
+}
 /**
  * Every alias and unalias op in order (the full history); a malformed or unknown line is skipped, never fatal. Only a missing log means no aliases: one that is there
  * but cannot be read is refused (#1314), because an aliased key would otherwise pass for a current one.
@@ -59,7 +72,7 @@ export function listAliases(base: string): AliasLogOp[] {
     const code = (error as NodeJS.ErrnoException).code;
     // A home that is a file has no log. In a home that is a directory the same error comes from a broken link.
     if (code === "ENOENT" || code === "ENOTDIR" && !existsSync(`${base}/`)) return [];
-    throw new AliasLogError(code);
+    throw aliasLogFailure(base, error);
   }
   return parseAliases(text);
 }

@@ -6,7 +6,7 @@ import { acceptHookProjectReceipt } from "./hook-project.ts";
 import { writeSync } from "node:fs";
 import { hookRssReading, hookPeakRssKB } from "./hook-resources.ts";
 import { rssSourceCode } from "./hook-rss-wire.ts";
-import { resolveAlias } from "./memory/aliases.ts";
+import { aliasWatch, resolveAlias } from "./memory/aliases.ts";
 import { realPath } from "./memory/platform.ts";
 import { HOOK_EVENTS, HOOK_INPUT_BYTES, type HookTranscriptProgress } from "./hook-contract.ts";
 import { drainHookCaptures, hookCaptureScope, hookPendingCount, hookReplayBudget } from "./hook-spool.ts";
@@ -125,8 +125,10 @@ export async function runWorker() {
       // #385 route A: attribute this session's non-project rows. ponytail: a non-project cwd's own hook still drains its own rows
       // under that directory's fallback key (memory@..., tmp@...), which files them in a junk project; known limit, upgrade: defer them to route A.
       let committed = false;
+      const steady = aliasWatch(base);
       const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session,
         onDrainDeadline: () => { cutoff = true; } }, (input, _receipt, appendOptions) => {
+        steady();
         store ??= new CaptureStore({ memoryDir: base, project, busyTimeoutMs: 0, cwd });
         const appended = store!.append(input, appendOptions);
         if ("spooled" in appended) failed = true;

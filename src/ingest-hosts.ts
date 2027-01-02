@@ -15,7 +15,7 @@ import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { looksSecret } from "./memory/screen.ts";
 import { parseRecordLines, recordIntakeCounts, recordRefusal, type RecordIntakeCounts } from "./hook-record.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { AliasLogError, effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
+import { AliasLogError, aliasWatch, effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
 import { replayGemini } from "./gemini-transcript.ts";
 export { replayGemini } from "./gemini-transcript.ts";
 
@@ -477,10 +477,13 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
   if (!HOST_INGEST_KINDS.includes(kind) || options.since !== undefined && !Number.isFinite(Date.parse(options.since))
     || options.transcript !== undefined && (kind !== "gemini" || typeof options.transcript !== "string" || !isAbsolute(options.transcript) || options.transcript.includes("\0"))) { fail("source_bound"); return result; }
   const env = options.env ?? process.env, since = options.since === undefined ? undefined : new Date(options.since).toISOString(), now = options.now ?? Date.now;
+  /** Whether the project is known. A failed alias read after that leaves input that was found but not read to its end. */
+  let resolved = false;
   let capture: CaptureStore | undefined;
   try {
-    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), aliases = effectiveAliases(base);
+    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), steady = aliasWatch(base), aliases = effectiveAliases(base);
     const requested = memoryProjectKey(cwd, { repositoryIsolation: true }), project = aliases.get(requested) ?? requested;
+    resolved = true;
     const policyOptions = configuredPolicyOptions(base, cwd, options.policy), policy = createStandalonePolicy(policyOptions);
     const owned = new Map<string, boolean>();
     const ownProject = (origin: string | undefined) => {
@@ -586,7 +589,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       chmodSync(cursorDir, 0o700);
     };
     if (kind === "opencode" ? existsSync(join(shardDir(base, project), "project.json")) : probe()) materialize();
-    const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
+    const store = (): CaptureStore => { steady(); if (!capture) materialize(); return capture!; };
     const enabled = recordsEnabled(base, cwd);
     for (const session of sessions) {
       result.files++;
@@ -635,7 +638,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
     }
     if (result.imported) progress?.save(undefined);
     else if (next !== undefined) progress?.save(next);
-  } catch (error) { fail(error instanceof AliasLogError ? "aliases_unreadable" : "scope_changed"); }
+  } catch (error) { if (error instanceof AliasLogError) fail("aliases_unreadable", resolved); else fail("scope_changed"); }
   finally { capture?.close(); }
   return result;
 }

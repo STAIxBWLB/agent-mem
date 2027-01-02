@@ -21,7 +21,7 @@ import { drainHookCaptures, stageTranscriptCapture } from "./hook-spool.ts";
 import { recordIntakeCounts, recordRefusal, type RecordIntakeCounts, type RecordDropReason } from "./hook-record.ts";
 import { IngestRecordReader, recordMainHeader, type NativeRecordTurn } from "./ingest-records.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { AliasLogError, effectiveAliases, shardDir, shardKeyHash, shardMachineDir } from "./memory/shard.ts";
+import { AliasLogError, aliasWatch, effectiveAliases, shardDir, shardKeyHash, shardMachineDir } from "./memory/shard.ts";
 
 export type IngestKind = "codex" | "kimi" | "pi" | "qwen";
 export interface IngestOptions {
@@ -625,7 +625,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
   let unopened = false;
   let capture: CaptureStore | undefined, rotation: ReturnType<typeof lease> = undefined;
   try {
-    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), aliases = effectiveAliases(base);
+    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), steady = aliasWatch(base), aliases = effectiveAliases(base);
     const { maxFiles, maxRecords, maxDepth } = readIngestSettings(base);
     const aliasStamp = JSON.stringify([...aliases].sort()), requested = memoryProjectKey(cwd, { repositoryIsolation: true }), project = aliases.get(requested) ?? requested;
     const policyOptions = configuredPolicyOptions(base, cwd, options.policy);
@@ -634,7 +634,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const scopes = new Map<string, Scope>();
     // #778: a source attributed to this project keeps its cursors (skip state, cutoffs, rotation) before any row is admitted, outside the shard.
     let owned = () => {};
-    const guard = () => { if (JSON.stringify([...effectiveAliases(base)].sort()) !== aliasStamp) throw new Error("scope changed"); };
+    const guard = () => { steady(); if (JSON.stringify([...effectiveAliases(base)].sort()) !== aliasStamp) throw new Error("scope changed"); };
     const scopeOf = (value: unknown): Scope => {
       if (typeof value !== "string" || !isAbsolute(value)) return "unknown";
       if (scopes.has(value)) return scopes.get(value)!;
@@ -661,7 +661,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     };
     if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
     else if (existsSync(pendingDir)) { privateDirectory(pendingDir); directory = pendingDir; }
-    const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
+    const store = (): CaptureStore => { steady(); if (!capture) materialize(); return capture!; };
     /** #839 B2: Kimi `state.json` title (titleKind custom or generated; `replaceable` is first-prompt text, never a title). */
     const kimiTitle = async (metadata: Record<string, any>, canonical: string) => {
       const title = typeof metadata.title === "string" ? metadata.title.trim() : "";

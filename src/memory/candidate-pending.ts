@@ -4,7 +4,7 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { candidateLifecycle, readSettingValues } from "./settings-file.ts";
-import { aliasLogPath, foldAliases, parseAliases } from "./aliases.ts";
+import { aliasLogFailure, aliasLogPath, foldAliases, parseAliases } from "./aliases.ts";
 import { recordTextHash } from "./capture-input.ts";
 import { realPath } from "./platform.ts";
 
@@ -123,10 +123,15 @@ export function readCandidates<T>(path: string, read: (db: Database) => T): { ok
 
 /** The same project set covers a canonical writer and GC of an older physical shard. */
 function holdProjects(base: string, key: string): string[] | null {
-  const file = aliasLogPath(base), stat = lstatSync(file, { throwIfNoEntry: false });
-  if (!stat) return [key];
-  if (!stat.isFile()) return null;
-  const aliases = foldAliases(parseAliases(readFileSync(file, "utf8"))), canonical = aliases.get(key) ?? key;
+  const file = aliasLogPath(base);
+  let text: string;
+  try {
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return [key];
+    if (!stat.isFile()) return null;
+    text = readFileSync(file, "utf8");
+  } catch (error) { throw aliasLogFailure(base, error); }
+  const aliases = foldAliases(parseAliases(text)), canonical = aliases.get(key) ?? key;
   return [canonical, ...[...aliases].filter(([, target]) => target === canonical).map(([alias]) => alias).sort()];
 }
 
