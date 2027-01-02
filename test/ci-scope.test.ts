@@ -243,7 +243,7 @@ test('workflow retains required names and installs docs tools only for light che
     expect(job.if).toBe("needs.decision.outputs.run_full != 'false' && needs.decision.outputs.macos_deferred != 'true'");
   }
   type Matrix = { os: string[]; shard?: number[]; total?: number[] };
-  expect(tests!.strategy!.matrix as Matrix).toEqual({ os: ['ubuntu-latest'], shard: [1, 2, 3, 4], total: [4] });
+  expect(tests!.strategy!.matrix as Matrix).toEqual({ os: ['ubuntu-latest'], shard: [1, 2, 3, 4, 5, 6], total: [6] });
   expect(testsMac.strategy!.matrix as Matrix).toEqual({ os: ['macos-latest'], shard: [1, 2, 3, 4, 5, 6, 7, 8], total: [8] }); // #950
   expect(measure!.strategy!.matrix.os).toEqual(['ubuntu-latest']);
   expect(measureMac.strategy!.matrix.os).toEqual(['macos-latest']);
@@ -292,7 +292,7 @@ test('workflow retains required names and installs docs tools only for light che
 
 describe('#503 identical-tree main push reuse', () => {
   const REPO = 'STAIxBWLB/agent-mem', PUSHED = 'a'.repeat(40), HEAD = 'b'.repeat(40), TREE = 'c'.repeat(40), OTHER = 'd'.repeat(40);
-  const SHARDS = { test: 4, 'test-macos': 8 }; // #950: macOS runs 8 shards
+  const SHARDS = { test: 6, 'test-macos': 8 }; // #1301, #950
   const ok = (name: string) => ({ name, status: 'completed', conclusion: 'success' });
   const heavyJobs = (n = SHARDS.test, m = SHARDS['test-macos']) => [...Array.from({ length: n }, (_, s) => ok(`test (ubuntu-latest, ${s + 1}, ${n})`)), ...Array.from({ length: m }, (_, s) => ok(`test-macos (macos-latest, ${s + 1}, ${m})`)),
     ok('measure (ubuntu-latest)'), ok('measure-macos (macos-latest)')];
@@ -315,7 +315,7 @@ describe('#503 identical-tree main push reuse', () => {
   test('the declared workflow matrix is read from check.yml and fails closed when it is not plain', async () => {
     const workflow = await Bun.file(new URL('../.github/workflows/check.yml', import.meta.url)).text();
     expect(workflowShards(workflow)).toEqual(SHARDS);
-    for (const broken of [workflow.replace('shard: [1, 2, 3, 4]', 'shard: [1, 2, 4]'), workflow.replace(/total: \[4\]/, 'total: [5]'), 'jobs: {}'])
+    for (const broken of [workflow.replace('shard: [1, 2, 3, 4, 5, 6]', 'shard: [1, 2, 4, 5, 6]'), workflow.replace('total: [6]', 'total: [5]'), 'jobs: {}'])
       expect(workflowShards(broken)).toBeNull();
   });
 
@@ -338,14 +338,14 @@ describe('#503 identical-tree main push reuse', () => {
 
   test('draft-deferred, scope-reduced, missing, failed and wrong-matrix runs are never proof', async () => {
     const replaceHeavy = (heavy: { name: string }[]) => [ok('decision'), ok(`checkout-tree ${TREE}`), ...heavy, ok('check (ubuntu-latest)'), ok('check (macos-latest)')];
-    const draftDeferredRun = replaceHeavy([...heavyJobs().filter(job => !job.name.startsWith('test-macos') && !job.name.startsWith('measure-macos')),
-      ...[1, 2, 3, 4].map(s => skipped(`test-macos (macos-latest, ${s}, 4)`)), skipped('measure-macos (macos-latest)')]);
+    const draftDeferredRun = replaceHeavy(heavyJobs().map(job => job.name.includes('macos-latest') ? skipped(job.name) : job));
     const scopeReduced = replaceHeavy(heavyJobs().map(job => skipped(job.name)));
     const cases = [draftDeferredRun, scopeReduced,
-      fullJobs().filter(job => job.name !== 'measure (ubuntu-latest)'), fullJobs().filter(job => job.name !== 'test (ubuntu-latest, 3, 4)'),
-      fullJobs().map(job => job.name === 'test (ubuntu-latest, 3, 4)' ? { ...job, conclusion: 'failure' } : job),
+      fullJobs().filter(job => job.name !== 'measure (ubuntu-latest)'), fullJobs().filter(job => job.name !== 'test (ubuntu-latest, 3, 6)'),
+      fullJobs().map(job => job.name === 'test (ubuntu-latest, 3, 6)' ? { ...job, conclusion: 'failure' } : job),
       fullJobs().map(job => job.name === 'check (macos-latest)' ? { ...job, conclusion: 'failure' } : job),
-      [...fullJobs(), ok('check (ubuntu-latest)')], [...fullJobs(), ok('test (ubuntu-latest, 2, 4)')], [...fullJobs(), ok('measure (ubuntu-latest)')],
+      [...fullJobs(), ok('check (ubuntu-latest)')], [...fullJobs(), ok('test (ubuntu-latest, 2, 6)')], [...fullJobs(), ok('measure (ubuntu-latest)')],
+      replaceHeavy(heavyJobs(4, 8)), replaceHeavy(heavyJobs(SHARDS.test, 3)),
       replaceHeavy(heavyJobs(1, 1)), replaceHeavy(heavyJobs(2, 4)), replaceHeavy(heavyJobs(4, 3)), [...fullJobs(), ok('test (macos-latest, 1, 4)')], []];
     for (const jobs of cases) {
       expect(fullProof(jobs, SHARDS)).toBe(false);
