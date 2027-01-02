@@ -2,6 +2,14 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## 0.73.1
+
+### Fixed
+
+- After a project key gets an alias, vault links to shared entries saved under the older key count again. `amem vault-candidates` and `amem vault-promote` no longer offer an entry that is already linked, and a promotion made after the alias ends as `done` instead of exit code 1. A link that an earlier version recorded after the alias is still not found. Select that entry once more to link its existing note. Refs #1307.
+
+- Promoting an entry saved under an aliased older key needs vmem 0.26.7 or later. When an earlier vmem refuses such an entry, `amem vault-promote` now names the release to install. Refs #1307.
+
 ## 0.73.0
 
 ### Changed
