@@ -8,7 +8,7 @@ import { openCuratedProof, type CuratedProof } from "./curated-proof.ts";
 import { realPath } from "./platform.ts";
 import { assertFormatFloor, formatsPath } from "./formats.ts";
 import { INDEX_VERSION, indexFileName } from "./index-file.ts";
-import { aliasLogPath, aliasedKeys, resolveAlias } from "./aliases.ts";
+import { aliasLogPath, aliasedKeys, AliasLogError, resolveAlias } from "./aliases.ts";
 import { lifecyclePath } from "./lifecycle-log.ts";
 import { activeLegacyArchive, checkedEntry, inspectLegacySnapshot, legacyHead, SegmentReadBudgetError, SegmentReader, type LegacyCheckpoint, type LegacySegmentInspector } from "./bridge.ts";
 import { readShardLegacySnapshot } from "./shard-bridge.ts";
@@ -62,7 +62,10 @@ export async function readCuratedEntries(base: string, ids: readonly string[], o
   assertFormatFloor(base, "curated");
   const policy = bindHostPolicyFloor(base, options.policy);
   if (!wanted.length) return { entries, incomplete };
-  const sources = curatedSources(base, options.includeArchived === true);
+  let sources: ReturnType<typeof curatedSources>;
+  // Without the alias log no lifecycle state is certain, so nothing is handed on, as in the project reads (#1314).
+  try { sources = curatedSources(base, options.includeArchived === true); }
+  catch (error) { if (!(error instanceof AliasLogError)) throw error; return { entries, incomplete: true }; }
   if (sources.incomplete) incomplete = true;
   const budget = { deadline: performance.now() + 1000, bytes: FRESHNESS_HASH_BYTES, copyBytes: READ_CURATED_COPY_CALL_MAX_BYTES, home: realHome(base) };
   const found = new Map<string, View>();

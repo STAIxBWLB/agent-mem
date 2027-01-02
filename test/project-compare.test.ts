@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, copyFileSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -293,6 +293,11 @@ test("cannot-decide for a curated index prints the by-key rebuild, and that read
     expect(c.outcome).toBe("cannot-decide");
     expect(c.next.reason).toContain(`amem search --all-projects${archived ? " --include-archived" : ""} <words>`);
     expect(c.next.reason).not.toContain("no current readable index");
+    // #1314: that read refuses without the alias log, so the log comes first.
+    expect(c.next.reason).not.toContain("aliases.jsonl");
+    mkdirSync(join(h.base, "aliases.jsonl"));
+    expect(h.compare(OLD, NEW).next.reason).toMatch(/^First make aliases\.jsonl .*A curated index could not be proved current/);
+    rmSync(join(h.base, "aliases.jsonl"), { recursive: true });
     await runCli(["search", "anything", "--all-projects", ...(archived ? ["--include-archived"] : []), "--json"], { cwd: h.root, env: {}, stdinTTY: true });
     expect(h.compare(OLD, NEW).outcome).toBe(archived ? "archived" : "both-active-realms");
   }

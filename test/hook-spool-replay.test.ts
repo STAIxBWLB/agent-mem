@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
@@ -546,3 +547,36 @@ for (const event of ["Recap", "Compact"] as const) test(`spool replay prepares a
     expect(JSON.stringify(cache?.rows)).toContain("replayed summary marker");
   } finally { store.close(); }
 });
+
+test("#1314 a preview and an apply stop at an alias log that cannot be read", async () => {
+  const f = fixture(); await f.seed(); await f.stage("first"); await f.stage("second");
+  const log = join(f.base, "aliases.jsonl"), read = fs.readFileSync;
+  // A missing directory on the way reads like a vanished record, and a directory like an exhausted resource.
+  symlinkSync(join(f.cwd, ".git", "HEAD", "x"), log);
+  await expect(planHookSpoolReplay({ base: f.base })).rejects.toThrow("aliases.jsonl in the memory home cannot be read (ENOTDIR)");
+  rmSync(log); mkdirSync(log);
+  await expect(planHookSpoolReplay({ base: f.base })).rejects.toThrow("aliases.jsonl in the memory home cannot be read (EISDIR)");
+  rmSync(log, { recursive: true }); writeFileSync(log, "");
+  // An expired Record makes each append read the log for eviction, which survives the failure.
+  const past = Date.now() - 120 * 86_400_000;
+  const append = CaptureStore.prototype.append, late: number[] = []; let failures = 0;
+  for (let reads = 0; reads < 60; reads++) {
+    const target = fixture(); await target.seed(); await target.stage("first");
+    await stageTranscriptCapture({ agent: "claude", event: "Recap", at: new Date().toISOString(), excerpt: "recap" }, { cwd: target.cwd, base: target.base }); await target.stage("second");
+    const earlier = new CaptureStore({ memoryDir: target.base, project: target.project, now: () => past });
+    earlier.append({ project: target.project, agent: "claude", event: "Record", excerpt: "amem: decision | - | old", at: new Date(past).toISOString() } as never); earlier.close();
+    writeFileSync(join(target.base, "aliases.jsonl"), "");
+    const plan = await planHookSpoolReplay({ base: target.base }); expect(plan.counts.replayable).toBe(3);
+    // Neither a claim nor a brief may change after the failure, and the call must not end as done.
+    const state = () => JSON.stringify([target.pending(), tree(target.base).filter(name => /brief-/.test(name)).map(name => [name, read(join(target.base, name), "utf8")])]);
+    let left = reads, failed = false, done = false, before = "";
+    const spies = [spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
+      if (String(path).endsWith("aliases.jsonl") && left-- === 0) { failed = true; before = state(); throw Object.assign(new Error("EIO: fixture"), { code: "EIO" }); }
+      return read(path, ...rest);
+    }) as never), spyOn(CaptureStore.prototype, "append").mockImplementation(function (this: CaptureStore, ...args: never[]) { if (failed) late.push(reads); return (append as (...args: never[]) => never).apply(this, args); } as never)];
+    try { await applyHookSpoolReplay({ base: target.base, plan }).then(() => { done = true; }, () => {}); } finally { for (const spy of spies) spy.mockRestore(); }
+    if (!failed) { expect(done).toBe(true); break; }
+    failures++; if (done || state() !== before) late.push(reads);
+  }
+  expect([late, failures > 3, failures < 60]).toEqual([[], true, true]);
+}, 60_000);

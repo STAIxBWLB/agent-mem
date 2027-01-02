@@ -40,7 +40,7 @@ import type { StandalonePolicy } from "../memory/policy.ts";
 import { applyPrune, planPrune } from "../memory/prune.ts";
 import { PRUNE_CUTOFF_ERROR, validPruneCutoff } from "../memory/prune-input.ts";
 import { pruneText } from "../memory/prune-text.ts";
-import { aliasedKeys, PlacementRealmRefusal, placementRealmGap, placementRealmView, readShardedSelection, resolveAlias, type PlacementRealmGap, type PlacementRealmView } from "../memory/shard.ts";
+import { aliasedKeys, AliasLogError, PlacementRealmRefusal, placementRealmGap, placementRealmView, readShardedSelection, resolveAlias, type PlacementRealmGap, type PlacementRealmView } from "../memory/shard.ts";
 import { machineId, MemoryStore, openShardStore, type StoreOptions, type View } from "../memory/store.ts";
 
 // The contract types this module uses, copied from agent-console src/contract.ts (api 1, additive only): src/ takes no
@@ -144,8 +144,8 @@ export const plugin = {
       catalogExpiry = Infinity; inventoryIncomplete = false;
       if (!existsSync(base)) return [];
       const keys = new Set<string>(), waiting = new Set<string>();
-      try { for (const key of catalogKeys(base)) keys.add(key); } catch (e) { inventoryIncomplete = true; ctx.log(`amem: project catalog unavailable: ${errorText(e)}`); }
-      try { for (const key of sharedStoreProjects()) keys.add(resolveAlias(base, key)); } catch (e) { inventoryIncomplete = true; ctx.log(`amem: shared store projects unavailable: ${errorText(e)}`); }
+      try { for (const key of catalogKeys(base)) keys.add(key); } catch (e) { if (e instanceof AliasLogError) throw e; inventoryIncomplete = true; ctx.log(`amem: project catalog unavailable: ${errorText(e)}`); }
+      try { for (const key of sharedStoreProjects()) keys.add(resolveAlias(base, key)); } catch (e) { if (e instanceof AliasLogError) throw e; inventoryIncomplete = true; ctx.log(`amem: shared store projects unavailable: ${errorText(e)}`); }
       if (hasCandidates()) for (const key of withCandidates(undefined, store => store.projects())) { const canonical = resolveAlias(base, key); keys.add(canonical); waiting.add(canonical); }
       return [...keys].filter(key => projectState(base, key) === "active").sort((a, b) => Number(waiting.has(b)) - Number(waiting.has(a)) || a.localeCompare(b));
     }
@@ -637,7 +637,9 @@ export const plugin = {
         }
         ctx.log(`amem: ${input.panel} for ${project ?? "project"} failed: ${errorText(e)}`);
         // #525: a realm outside the activated inventory names its class and remedy; everything else keeps the generic sentence.
-        return framed({ project: project ?? null, error: e instanceof PlacementRealmRefusal ? e.message : e instanceof MemorySettingsError ? e.clientText : "Memory is unavailable for this project right now; details are in the terminal." });
+        // The command palette shows hits only.
+        if (input.panel === "search" && e instanceof AliasLogError) return { hits: [{ id: "aliases", kind: "problem", title: "Memory cannot be searched", detail: e.message, link: { panel: "review", params: {} } }], total: 1 };
+        return framed({ project: project ?? null, error: e instanceof PlacementRealmRefusal || e instanceof AliasLogError ? e.message : e instanceof MemorySettingsError ? e.clientText : "Memory is unavailable for this project right now; details are in the terminal." });
       } finally {
         if (retryCache && input.panel === "recap" && diagnostic.reason) try { ctx.log(`amem: recap cache miss: ${diagnostic.reason}`); } catch { /* diagnostics never fail a snapshot */ }
       }

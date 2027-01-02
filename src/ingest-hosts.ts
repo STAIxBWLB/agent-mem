@@ -15,7 +15,7 @@ import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { looksSecret } from "./memory/screen.ts";
 import { parseRecordLines, recordIntakeCounts, recordRefusal, type RecordIntakeCounts } from "./hook-record.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
+import { AliasLogError, aliasWatch, effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
 import { replayGemini } from "./gemini-transcript.ts";
 export { replayGemini } from "./gemini-transcript.ts";
 
@@ -46,7 +46,7 @@ export interface HostIngestOptions {
 }
 export interface HostIngestReceipt {
   files: number; read: number; imported: number; skipped: number; spooled: number; remaining: boolean; errors: number;
-  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "unsupported_version";
+  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "aliases_unreadable" | "unsupported_version";
   /** Sessions not bound to exactly one project directory (#647 D3), and sessions bound to another project. */
   unattributed?: number;
   records?: RecordIntakeCounts;
@@ -473,14 +473,17 @@ export function hostIngestSource(kind: HostIngestKind, env: NodeJS.ProcessEnv = 
 export async function ingestHost(kind: HostIngestKind, options: HostIngestOptions): Promise<HostIngestReceipt> {
   const records = recordIntakeCounts(kind !== "gemini");
   const result: HostIngestReceipt = { records, files: 0, read: 0, imported: 0, skipped: 0, spooled: 0, remaining: false, errors: 0, unattributed: 0 };
-  const fail = (reason: NonNullable<HostIngestReceipt["reason"]>, remaining = false) => { result.errors++; result.reason ??= reason; result.remaining ||= remaining; };
+  const fail = (reason: NonNullable<HostIngestReceipt["reason"]>, remaining = false) => { result.errors++; result.reason = reason === "aliases_unreadable" ? reason : result.reason ?? reason; result.remaining ||= remaining; };
   if (!HOST_INGEST_KINDS.includes(kind) || options.since !== undefined && !Number.isFinite(Date.parse(options.since))
     || options.transcript !== undefined && (kind !== "gemini" || typeof options.transcript !== "string" || !isAbsolute(options.transcript) || options.transcript.includes("\0"))) { fail("source_bound"); return result; }
   const env = options.env ?? process.env, since = options.since === undefined ? undefined : new Date(options.since).toISOString(), now = options.now ?? Date.now;
+  /** Whether the project is known. A failed alias read after that leaves input that was found but not read to its end. */
+  let resolved = false;
   let capture: CaptureStore | undefined;
   try {
-    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), aliases = effectiveAliases(base);
+    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), steady = aliasWatch(base), aliases = effectiveAliases(base);
     const requested = memoryProjectKey(cwd, { repositoryIsolation: true }), project = aliases.get(requested) ?? requested;
+    resolved = true;
     const policyOptions = configuredPolicyOptions(base, cwd, options.policy), policy = createStandalonePolicy(policyOptions);
     const owned = new Map<string, boolean>();
     const ownProject = (origin: string | undefined) => {
@@ -586,7 +589,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       chmodSync(cursorDir, 0o700);
     };
     if (kind === "opencode" ? existsSync(join(shardDir(base, project), "project.json")) : probe()) materialize();
-    const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
+    const store = (): CaptureStore => { steady(); if (!capture) materialize(); return capture!; };
     const enabled = recordsEnabled(base, cwd);
     for (const session of sessions) {
       result.files++;
@@ -635,7 +638,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
     }
     if (result.imported) progress?.save(undefined);
     else if (next !== undefined) progress?.save(next);
-  } catch { fail("scope_changed"); }
+  } catch (error) { if (error instanceof AliasLogError) fail("aliases_unreadable", resolved); else fail("scope_changed"); }
   finally { capture?.close(); }
   return result;
 }

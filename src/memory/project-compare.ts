@@ -7,10 +7,10 @@
 import { createHash } from "node:crypto";
 // SQLITE_OPEN_URI explicitly: Bun's `{ readonly: true }` omits it, and a Linux SQLite built without SQLITE_USE_URI reads the URI as a file name.
 import { constants as sqlite, Database } from "bun:sqlite";
-import { closeSync, lstatSync, openSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { aliasedKeys, aliasLogPath, effectiveAliases } from "./aliases.ts";
-import { lifecycleResolver } from "./lifecycle.ts";
+import { aliasLogPath, effectiveAliases } from "./aliases.ts";
+import { lifecycleOf } from "./lifecycle-log.ts";
 import { countProjectCuratedNotes, CURATED_COUNT_FRESHNESS_BYTES } from "./read-curated-entries.ts";
 import { lifecyclePath, lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
 import { aliasCommandFor, shellWord } from "./roots.ts";
@@ -41,10 +41,16 @@ export interface ProjectKeySide {
 export const COMPARE_OUTCOMES = ["same-key", "cannot-decide", "forgotten", "already-joined", "old-is-alias", "target-is-alias",
   "old-has-aliases", "archived", "unknown-key", "both-active-realms", "capture-only-successor", "alias-ready"] as const;
 export type CompareOutcome = (typeof COMPARE_OUTCOMES)[number];
+/** A side as shown: what follows from the alias log is `unavailable` when that could not be read (#1314). Only a forgotten key's state is certain without it. */
+export interface ShownProjectKeySide extends Omit<ProjectKeySide, "canonical" | "aliasesIn" | "state"> {
+  canonical: string;
+  aliasesIn: string[] | "unavailable";
+  state: LifecycleState | "unavailable";
+}
 export interface ProjectKeyComparison {
-  old: ProjectKeySide;
-  new: ProjectKeySide;
-  joined: boolean;
+  old: ShownProjectKeySide;
+  new: ShownProjectKeySide;
+  joined: boolean | "unavailable";
   outcome: CompareOutcome;
   /** Reasons `amem alias add <old> <new>` is refused or would change more than the join, as closed codes. */
   conflicts: string[];
@@ -120,23 +126,21 @@ const compareCommand = (a: string, b: string) => `amem alias compare ${shellWord
 const PROJECT_EXPORT_MAX_FILES_TEXT = "4,096";
 const has = (count: CompareCount) => typeof count === "number" && count > 0;
 
-/** A log the decision depends on: absent is fine (no ops), present but unreadable is not. */
-function logReadable(file: string): boolean {
-  try { if (!lstatSync(file, { throwIfNoEntry: false })) return true; closeSync(openSync(file, "r")); return true; } catch { return false; }
-}
-
 export function compareProjectKeys(home: string, oldInput: string, newInput: string, opts: { curatedFreshnessBytes?: number } = {}): ProjectKeyComparison {
   const oldKey = oldInput.trim(), newKey = newInput.trim(), add = aliasCommandFor(oldKey, newKey), retry = compareCommand(oldKey, newKey);
   // Evidence that could not be read is named and blocks advice; it is never read as "none".
   const unreadable: string[] = [];
-  if (!logReadable(aliasLogPath(home))) unreadable.push("alias log");
-  let own = new Map<string, LifecycleState>(), state: (key: string) => LifecycleState = () => "active";
-  try { own = lifecycleStates(home); state = lifecycleResolver(home); } catch { unreadable.push("lifecycle log"); }
-  const aliases = effectiveAliases(home), placement = placementReader(home);
+  let aliases = new Map<string, string>();
+  // A link to nothing is damage here, where other readers take it for no aliases.
+  try { if (lstatSync(aliasLogPath(home), { throwIfNoEntry: false })?.isSymbolicLink()) statSync(aliasLogPath(home)); aliases = effectiveAliases(home); } catch { unreadable.push("alias log"); }
+  let own = new Map<string, LifecycleState>();
+  try { own = lifecycleStates(home); } catch { unreadable.push("lifecycle log"); }
+  const state = lifecycleOf(own, aliases);
+  const placement = placementReader(home);
   const side = (key: string, label: string): ProjectKeySide => {
     let folder = false;
     try { folder = lstatSync(shardDir(home, key), { throwIfNoEntry: false })?.isDirectory() === true; } catch { unreadable.push(`${label} folder`); }
-    const result: ProjectKeySide = { key, canonical: aliases.get(key) ?? key, aliasesIn: aliasedKeys(home, key), folder, ownState: own.get(key) ?? "active", state: state(key),
+    const result: ProjectKeySide = { key, canonical: aliases.get(key) ?? key, aliasesIn: [...aliases].filter(([, target]) => target === key).map(([alias]) => alias).sort(), folder, ownState: own.get(key) ?? "active", state: state(key),
       placement: placement(key), curated: curatedOf(home, key, opts.curatedFreshnessBytes), capture: captureOf(home, key) };
     if (result.placement === "unavailable") unreadable.push(`${label} placement`);
     if (result.curated === "unavailable") unreadable.push(`${label} curated index`);
@@ -152,14 +156,16 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
   if (a.canonical !== oldKey && !joined) conflicts.push("old-is-alias");
   for (const s of [a, b]) if (s.state === "forgotten") conflicts.push(`forgotten-side:${s === a ? "old" : "new"}`);
   for (const s of [a, b]) if (s.state === "archived") conflicts.push(`archived-side:${s === a ? "old" : "new"}`);
+  const aliasesUnknown = unreadable.includes("alias log"), unknownNote = aliasesUnknown ? "The alias log could not be read, so the keys aliased to each other are not known here. " : "";
+  const shown = (s: ProjectKeySide): ShownProjectKeySide => aliasesUnknown ? { ...s, canonical: "unavailable", aliasesIn: "unavailable", state: s.ownState === "forgotten" ? s.ownState : "unavailable" } : s;
   const result = (outcome: CompareOutcome, effect: string, reason: string, commands: string[] = []): ProjectKeyComparison =>
-    ({ old: a, new: b, joined, outcome, conflicts, effect, next: { commands, reason } });
+    ({ old: shown(a), new: shown(b), joined: aliasesUnknown && oldKey !== newKey ? "unavailable" : joined, outcome, conflicts, effect, next: { commands, reason } });
   const realm = (s: ProjectKeySide) => has(s.curated) || s.placement === "admitted";
   const twoRealms = "An alias joins recall on this machine only: both realms keep syncing separately, and no rows are merged or moved.";
 
-  if (oldKey === newKey) return result("same-key", "Both names are one key; nothing changes.", "Nothing to do.");
+  if (oldKey === newKey) return result("same-key", `${unknownNote}Both names are one key; nothing changes.`, "Nothing to do.");
   // #889: forgotten is terminal whatever the other evidence says, so stale or missing indexes never hide it.
-  if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
+  if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", `${unknownNote}A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.`,
     "No join is possible; keep the keys apart.");
   if (unreadable.length) {
     const effect = `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`;
@@ -190,7 +196,7 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     }
     const index = unreadable.some(item => item.endsWith("curated index"));
     return result("cannot-decide", effect,
-      index ? `A curated index could not be proved current: it may be missing or behind its logs, or a writer may be mid-change. Wait for running syncs and writers, or rebuild the index by key with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
+      index ? `${aliasesUnknown ? "First make aliases.jsonl in the memory home a regular file that you can read, because a cross-project read refuses without it. " : ""}A curated index could not be proved current: it may be missing or behind its logs, or a writer may be mid-change. Wait for running syncs and writers, or rebuild the index by key with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
         : "Fix access to the named evidence or wait for running writers to finish, then compare again; amem doctor reports home health.", [retry]);
   }
   if (joined && state(a.canonical) === "archived") return result("already-joined", `The keys are already joined, but their canonical project ${a.canonical} is archived, so both are out of default recall.`,

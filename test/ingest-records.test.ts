@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -630,3 +631,38 @@ test("#1144 an interleaved Kimi capture prevents rewind at the row limit", async
   expect(second).toMatchObject({ read: 1, imported: 0, skipped: 1, remaining: false, errors: 0 });
   expect(f.rows().map(row => [row.event, row.excerpt])).toEqual([["message", "interleaved capture"]]);
 });
+
+// Every read of the alias log fails in turn, once or from then on, over two sessions with Records (and titles for Kimi). A stored Record
+// past its retention makes an append read the log too, for what eviction must keep. A failure there does not reach the append.
+for (const kind of ["codex", "kimi"] as const) for (const lasting of [false, true]) test(`#1314 ${kind}: nothing is stored after the alias log could not be read ${lasting ? "any more" : "once"}`, async () => {
+  const read = fs.readFileSync, append = CaptureStore.prototype.append, wrong: string[] = []; let failures = 0, clean = false;
+  const expired = (f: ReturnType<typeof fixture>) => {
+    const past = Date.parse(at) - 120 * 86_400_000, store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, now: () => past });
+    store.append({ project: f.project, agent: kind, event: "Record", excerpt: "amem: decision | - | old", at: new Date(past).toISOString() } as never); store.close();
+    writeFileSync(join(f.base, "aliases.jsonl"), "");
+  };
+  for (let reads = 0; !clean && reads < 60; reads++) {
+    let run: () => Promise<any>;
+    if (kind === "codex") { const d = discovered(2); d.source(0); d.source(1); expired(d.f); run = () => d.ingest(); }
+    else {
+      const f = fixture("kimi"), files = ["one", "two"].map(name => {
+        const session = join(f.root, name), dir = join(session, "agents", "main"); mkdirSync(dir, { recursive: true });
+        writeFileSync(join(session, "state.json"), JSON.stringify({ id: name, cwd: f.cwd, title: `Title ${name}`, titleKind: "custom", createdAt: Date.parse(at) }));
+        writeFileSync(join(dir, "wire.jsonl"), line(f.header) + f.message(valid.replace("stale cache", name)).map(line).join("")); return join(dir, "wire.jsonl");
+      });
+      expired(f); run = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, files });
+    }
+    let left = reads, failed = false, late = 0, saved = 0;
+    const spies = [spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
+      if (String(path).endsWith("aliases.jsonl") && (lasting ? left-- <= 0 : left-- === 0)) { failed = true; throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" }); }
+      return read(path, ...rest);
+    }) as never), spyOn(CaptureStore.prototype, "append").mockImplementation(function (this: CaptureStore, ...args: never[]) { if (failed) late++; return (append as (...args: never[]) => never).apply(this, args); } as never)];
+    const query = Database.prototype.query; // A saved position past the failure would hide input from the next run.
+    spies.push(spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) { if (failed && sql.startsWith("UPDATE cursor SET identity=")) saved++; return query.call(this, sql); } as never) as never);
+    let result; try { result = await run(); } finally { for (const spy of spies) spy.mockRestore(); }
+    if (!failed) { clean = true; expect(result.errors).toBe(0); break; }
+    failures++;
+    if (late || saved || result.reason !== "aliases_unreadable" || result.files === 1 && !result.remaining) wrong.push(JSON.stringify({ reads, late, saved, reason: result.reason, files: result.files, errors: result.errors, remaining: result.remaining }));
+  }
+  expect([clean, failures > 5, wrong]).toEqual([true, true, []]);
+}, 60_000);

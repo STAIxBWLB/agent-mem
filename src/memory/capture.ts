@@ -14,7 +14,7 @@ import { outsideCountPlanIsBounded } from "./capture-plan.ts";
 import { captureAttribution, legacySummaryReceipt, normalizeCaptureFields, RecordNormalizationRefusal, SESSION_KEY, TRANSCRIPT_CAPTURE_EVENTS, type CaptureFields } from "./capture-input.ts";
 export { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS } from "./capture-input.ts";
 import { memoryBase } from "./home.ts";
-import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash, shardMachineDir } from "./shard.ts";
+import { AliasLogError, captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash, shardMachineDir, withAliasWatch } from "./shard.ts";
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
@@ -206,7 +206,8 @@ export function writeCaptureConfig(dir: string, config: Partial<CaptureConfig>):
   return { capMb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retentionDays: next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS };
 }
 
-const lockError = (error: unknown): boolean => /lock|busy/i.test((error as Error)?.message ?? "");
+/** An EBUSY on the alias log names no lock on this store. */
+const lockError = (error: unknown): boolean => !(error instanceof AliasLogError) && /lock|busy/i.test((error as Error)?.message ?? "");
 
 /**
  * #173 migration, safe under concurrent first opens after an upgrade. Another writer can add a column between our
@@ -579,9 +580,7 @@ export class CaptureStore {
         return this.insertRow(row, spoolId, legacySpoolId, receipt, legacy);
       }).immediate();
       if ("id" in result && (row.event === "Record" || row.event === "Recap" || row.event === "Compact")) this.briefCommitId = Math.max(this.briefCommitId, result.id);
-      try { this.evict(); } catch (error) {
-        if (!lockError(error)) throw error; // the row is already committed; a locked eviction simply resumes on a later append
-      }
+      this.evictAfterAppend(receipt !== undefined);
       return result;
     } catch (error) {
       if (!lockError(error)) throw error;
@@ -601,10 +600,17 @@ export class CaptureStore {
     const added = this.db.transaction(() => {
       return row.at > prunedThrough(this.db) && !this.insertRow(row, spoolId).already;
     }).immediate();
-    if (added) {
-      try { this.evict(); } catch (error) { if (!lockError(error)) throw error; }
-    }
+    if (added) this.evictAfterAppend(true);
     return added ? "added" : "skipped";
+  }
+
+  /**
+   * The row is already committed, so a locked eviction simply resumes on a later append. A row with a receipt comes from an intake
+   * that can read it again: where the alias log could not be read, that caller must not pass the row by (#1314).
+   */
+  private evictAfterAppend(receipted: boolean): void {
+    const evict = () => { try { this.evict(); } catch (error) { if (!lockError(error)) throw error; } };
+    if (receipted) withAliasWatch(this.base, evict); else evict();
   }
 
   /** The one place input becomes a row: caps fields, deny-filters paths, screens the excerpt, counts its bytes. */

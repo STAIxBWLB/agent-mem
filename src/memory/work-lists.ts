@@ -12,7 +12,7 @@ import { mutationDatabase } from "./mutation.ts";
 import { canonicalPath, realPath } from "./platform.ts";
 import { looksSecret } from "./screen.ts";
 import { stripPrivateDeep, stripPrivateSpans } from "./private-spans.ts";
-import { ensureShardDescriptor, resolveAlias, shardDir } from "./shard.ts";
+import { AliasLogError, ensureShardDescriptor, resolveAlias, shardDir } from "./shard.ts";
 import { recordBriefPublicationFailure } from "./metrics.ts";
 import { machineId, retireAbandonedTempFiles } from "./machine.ts";
 import type { WorkBrief, WorkBriefBinding, WorkSegment } from "../brief-work.ts";
@@ -97,7 +97,7 @@ export async function prepareWorkListWrite(options: { rawList: unknown; input: u
   } catch { return { status: "invalid" }; }
   let allowed = false;
   if (!looksSecret(canonicalJSON(row))) {
-    try { allowed = await options.policy(row) === true; } catch { /* Refusal remains a refusal. */ }
+    try { allowed = await options.policy(row) === true; } catch (error) { if (error instanceof AliasLogError) throw error; /* Refusal remains a refusal. */ }
   }
   options.check?.();
   if (!allowed) return { status: "policy" };
@@ -472,7 +472,7 @@ export class WorkListStore {
     if (looksSecret(canonicalJSON(row))) return false;
     const copy = structuredClone(row); Object.freeze(copy.fields); if (copy.source) Object.freeze(copy.source); Object.freeze(copy);
     let allowed = false;
-    try { allowed = await policy(copy) === true; } catch { /* Refusal remains a refusal. */ }
+    try { allowed = await policy(copy) === true; } catch (error) { if (error instanceof AliasLogError) throw error; /* Refusal remains a refusal. */ }
     this.checkBudget();
     return allowed;
   }

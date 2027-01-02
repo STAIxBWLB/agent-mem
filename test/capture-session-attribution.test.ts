@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
@@ -176,4 +177,20 @@ console.log(JSON.stringify({ captured: r.captured.length, appended }));`;
   expect(JSON.parse(child.stdout.toString())).toEqual({ captured: 0, appended: [] });
   // #199: the record publishes under a name 0.15.0 does not match, so it survives and the current version drains it.
   expect((await drain(f)).map(row => row.excerpt)).toEqual(["new-format pending"]);
+});
+
+test("a hook drain ends at an alias log that cannot be read and keeps what is left for a later hook (#1314)", async () => {
+  const f = fixture(), read = fs.readFileSync, stored: string[] = [];
+  for (const response of ["first capture", "second capture"]) await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Read", tool_response: response }, f.options);
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const pass = () => drainHookCaptures({ ...f.options, project: f.project }, (input, receipt) => { stored.push(input.excerpt!); return store.append(input, { receipt }); });
+  let left = 1;
+  const spy = spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
+    if (String(path).endsWith("aliases.jsonl") && left-- > 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    return read(path, ...rest);
+  }) as never);
+  try {
+    expect(await pass()).toEqual({ captured: [], blocked: 1 }); expect([stored, left]).toEqual([[], 0]);
+    expect((await pass()).captured.length).toBe(2); expect(stored.sort()).toEqual(["first capture", "second capture"]);
+  } finally { spy.mockRestore(); store.close(); }
 });

@@ -1,6 +1,7 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lifecycleStates } from "./lifecycle-log.ts";
+import { canonicalPath } from "./platform.ts";
 
 export const SHARD_SCHEMA = "agent-hub.memory.shard/v1";
 
@@ -38,10 +39,52 @@ export function appendAlias(base: string, input: { alias: string; key: string; a
   return op;
 }
 
-/** Every alias and unalias op in order (the full history); a malformed or unknown line is skipped, never fatal. */
+/** The alias log is there but cannot be read (#1314). The text holds no path, key or row, so a marked session and an MCP client see it as is. */
+export class AliasLogError extends Error {
+  readonly code: string | undefined;
+  /** `writing`: met by a call that can have saved something before, so it must not be repeated unchecked. */
+  constructor(code: string | undefined, writing = false) {
+    // refusal-by-design: world-action make the alias log readable before any project key is resolved.
+    super(`aliases.jsonl in the memory home cannot be read (${code ?? "unknown error"}), so renamed projects are unknown. Check that it is a regular file that you can read, then ${writing ? "check the current state before you repeat the call; part of it may have been saved" : "retry"}.`);
+    this.code = code;
+    this.name = "AliasLogError";
+  }
+}
+interface AliasWatch { base: string; error?: AliasLogError }
+/** The watches in use. A caller that is done with one only drops it. */
+const watches = new Set<WeakRef<AliasWatch>>();
+/** The error for a failed read of the home's log, which every watch on that home keeps. Some callers go on after one, as eviction does, which then keeps every Record. */
+export function aliasLogFailure(base: string, error: unknown): AliasLogError {
+  const failure = new AliasLogError((error as NodeJS.ErrnoException).code), home = watches.size ? canonicalPath(base) : base;
+  for (const ref of watches) { const watch = ref.deref(); if (!watch) watches.delete(ref); else if (watch.base === home) watch.error ??= failure; }
+  return failure;
+}
+/** A check that throws once any read of the home's log has failed since this call, also one whose caller went on. An intake makes it before each row it stores. */
+export function aliasWatch(base: string): () => void {
+  for (const ref of watches) if (!ref.deref()) watches.delete(ref);
+  const watch: AliasWatch = { base: canonicalPath(base) };
+  watches.add(new WeakRef(watch));
+  return () => { if (watch.error) throw watch.error; };
+}
+/** Runs `work`, then throws if a read of the home's log failed in it, also one that `work` survived. Its watch ends here, so a long run of calls leaves none to scan. */
+export function withAliasWatch(base: string, work: () => void): void {
+  const watch: AliasWatch = { base: canonicalPath(base) }, ref = new WeakRef(watch);
+  watches.add(ref);
+  try { work(); } finally { watches.delete(ref); }
+  if (watch.error) throw watch.error;
+}
+/**
+ * Every alias and unalias op in order (the full history); a malformed or unknown line is skipped, never fatal. Only a missing log means no aliases: one that is there
+ * but cannot be read is refused (#1314), because an aliased key would otherwise pass for a current one.
+ */
 export function listAliases(base: string): AliasLogOp[] {
   let text = "";
-  try { text = readFileSync(aliasLogPath(base), "utf8"); } catch { return []; }
+  try { text = readFileSync(aliasLogPath(base), "utf8"); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // A home that is a file has no log. In a home that is a directory the same error comes from a broken link.
+    if (code === "ENOENT" || code === "ENOTDIR" && !existsSync(`${base}/`)) return [];
+    throw aliasLogFailure(base, error);
+  }
   return parseAliases(text);
 }
 

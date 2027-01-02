@@ -21,7 +21,7 @@ import { drainHookCaptures, stageTranscriptCapture } from "./hook-spool.ts";
 import { recordIntakeCounts, recordRefusal, type RecordIntakeCounts, type RecordDropReason } from "./hook-record.ts";
 import { IngestRecordReader, recordMainHeader, type NativeRecordTurn } from "./ingest-records.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases, shardDir, shardKeyHash, shardMachineDir } from "./memory/shard.ts";
+import { AliasLogError, aliasWatch, effectiveAliases, shardDir, shardKeyHash, shardMachineDir } from "./memory/shard.ts";
 
 export type IngestKind = "codex" | "kimi" | "pi" | "qwen";
 export interface IngestOptions {
@@ -34,7 +34,7 @@ export interface IngestOptions {
 }
 export interface IngestReceipt {
   files: number; read: number; imported: number; skipped: number; spooled: number; remaining: boolean; errors: number;
-  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "unsupported_version" | "brief_unavailable";
+  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "aliases_unreadable" | "unsupported_version" | "brief_unavailable";
   /** Kimi sets this on every receipt. A retry cannot extend discovery past a limit. */
   unreachable?: boolean;
   discoveryLimit?: KimiDiscoveryLimit;
@@ -608,6 +608,8 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     result.reason ??= "source_bound";
   };
   const fail = (reason: NonNullable<IngestReceipt["reason"]>, remaining = false) => { result.errors++; result.reason ??= reason; result.remaining ||= remaining; };
+  /** An alias log that cannot be read stops every source, so it is the reason to show whatever else failed (#1314). */
+  const aliasFailure = (error: unknown) => { if (!(error instanceof AliasLogError)) return false; result.reason = "aliases_unreadable"; delete result.version; return true; };
   // An unsupported writer version explains its records better than the generic schema reason, so it replaces only that one; cursors and replay are untouched.
   // The version is screened by the current policy every time it would be reported, including one restored from a cursor written under an older policy.
   const unsupported = async (version: string, screen: (value: unknown) => Promise<boolean>) => {
@@ -619,9 +621,11 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     || options.files !== undefined && (!Array.isArray(options.files) || options.files.length > MAX_FILES || options.files.some(file => typeof file !== "string" || !isAbsolute(file) || file.includes("\0")))
     || options.since !== undefined && !Number.isFinite(Date.parse(options.since))) { fail("source_bound"); return result; }
   const since = options.since === undefined ? undefined : new Date(options.since).toISOString();
+  /** Whether the sources are still being read, so a failure between two of them leaves some. */
+  let unopened = false;
   let capture: CaptureStore | undefined, rotation: ReturnType<typeof lease> = undefined;
   try {
-    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), aliases = effectiveAliases(base);
+    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), steady = aliasWatch(base), aliases = effectiveAliases(base);
     const { maxFiles, maxRecords, maxDepth } = readIngestSettings(base);
     const aliasStamp = JSON.stringify([...aliases].sort()), requested = memoryProjectKey(cwd, { repositoryIsolation: true }), project = aliases.get(requested) ?? requested;
     const policyOptions = configuredPolicyOptions(base, cwd, options.policy);
@@ -630,7 +634,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const scopes = new Map<string, Scope>();
     // #778: a source attributed to this project keeps its cursors (skip state, cutoffs, rotation) before any row is admitted, outside the shard.
     let owned = () => {};
-    const guard = () => { if (JSON.stringify([...effectiveAliases(base)].sort()) !== aliasStamp) throw new Error("scope changed"); };
+    const guard = () => { steady(); if (JSON.stringify([...effectiveAliases(base)].sort()) !== aliasStamp) throw new Error("scope changed"); };
     const scopeOf = (value: unknown): Scope => {
       if (typeof value !== "string" || !isAbsolute(value)) return "unknown";
       if (scopes.has(value)) return scopes.get(value)!;
@@ -657,7 +661,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     };
     if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
     else if (existsSync(pendingDir)) { privateDirectory(pendingDir); directory = pendingDir; }
-    const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
+    const store = (): CaptureStore => { steady(); if (!capture) materialize(); return capture!; };
     /** #839 B2: Kimi `state.json` title (titleKind custom or generated; `replaceable` is first-prompt text, never a title). */
     const kimiTitle = async (metadata: Record<string, any>, canonical: string) => {
       const title = typeof metadata.title === "string" ? metadata.title.trim() : "";
@@ -670,7 +674,9 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       try { if (marker && readFileSync(marker, "utf8") === digest) return; } catch { /* not handled yet */ }
       const handled = () => { const target = join(store().dir, "ingest", `${hash(`kimi-title\n${canonical}`)}.title`); writeFileSync(target + ".tmp", digest, { mode: 0o600 }); renameSync(target + ".tmp", target); };
       const input: CaptureInput = { project, agent: "kimi", event: "Title", excerpt: title, at, session };
-      if (looksSecret(stripPrivateSpans(title)) || !await policy.screen(input)) { result.skipped++; if (capture) handled(); return; }
+      const allowed = !looksSecret(stripPrivateSpans(title)) && await policy.screen(input);
+      guard();
+      if (!allowed) { result.skipped++; if (capture) handled(); return; }
       const appended = store().append(input, { receipt: digest });
       if ("spooled" in appended) result.spooled++; else if (appended.already) result.skipped++; else result.imported++;
       if (!("spooled" in appended)) handled();
@@ -777,12 +783,13 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     };
     let attempted = 0, unfinished = tour.scope === "own";
     let hasUnreadInput = false;
+    unopened = true;
     for (const { file, id: sourceId } of ordered) {
       if (budget <= 0 || records >= maxRecords) break;
       if (attempted && current) prepareBrief(attempted === 1);
       attempted++;
       const errorsBefore = result.errors;
-      let sourceRemaining = false, progressed = false;
+      let sourceRemaining = false, progressed = false, stopped = false;
       let fd: number | undefined, cursor: ReturnType<typeof lease> = undefined;
       try {
         fd = publicFile(file);
@@ -880,7 +887,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
               if (!stagedReceipts.has(pending.receipt)) stagedReceipts.set(pending.receipt, { fresh: !pending.duplicate, checked: false, current });
               if (!pending.duplicate) freshThisCall.add(pending.receipt);
             }
-            if (stagedReceipts.size) await drainHookCaptures({ cwd, base, project, policy: options.policy }, (input, receipt, appendOptions) => {
+            if (stagedReceipts.size) await drainHookCaptures({ cwd, base, project, policy: options.policy, stopAtAliasLog: true }, (input, receipt, appendOptions) => {
               const staged = stagedReceipts.get(receipt);
               staged?.current();
               const appended = store().append(input, appendOptions);
@@ -1019,7 +1026,10 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         }
         progressed = position.offset > from;
         if (position.offset < initial.size) sourceRemaining = true;
-      } catch { fail("source_unavailable", true); }
+      } catch (error) {
+        stopped = aliasFailure(error); fail("source_unavailable", true);
+        if (stopped) break;
+      }
       finally {
         try { cursor?.close(); }
         finally {
@@ -1036,10 +1046,13 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             tour.identity = ring[covered++]!.id; tour.offset++;
           }
           tour.scope = unfinished ? "own" : "unknown";
-          rotation.save(tour);
+          if (!stopped) rotation.save(tour); // The next run visits this source first again.
         }
       }
     }
+    unopened = false;
+    // Nothing more is stored for a project that is no longer certain.
+    if (result.reason === "aliases_unreadable") return result;
     const completeTour = tour.offset >= candidates.length;
     if (kind === "kimi" && options.files === undefined && directory === undefined) {
       // Without a saved position, unread input stalls rotation (#985). An error on a
@@ -1049,7 +1062,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
     // Also recover a cache made unavailable by an earlier interrupted ingest, even at EOF.
     prepareBrief(!preparedThrough, true);
-  } catch { fail("scope_changed"); }
+  } catch (error) { fail("scope_changed", aliasFailure(error) && unopened); }
   finally { try { rotation?.close(); } finally { capture?.close(); } }
   return result;
 }

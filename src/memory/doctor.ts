@@ -73,6 +73,8 @@ export interface DoctorOptions {
   /** #732: process-table and PATH discovery for live library-host writers; without it doctor reports no live roots. */
   writerDiscovery?: import("./sync-placement-writer-listing.ts").PlacementWriterDiscovery;
   home: string; homeSource: string; cwd: string; project: string; aliases: readonly string[]; now: number;
+  /** #1314: why the alias log cannot be read. The project is then not known for certain, so every check of it is unavailable for that reason. */
+  aliasFailure?: Error;
   /** Test seam for setup path resolution; the CLI uses the process environment. */
   env?: Readonly<Record<string, string | undefined>>;
   /** Opens this project's curated store on `base`, the way the other person reads do (a split home through its project shard). Doctor passes a private scratch base, never the live home. */
@@ -447,6 +449,7 @@ export function captureHint(cli: Cli, registered: boolean, state: CaptureState, 
  * An other-shard database that is busy, missing rows table or unreadable makes the machine-wide state `unknown` (not `never`) and is not an error.
  */
 function captureSection(settings: ReturnType<typeof doctorSettings>, options: DoctorOptions, suiteManagedTargets: ReadonlySet<string>): Section {
+  if (options.aliasFailure) return unavailable(message(options.aliasFailure));
   const { setting } = settings;
   const staleMs = setting("doctor.capture_stale_ms", CAPTURE_STALE_MS);
   const keys = [options.project, ...options.aliases];
@@ -802,6 +805,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     try { layout = layoutOf(options.home); } catch (error) { throw new Error(`the memory profile cannot be read: ${message(error)}`); }
     const refusal = placementRuntimeRefusal(options.home);
     if (refusal) throw Error(refusal);
+    if (options.aliasFailure) throw options.aliasFailure;
     sweepStaleScratch(undefined, undefined, undefined, undefined, setting);
     options.afterScratch?.(scratch);
     const budget = { bytes: 0 };
@@ -830,6 +834,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
   await tick();
   let candidates: Section;
   try {
+    if (options.aliasFailure) throw options.aliasFailure;
     const summary = pendingSummary(options.home, [options.project, ...options.aliases], options.now, true, undefined, settings.timing);
     candidates = summary === null ? unavailable("candidates.db exists but cannot be read")
       : { status: summary.dueWithin7Days ? "attention" : "ok", ...summary, ...(summary.dueWithin7Days ? { hint: "run amem review walk" } : {}) };

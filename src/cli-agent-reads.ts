@@ -3,7 +3,7 @@ import { memoryDetailText, memoryRecordText, memoryScoresText, memoryTableText, 
 import { RECALL_BUSY_MESSAGE, readContention, type View } from "./memory/store.ts";
 import { type CapacityReport } from "./memory/capacity.ts";
 import { capacityText } from "./memory/capacity-text.ts";
-import { PlacementRealmRefusal } from "./memory/shard.ts";
+import { AliasLogError, PlacementRealmRefusal } from "./memory/shard.ts";
 import { createMemoryMcp } from "./mcp-memory.ts";
 import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
 import { memoryHome } from "./memory/home.ts";
@@ -139,7 +139,7 @@ function route(parsed: ParsedCommand, argv: readonly string[]): ReadCall | undef
 /** Every failure of a read served by the MCP handlers, as the marked session may see it. */
 function readFailure(error: unknown): never {
   if(safeProfileLockMessage(error))throw error;
-  if (error instanceof PlacementRealmRefusal) throw new AgentReadFailure(error.message);
+  if (error instanceof PlacementRealmRefusal || error instanceof AliasLogError) throw new AgentReadFailure(error.message);
   if (error instanceof MemorySettingsError) throw new AgentReadFailure(error.clientText);
   // #866: a retryable, content-free contention refusal names its cause and next step instead of read_failed.
   if (readContention(error)) throw new AgentReadFailure(RECALL_BUSY_MESSAGE);

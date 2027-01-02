@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, realpathSync as realPathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import * as fs from "node:fs";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
@@ -1004,6 +1005,27 @@ test("#839 B2: a Kimi main-agent compaction becomes one Compact row of its raw s
   await ingestTranscript("kimi", { ...f, files: [file] });
   expect(rows(f).filter(row => row.event === "Title").map(row => row.excerpt)).toEqual(["Invented kimi title", "Renamed invented"]);
   expect(rows(f).filter(row => row.event === "Compact")).toHaveLength(1);
+});
+
+test("#1314: once the alias log cannot be read, no title or row of any later session is stored", async () => {
+  const read = fs.readFileSync, append = CaptureStore.prototype.append; let stopped = 0;
+  for (let reads = 1; reads <= 16; reads++) {
+    const f = fixture(), files = ["one", "two"].map(name => {
+      const { session } = kimiSession(f, { title: `Invented title ${name}`, titleKind: "custom" }), moved = join(f.root, `kimi-${name}`);
+      writeFileSync(join(session, "agents", "main", "wire.jsonl"), line({ type: "metadata", protocol_version: "1.5" }) + line(kimiCompaction(`Invented summary ${name}.`)));
+      renameSync(session, moved); return join(moved, "agents", "main", "wire.jsonl");
+    });
+    let left = reads, failed = false, late = 0;
+    const spies = [spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
+      if (String(path).endsWith("aliases.jsonl") && left-- <= 0) { failed = true; throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" }); }
+      return read(path, ...rest);
+    }) as never), spyOn(CaptureStore.prototype, "append").mockImplementation(function (this: CaptureStore, ...args: never[]) { if (failed) late++; return (append as (...args: never[]) => never).apply(this, args); } as never)];
+    let result; try { result = await ingestTranscript("kimi", { ...f, files }); } finally { for (const spy of spies) spy.mockRestore(); }
+    expect([reads, late, result.reason]).toEqual([reads, 0, failed ? "aliases_unreadable" : undefined]);
+    // Only the check after the last row leaves nothing to read.
+    if (failed) { stopped++; expect(result.remaining).toBe(result.imported < 4); }
+  }
+  expect(stopped).toBeGreaterThan(3);
 });
 
 test("#839 B2: a replaceable Kimi title, a sub-agent compaction, a secret or a private span past character 2000 leave no summary text", async () => {

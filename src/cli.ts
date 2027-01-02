@@ -30,7 +30,7 @@ import { deterministicRowScreen } from "./memory/sync-screen.ts";
 import { VaultPromoteRefusal } from "./memory/vmem-client.ts";
 import { vaultCandidates, vaultCandidatesText, vaultCandidatesAllText } from "./memory/vault.ts";
 import type { IngestKind, IngestReceipt } from "./ingest.ts";
-import { KIMI_DISCOVERY_HINTS, kimiRetry } from "./memory/kimi-ingest.ts";
+import { ingestRetry, KIMI_DISCOVERY_HINTS } from "./memory/kimi-ingest.ts";
 import { importClaudeMemCapture, importClaudeMemWorkState } from "./memory/import.ts";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { types } from "node:util";
@@ -49,7 +49,7 @@ import { CandidateStore, candidateInputId, candidateTargetRevision, type Candida
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback } from "./memory/curated-read.ts";
 import { DECAY_DAYS_ERROR, DECAY_IDS_ERROR, normalizeDecayIds, validDecayWindow } from "./memory/decay-input.ts";
-import { aliasedKeys, appendAlias, appendUnalias, listAliases, PlacementRealmRefusal, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
+import { aliasedKeys, AliasLogError, appendAlias, appendUnalias, listAliases, PlacementRealmRefusal, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { compareProjectKeys } from "./memory/project-compare.ts";
 import { projectComparisonText } from "./memory/project-compare-text.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
@@ -213,7 +213,8 @@ function resolveAdmissionProject(home: string, cwd: string, input: string): stri
       });
       if (git.status !== 0 || !git.stdout.trim()) throw new Error("Git project unavailable");
       return resolveAlias(home, memoryProjectKey(directory, { strictGitErrors: true, repositoryIsolation: true }));
-    } catch {
+    } catch (error) {
+      if (error instanceof AliasLogError) throw error;
       throw new AgentUsageError("--admit . requires a readable Git project in the current directory. Run from that project or pass its canonical project key.");
     }
   }
@@ -595,7 +596,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     }
     // #1129: configured defaults are read before the marked read itself; the client text names file, key and range, never a value.
     if (marked && error instanceof MemorySettingsError) throw new AgentReadFailure(error.clientText);
-    if (marked && error instanceof RemoteRealmRefusal) throw error;
+    if (marked && (error instanceof RemoteRealmRefusal || error instanceof AliasLogError)) throw error;
     // #866/#887: the one CLI contention decision, for a marked or a person read alike: the fixed, content-free retryable
     // read_busy message, never read_failed or a raw lock error. A marked session keeps an existing RecallBusyError on every
     // command (consolidate raises it from its fenced read); only the conversion of a raw lock is limited to read commands.
@@ -733,7 +734,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       }
       const result = await ingestHost(kind, { cwd: context.cwd ?? process.cwd(), base: memoryHome(context.env ?? process.env), env: context.env ?? process.env,
         ...(transcript ? { transcript } : {}), ...(typeof parsed.options["--since"] === "string" ? { since: parsed.options["--since"] as string } : {}) });
-      return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind, result as IngestReceipt, outputStyle(context, parsed.options), reportWidth(context));
+      return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind, result as IngestReceipt, outputStyle(context, parsed.options), reportWidth(context),
+        typeof parsed.options["--since"] === "string" ? parsed.options["--since"] : undefined);
     }
     const { ingestTranscript } = await import("./ingest.ts");
     const thread = kind === "codex" ? await codexThread(context) : undefined;
@@ -1369,8 +1371,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const remoteMove = !currentSuccessorBinding(where.home) && purgePublicationRefusal(where.home)
       ? { status: "remote-move-required", remote: "unreached", next: PURGE_REMOTE_MOVE } as const
       : undefined;
-    const project = boundProject();
-    const report = await doctorReport({ includeSettingNames: actor === "person", home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
+    let project: string, aliases: string[] = [], aliasFailure: AliasLogError | undefined;
+    try { project = boundProject(); aliases = aliasedKeys(where.home, project); }
+    catch (error) { if (!(error instanceof AliasLogError)) throw error; project = memoryProjectKey(policyCwd); aliasFailure = error; }
+    const report = await doctorReport({ ...(aliasFailure ? { aliasFailure } : {}), includeSettingNames: actor === "person", home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases, now: Date.now(),
       openCurated: (base, settings) => curatedStoreAt(base, project, { deferPromotions: true, ...settings } as StoreOptions), writerDiscovery: placementDiscovery(context) });
     const payload = remoteMove ? { ...report, purge: remoteMove } : report;
     if (options["--json"]) return doctorOut(payload, JSON.stringify(payload, null, 2));
@@ -2256,7 +2260,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   if (sub === "project" && parsed.path[1] === "keep-separate") {
     // #581: end a project-key transition for this directory without joining the keys. Preview without --confirm.
     const home = memoryHome(), key = transitionKey(policyCwd);
-    const transition = projectTransition(home, policyCwd, key, previous => curatedCount(home, previous, shardDir));
+    const transition = projectTransition(home, policyCwd, key, previous => curatedCount(home, previous, shardDir), true);
     if (!transition) throw new NoTransitionRefusal("no project key transition for this directory: nothing to keep apart. Run amem status to see the bound project.");
     if (options["--confirm"] !== true) {
       const preview = { preview: true, previousKey: transition.previousKey, key: transition.key, previousCuratedNotes: transition.previousCuratedNotes, file: rootsLogPath(home), confirmCommand: "amem project keep-separate --confirm" };
@@ -2837,6 +2841,7 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     source_bound: "review the native source size and supported discovery bounds before retrying",
     cursor_busy: "wait for the active ingest writer, then ingest again",
     brief_unavailable: "retry ingest to prepare the startup brief from stored capture; if it repeats, look for an unsafe brief-capture*.json.tmp in the project's machine directory",
+    aliases_unreadable: "check that aliases.jsonl in the memory home is a regular file that you can read, then ingest again; renamed projects are unknown without it",
     scope_changed: "run ingest again from the same repository after its scope is stable",
     schema_or_time: "check the native transcript format and timestamps; unreadable records were skipped",
     unsupported_version: "check the reported writer version against the supported ingest contract before retrying",
@@ -2859,7 +2864,7 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     if (action) report.bullet(state === "attention" ? "warn" : "absent", action);
     if (limit) report.bullet("warn", limit + (result.remaining ? " Run the same ingest command again to finish reachable work." : " Repeating this command cannot extend discovery."));
   }
-  if (result.remaining || reason === "cursor_busy" || reason === "scope_changed") report.next(kind === "kimi" ? kimiRetry(since) : `amem ingest ${kind}`);
+  if (result.remaining || reason === "cursor_busy" || reason === "scope_changed") report.next(ingestRetry(kind, since));
   report.line(""); report.line(`Summary: ${result.imported} imported, ${result.skipped} skipped, ${result.errors} errors`);
   return report.render(s.color).join("\n");
 }

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { effectiveAliases } from "./aliases.ts";
+import { AliasLogError, effectiveAliases } from "./aliases.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { lazyModule } from "./lazy-module.ts";
 import { realPath } from "./platform.ts";
@@ -81,8 +81,8 @@ function joined(aliases: Map<string, string>, a: string, b: string): boolean {
   return (aliases.get(a) ?? a) === (aliases.get(b) ?? b);
 }
 
-/** The transition for this root, if its recorded key differs from `key` and nothing joins or keeps them apart. Never throws. */
-export function projectTransition(home: string, dir: string, key: string, countCurated?: (key: string) => number | null): ProjectTransition | undefined {
+/** The transition for this root, if its recorded key differs from `key` and nothing joins or keeps them apart. Never throws, but `strict` refuses an alias log that cannot be read (#1314). */
+export function projectTransition(home: string, dir: string, key: string, countCurated?: (key: string) => number | null, strict = false): ProjectTransition | undefined {
   try {
     const line = readRootBindings(home).get(rootHash(dir));
     if (!line || line.key === key) return undefined;
@@ -90,7 +90,7 @@ export function projectTransition(home: string, dir: string, key: string, countC
     let previousCuratedNotes: number | null = null;
     try { previousCuratedNotes = countCurated ? countCurated(line.key) : null; } catch { previousCuratedNotes = null; }
     return { state: "project_transition", previousKey: line.key, key, previousCuratedNotes, aliasCommand: aliasCommandFor(line.key, key), keepCommand: KEEP_COMMAND };
-  } catch { return undefined; }
+  } catch (error) { if (strict && error instanceof AliasLogError) throw error; return undefined; }
 }
 
 export function transitionNotice(t: ProjectTransition): string {
