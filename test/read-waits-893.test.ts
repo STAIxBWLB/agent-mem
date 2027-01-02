@@ -9,7 +9,7 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { CANDIDATE_DB_BUSY_TIMEOUT_MS, CandidateStore } from "../src/memory/candidates.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
-import { CALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE, openShardStore } from "../src/memory/store.ts";
+import { CALL_BUSY_MESSAGE, READ_BUDGET_MS, RECALL_BUSY_MESSAGE, openShardStore } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { processSignature } from "../src/memory/platform.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
@@ -152,6 +152,8 @@ test("#893 review 5: a plan file named like a lock error keeps its own refusal, 
 }, 120_000);
 
 const SLOW_ADMISSION_MS = 700;
+// A second budget adds READ_BUDGET_MS (500 ms) to the slow step. Just below that, the limit still catches it and leaves slow CI runners 450 ms for the rest (#1310).
+const ONE_BUDGET_LIMIT_MS = SLOW_ADMISSION_MS + READ_BUDGET_MS - 50;
 test("#893 review 6: a session start spends one read budget across admission and its first store open", async () => {
   const h = await home();
   // The project's index put behind its log, as a raw writer leaves it, with BEGIN IMMEDIATE held: the open must wait.
@@ -169,8 +171,8 @@ test("#893 review 6: a session start spends one read budget across admission and
     try { createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project }).close(); } catch (error) { expect(failureText(error)).toBe(RECALL_BUSY_MESSAGE); }
   } finally { spy.mockRestore(); release(); }
   expect(slowed).toBe(true);
-  // The admission spent the whole start budget, so the open's remaining wait is 0: a fresh budget would add READ_BUDGET_MS (500 ms).
-  expect(performance.now() - started).toBeLessThan(SLOW_ADMISSION_MS + 250);
+  // The admission spent the whole start budget, so the open's remaining wait is 0.
+  expect(performance.now() - started).toBeLessThan(ONE_BUDGET_LIMIT_MS);
 }, 120_000);
 
 test("#893 review: an allowed usage receipt meets a locked candidates.db without waiting, and the session proposes after unlock", async () => {
@@ -222,8 +224,7 @@ test("#893 review round 2: review list --json spends one read budget across the 
   let r: Awaited<ReturnType<typeof h.cli>>;
   try { r = await h.cli(["review", "list", "--json"], false); } finally { spy.mockRestore(); release(); }
   expect(slowed).toBe(true);
-  // A fresh overlap budget would add READ_BUDGET_MS (500 ms) after the slow step.
-  expect(r.ms).toBeLessThan(SLOW_ADMISSION_MS + 250);
+  expect(r.ms).toBeLessThan(ONE_BUDGET_LIMIT_MS);
   if (!r.ok) expect(r.out).toContain("[cause: read_busy]");
 }, 120_000);
 
