@@ -1,36 +1,34 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { appendFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PLACEMENT_CHECKPOINT_DIR, PLACEMENT_CHECKPOINT_INTENT } from "../src/memory/sync-placement-checkpoint-format.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
+import { acquireMutation } from "../src/memory/mutation.ts";
+import { PlacementRealmRefusal, resolveShardProfile, resolveStrictShardProfile, shardDir } from "../src/memory/shard.ts";
+import { createPlacementRecord } from "../src/memory/sync-placement-journal-format.ts";
+import * as storage from "../src/memory/sync-placement-journal-storage.ts";
+import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
+import { PROFILE_CHANGED_ATTEMPTS } from "../src/memory/sync-placement-realm-effective.ts";
 import { REALM_EXTENSION_LOG } from "../src/memory/sync-placement-realm-extension-storage.ts";
 import * as history from "../src/memory/sync-placement-writer-history.ts";
+import { SharedWriterRevisionError } from "../src/memory/sync-placement-writer-revision-format.ts";
 import { closeInventoryFixtures, digest, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
 // #874 (B): a sealed-profile read that straddles a renewal phase change retries a bounded number of times, only on `changed`.
-const real = { ...history };
+const readAnchors = history.readProfileWriterAnchors;
 let script: (InstanceType<typeof SharedWriterRevisionError>["code"] | (() => void) | undefined)[] = [];
 let calls = 0;
-mock.module("../src/memory/sync-placement-writer-history.ts", () => ({
-  ...real,
-  readProfileWriterAnchors: (...args: Parameters<typeof real.readProfileWriterAnchors>) => {
-    const step = script[calls++];
-    if (typeof step === "string") throw new SharedWriterRevisionError(step);
-    const anchors = real.readProfileWriterAnchors(...args);
-    step?.();
-    return anchors;
-  },
-}));
-// Bun 1.5 evaluates modules again per test file once a file mocks one. Take the error class from the same
-// module instance the source under test loads, so its instanceof check sees the scripted `changed` (#1065).
-const { SharedWriterRevisionError } = await import("../src/memory/sync-placement-writer-revision-format.ts");
-const { acquireMutation } = await import("../src/memory/mutation.ts");
-const { applyRealmAdmission } = await import("../src/memory/sync-placement-realm-admission.ts");
-const storage = await import("../src/memory/sync-placement-journal-storage.ts");
-const { createPlacementRecord } = await import("../src/memory/sync-placement-journal-format.ts");
-const { PlacementRealmRefusal, resolveShardProfile, resolveStrictShardProfile, shardDir } = await import("../src/memory/shard.ts");
-const { PROFILE_CHANGED_ATTEMPTS } = await import("../src/memory/sync-placement-realm-effective.ts");
+// A spy, not `mock.module`: Bun 1.5 evaluates source modules again in every later test file once a loaded module is mocked,
+// and a lazy `require()` can then keep the old instance, out of reach of that file's hooks (#1304).
+const anchorsSpy = spyOn(history, "readProfileWriterAnchors").mockImplementation((...args) => {
+  const step = script[calls++];
+  if (typeof step === "string") throw new SharedWriterRevisionError(step);
+  const anchors = readAnchors(...args);
+  step?.();
+  return anchors;
+});
+afterAll(() => { anchorsSpy.mockRestore(); });
 
 afterEach(() => { script = []; calls = 0; closeInventoryFixtures(); });
 

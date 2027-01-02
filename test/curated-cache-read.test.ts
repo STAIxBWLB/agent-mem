@@ -34,7 +34,8 @@ for (const surface of ["home", "curated"]) test(`${surface} floor admission neve
   f.publish(f.now, "selected", f.now + 1);
   expect(readCuratedBriefCache({ ...f.options, now: f.now + 1 }).reason).toBe("curated cache stale");
   chmodSync(file, 0o644); expect(readCuratedBriefCache(f.options).reason).toBe("curated cache stale");
-  writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface, minReader: "99.0.0", since: "fixture" }]));
+  // One digit longer than the admitted floor: the floor cache does not see a same-size rewrite within one stat tick (#1304).
+  writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface, minReader: `9${f.options.supportingRelease}`, since: "fixture" }]));
   expect(readCuratedBriefCache(f.options).reason).toBe("floor: upgrade amem");
   writeFileSync(join(f.base, "formats.json"), "invalid");
   expect(readCuratedBriefCache(f.options).reason).toBe("floor: amem doctor");
