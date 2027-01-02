@@ -321,18 +321,20 @@ test("#1121 a store the import creates settles the cutoff before anything is app
 test("#1314 a claude-mem capture import stores nothing after the alias log could not be read", async () => {
   const late: number[] = []; let failures = 0;
   for (let reads = 0; reads < 60; reads++) {
-    const f = captureFixture(); f.alias(); f.addObservation("old/app", "first row"); f.addObservation("old/app", "second row"); f.addObservation("old/app", "third row"); f.db.close();
+    const f = captureFixture(); f.alias(); f.addObservation("old/app", "first row"); f.addObservation("old/app", "second row"); f.addObservation("old/app", "third row"); f.addObservation("old/app", "withheld row"); f.db.close();
+    const opts = { ...f.opts, policy: { piiPatterns: ["withheld"] } };
     const past = CAPTURE_NOW - 120 * CAPTURE_DAY, old = new CaptureStore({ memoryDir: f.base, project: f.opts.project, cwd: f.cwd, now: () => past });
     old.append({ project: f.opts.project, agent: "claude", event: "Record", excerpt: "amem: decision | - | old", at: new Date(past).toISOString() } as never); old.close();
-    let left = reads, before: number | undefined;
+    let left = reads, before: number | undefined, done = false;
     const count = () => { const db = new Database(join(shardDir(f.base, f.opts.project), "machine", machineId(f.base).id, "capture.db"), { readonly: true }); try { return (db.query("SELECT count(*) AS n FROM rows WHERE agent = 'claude-mem'").get() as { n: number }).n; } finally { db.close(); } };
     const spy = spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
       if (String(path).endsWith("aliases.jsonl") && left-- === 0) { before = 0; before = count(); throw Object.assign(new Error("EIO: fixture"), { code: "EIO" }); }
       return originalReadFileSync(path, ...rest);
     }) as never);
-    try { await importClaudeMemCapture(f.opts).catch(() => {}); } finally { spy.mockRestore(); }
-    if (before === undefined) break;
-    failures++; if (count() > before) late.push(reads);
+    try { await importClaudeMemCapture(opts).then(() => { done = true; }, () => {}); } finally { spy.mockRestore(); }
+    if (before === undefined) { expect(done).toBe(true); break; }
+    // The next run reads the row of the failure again, and each admitted row is there once.
+    failures++; if (done || count() > before || (await importClaudeMemCapture(opts)).read < (before ? 5 - before : 4) || count() !== 3) late.push(reads);
   }
   expect([late, failures > 3, failures < 60]).toEqual([[], true, true]);
 }, 60_000);

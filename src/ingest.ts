@@ -789,7 +789,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       if (attempted && current) prepareBrief(attempted === 1);
       attempted++;
       const errorsBefore = result.errors;
-      let sourceRemaining = false, progressed = false;
+      let sourceRemaining = false, progressed = false, stopped = false;
       let fd: number | undefined, cursor: ReturnType<typeof lease> = undefined;
       try {
         fd = publicFile(file);
@@ -1027,8 +1027,8 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         progressed = position.offset > from;
         if (position.offset < initial.size) sourceRemaining = true;
       } catch (error) {
-        const stop = aliasFailure(error); fail("source_unavailable", true);
-        if (stop) break;
+        stopped = aliasFailure(error); fail("source_unavailable", true);
+        if (stopped) break;
       }
       finally {
         try { cursor?.close(); }
@@ -1046,7 +1046,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             tour.identity = ring[covered++]!.id; tour.offset++;
           }
           tour.scope = unfinished ? "own" : "unknown";
-          rotation.save(tour);
+          if (!stopped) rotation.save(tour); // The next run visits this source first again.
         }
       }
     }

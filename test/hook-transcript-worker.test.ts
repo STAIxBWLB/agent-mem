@@ -406,23 +406,27 @@ test("#1314 a hook stores nothing more after its worker could not read the alias
       writeFileSync(preload, `import {appendFileSync,readFileSync} from 'node:fs';
 const note=text=>appendFileSync(${JSON.stringify(log)},text+'\\n');let left=${reads};
 globalThis.__aliasRead=()=>{if(process.argv.some(arg=>arg.endsWith('session-brief-worker.ts'))&&left--===0){note('FAIL');throw Object.assign(new Error('EIO: i/o error'),{code:'EIO'});}};
-globalThis.__append=()=>note('APPEND');
+globalThis.__append=()=>note('APPEND');globalThis.__brief=()=>note('APPEND BRIEF');
 const spawn=Bun.spawn.bind(Bun);Bun.spawn=(argv,options)=>Array.isArray(argv)&&String(argv[2]).endsWith('session-brief-worker.ts')?spawn([argv[0],argv[1],'--preload',${JSON.stringify(preload)},...argv.slice(2)],options):spawn(argv,options);
 Bun.plugin({name:'alias-fault',setup(builder){
  const change=(filter,...pairs)=>builder.onLoad({filter},({path})=>{let contents=readFileSync(path,'utf8');for(const [anchor,next] of pairs){if(contents.split(anchor).length!==2)throw Error('alias fault anchor changed');contents=contents.replace(anchor,next);}return {loader:'ts',contents};});
  change(/[/]memory[/]aliases\\.ts$/,['  try { text = readFileSync(aliasLogPath(base), "utf8"); }','  try { (globalThis as any).__aliasRead(); text = readFileSync(aliasLogPath(base), "utf8"); }']);
  // The drain at a publication waits for the worker here, so that it always runs before the final one.
- change(/[/]session-brief-worker\\.ts$/,['        const appended = store!.append(input, appendOptions);','        (globalThis as any).__append(); const appended = store!.append(input, appendOptions);'],['      if (!waitForReady && (!receiptReady || !captureReady)) return false;\\n','']);
+ change(/[/]session-brief-worker\\.ts$/,['        const appended = store!.append(input, appendOptions);','        (globalThis as any).__append(); const appended = store!.append(input, appendOptions);'],['      if (!waitForReady && (!receiptReady || !captureReady)) return false;\\n',''],['            buildCaptureBriefCache(store, {','            (globalThis as any).__brief(); buildCaptureBriefCache(store, {']);
 }});
 `);
-      writeFileSync(transcript, ["one", "two"].map(title => JSON.stringify({ type: "ai-title", aiTitle: title, timestamp: new Date().toISOString() }) + "\n").join(""));
+      writeFileSync(transcript, ["one", "two"].map(title => JSON.stringify({ type: "system", subtype: "away_summary", content: title, timestamp: new Date().toISOString() }) + "\n").join(""));
       await f.seed();
+      // An expired Record makes each append read the log for eviction too.
+      const past = Date.now() - 120 * 86_400_000, old = new CaptureStore({ memoryDir: f.base, project: f.project, now: () => past });
+      old.append({ project: f.project, agent: "claude", event: "Record", excerpt: "amem: decision | - | old", at: new Date(past).toISOString() } as never); old.close();
+      writeFileSync(join(f.base, "aliases.jsonl"), "");
       for (const text of ["first pending", "second pending"]) await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Read", tool_response: text }, { cwd: f.cwd, base: f.base });
       const result = f.runFunctional("Stop", { transcript_path: transcript }, { BUN_OPTIONS: `--preload=${preload}` });
       expect(result.exitCode, result.stderr.toString()).toBe(0);
       const events = readFileSync(log, "utf8").trim().split("\n"), failed = events.indexOf("FAIL");
-      if (failed < 0) { expect([reads, events.filter(event => event === "APPEND").length > 1, events]).toEqual([reads, true, events]); break; }
-      failures++; if (events.slice(failed).includes("APPEND")) late.push(reads);
+      if (failed < 0) { expect([reads, events.filter(event => event === "APPEND").length > 1 && events.includes("APPEND BRIEF"), events]).toEqual([reads, true, events]); break; }
+      failures++; if (events.slice(failed).some(event => event.startsWith("APPEND"))) late.push(reads);
     } finally { f.close(); }
   }
   expect([late, failures > 3, failures < 25]).toEqual([[], true, true]);

@@ -14,7 +14,7 @@ import { outsideCountPlanIsBounded } from "./capture-plan.ts";
 import { captureAttribution, legacySummaryReceipt, normalizeCaptureFields, RecordNormalizationRefusal, SESSION_KEY, TRANSCRIPT_CAPTURE_EVENTS, type CaptureFields } from "./capture-input.ts";
 export { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS } from "./capture-input.ts";
 import { memoryBase } from "./home.ts";
-import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash, shardMachineDir } from "./shard.ts";
+import { aliasWatch, captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash, shardMachineDir } from "./shard.ts";
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
@@ -572,22 +572,27 @@ export class CaptureStore {
       return { spooled: true };
     }
     const spoolId = receipt === undefined ? null : spoolKey(receipt);
+    let steady: (() => void) | undefined, committed: CaptureAppend;
     try {
       this.drain(); // replay earlier spooled rows first, so row ids stay in hook order
       // The row and its running byte count commit or roll back together: a lock after the INSERT cannot spool a duplicate.
       const result = this.db.transaction((): CaptureAppend => {
         return this.insertRow(row, spoolId, legacySpoolId, receipt, legacy);
       }).immediate();
+      // A row with a receipt comes from an intake that can read it again, so that caller must not pass it by (#1314).
+      if (receipt !== undefined) steady = aliasWatch(this.base);
       if ("id" in result && (row.event === "Record" || row.event === "Recap" || row.event === "Compact")) this.briefCommitId = Math.max(this.briefCommitId, result.id);
       try { this.evict(); } catch (error) {
         if (!lockError(error)) throw error; // the row is already committed; a locked eviction simply resumes on a later append
       }
-      return result;
+      committed = result;
     } catch (error) {
       if (!lockError(error)) throw error;
       this.spool(row, receipt, legacySpoolId);
       return { spooled: true };
     }
+    steady?.(); // Outside the lock handling above: an EBUSY on the alias log is no lock on this store.
+    return committed;
   }
 
   /** Imported rows need a watermark check under the same writer lock as the insert. A busy import retries from its cursor. */
@@ -602,7 +607,9 @@ export class CaptureStore {
       return row.at > prunedThrough(this.db) && !this.insertRow(row, spoolId).already;
     }).immediate();
     if (added) {
+      const steady = aliasWatch(this.base);
       try { this.evict(); } catch (error) { if (!lockError(error)) throw error; }
+      steady();
     }
     return added ? "added" : "skipped";
   }

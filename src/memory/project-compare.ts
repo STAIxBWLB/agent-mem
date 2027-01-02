@@ -196,7 +196,7 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     }
     const index = unreadable.some(item => item.endsWith("curated index"));
     return result("cannot-decide", effect,
-      index ? `A curated index could not be proved current: it may be missing or behind its logs, or a writer may be mid-change. Wait for running syncs and writers, or rebuild the index by key with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
+      index ? `${aliasesUnknown ? "First make aliases.jsonl in the memory home a regular file that you can read, because a cross-project read refuses without it. " : ""}A curated index could not be proved current: it may be missing or behind its logs, or a writer may be mid-change. Wait for running syncs and writers, or rebuild the index by key with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
         : "Fix access to the named evidence or wait for running writers to finish, then compare again; amem doctor reports home health.", [retry]);
   }
   if (joined && state(a.canonical) === "archived") return result("already-joined", `The keys are already joined, but their canonical project ${a.canonical} is archived, so both are out of default recall.`,

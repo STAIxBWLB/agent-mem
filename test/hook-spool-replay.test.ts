@@ -561,19 +561,22 @@ test("#1314 a preview and an apply stop at an alias log that cannot be read", as
   const past = Date.now() - 120 * 86_400_000;
   const append = CaptureStore.prototype.append, late: number[] = []; let failures = 0;
   for (let reads = 0; reads < 60; reads++) {
-    const target = fixture(); await target.seed(); await target.stage("first"); await target.stage("second");
+    const target = fixture(); await target.seed(); await target.stage("first");
+    await stageTranscriptCapture({ agent: "claude", event: "Recap", at: new Date().toISOString(), excerpt: "recap" }, { cwd: target.cwd, base: target.base }); await target.stage("second");
     const earlier = new CaptureStore({ memoryDir: target.base, project: target.project, now: () => past });
     earlier.append({ project: target.project, agent: "claude", event: "Record", excerpt: "amem: decision | - | old", at: new Date(past).toISOString() } as never); earlier.close();
     writeFileSync(join(target.base, "aliases.jsonl"), "");
-    const plan = await planHookSpoolReplay({ base: target.base }); expect(plan.counts.replayable).toBe(2);
-    let left = reads, failed = false;
+    const plan = await planHookSpoolReplay({ base: target.base }); expect(plan.counts.replayable).toBe(3);
+    // Neither a claim nor a brief may change after the failure, and the call must not end as done.
+    const state = () => JSON.stringify([target.pending(), tree(target.base).filter(name => /brief-/.test(name)).map(name => [name, read(join(target.base, name), "utf8")])]);
+    let left = reads, failed = false, done = false, before = "";
     const spies = [spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => {
-      if (String(path).endsWith("aliases.jsonl") && left-- === 0) { failed = true; throw Object.assign(new Error("EIO: fixture"), { code: "EIO" }); }
+      if (String(path).endsWith("aliases.jsonl") && left-- === 0) { failed = true; before = state(); throw Object.assign(new Error("EIO: fixture"), { code: "EIO" }); }
       return read(path, ...rest);
     }) as never), spyOn(CaptureStore.prototype, "append").mockImplementation(function (this: CaptureStore, ...args: never[]) { if (failed) late.push(reads); return (append as (...args: never[]) => never).apply(this, args); } as never)];
-    try { await applyHookSpoolReplay({ base: target.base, plan }).catch(() => {}); } finally { for (const spy of spies) spy.mockRestore(); }
-    if (!failed) break;
-    failures++;
+    try { await applyHookSpoolReplay({ base: target.base, plan }).then(() => { done = true; }, () => {}); } finally { for (const spy of spies) spy.mockRestore(); }
+    if (!failed) { expect(done).toBe(true); break; }
+    failures++; if (done || state() !== before) late.push(reads);
   }
   expect([late, failures > 3, failures < 60]).toEqual([[], true, true]);
 }, 60_000);
