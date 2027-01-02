@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -8,32 +8,47 @@ import { failureText } from "../src/mcp-session.ts";
 import { aliasLogPath, aliasedKeys, appendAlias, appendUnalias, effectiveAliases, listAliases, resolveAlias } from "../src/memory/aliases.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
+import { appendLifecycle } from "../src/memory/lifecycle.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
 import { compareProjectKeys } from "../src/memory/project-compare.ts";
-import { readProjectCurrentViews } from "../src/memory/read-curated-entries.ts";
+import { readCuratedEntries, readProjectCurrentViews } from "../src/memory/read-curated-entries.ts";
+import { ensureShardDescriptor } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { MemoryStore, openShardStore } from "../src/memory/store.ts";
+import { plugin } from "../src/ui/plugin.ts";
 
 // #1314: only a missing aliases.jsonl means "no renamed projects". One that is there but cannot be read is refused.
 const OLD = "github.com/synthetic/old-lab", NEW = "github.com/synthetic/new-lab";
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 function home() {
-  const root = mkdtempSync(join(tmpdir(), "amem-alias-read-")), base = join(root, "memory"), previous = process.env.AMEM_HOME;
-  mkdirSync(base); process.env.AMEM_HOME = base;
-  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; rmSync(root, { recursive: true, force: true }); });
+  const root = mkdtempSync(join(tmpdir(), "amem-alias-read-")), base = join(root, "memory"), previous = process.env.AMEM_HOME, user = process.env.HOME;
+  mkdirSync(base); process.env.AMEM_HOME = base; process.env.HOME = root;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; process.env.HOME = user; rmSync(root, { recursive: true, force: true }); });
   return { root, base, log: aliasLogPath(base) };
 }
 const REFUSED = /aliases\.jsonl in the memory home cannot be read \(E[A-Z]+\).*then retry\.$/;
 /** Puts a directory in place of the log while `work` runs. */
 async function broken(log: string, work: () => unknown) {
-  renameSync(log, `${log}.kept`); mkdirSync(log);
-  try { await work(); } finally { rmSync(log, { recursive: true }); renameSync(`${log}.kept`, log); }
+  const there = existsSync(log);
+  if (there) renameSync(log, `${log}.kept`);
+  mkdirSync(log);
+  try { await work(); } finally { rmSync(log, { recursive: true }); if (there) renameSync(`${log}.kept`, log); }
 }
+/** A repository whose remote is `key`. */
+function repo(root: string, key?: string) {
+  const cwd = join(root, "repo"); mkdirSync(cwd);
+  for (const args of [["init", "-q"], ...(key ? [["remote", "add", "origin", `https://${key}.git`]] : [])]) expect(memoryGitSync(args, { cwd }).status).toBe(0);
+  return cwd;
+}
+const SESSIONS: Record<string, string>[] = [{}, { CLAUDECODE: "1" }];
 
 test("a missing alias log means no aliases, and a malformed line is still skipped (AC1, AC4)", () => {
   const { base, log } = home();
   expect([listAliases(base), [...effectiveAliases(base)], resolveAlias(base, OLD), aliasedKeys(base, NEW)]).toEqual([[], [], OLD, []]);
   expect(listAliases(join(base, "no-such-home"))).toEqual([]);
+  writeFileSync(join(base, "a-file"), "x");
+  expect(listAliases(join(base, "a-file"))).toEqual([]);
   appendAlias(base, { alias: OLD, key: NEW, actor: "person", machine: "m1" });
   appendFileSync(log, "not json\n{\"schema\":1}\n");
   expect([resolveAlias(base, OLD), aliasedKeys(base, NEW)]).toEqual([NEW, [OLD]]);
@@ -50,6 +65,9 @@ test("an alias log that cannot be read is refused by every reader and writer of 
     try { for (const call of calls) expect(call).toThrow("EACCES"); } finally { chmodSync(log, 0o600); }
   }
   expect(listAliases(base)).toHaveLength(1);
+  // A link to nothing is a damaged log, not a missing one.
+  renameSync(log, `${log}.kept`); symlinkSync(join(base, "gone"), log);
+  for (const call of calls) expect(call).toThrow("ENOENT");
 });
 
 test("a shard store refuses and the project reader is incomplete instead of leaving out the older key (AC2)", async () => {
@@ -65,23 +83,77 @@ test("a shard store refuses and the project reader is incomplete instead of leav
   open(); expect(read().incomplete).toBe(false);
 });
 
-test("doctor, a marked session and an MCP client name the cause, and compare cannot decide (AC3)", async () => {
+test("a marked session and an MCP client name the cause, and compare cannot decide but keeps a known restriction (AC3)", async () => {
   const { base, log } = home();
   appendAlias(base, { alias: OLD, key: NEW, actor: "person", machine: "m1" });
+  ensureShardDescriptor(base, "github.com/synthetic/gone");
+  appendLifecycle(base, { op: "forget", key: "github.com/synthetic/gone", actor: "person", machine: "m1" });
   await broken(log, async () => {
-    for (const env of [{}, { CLAUDECODE: "1" }]) for (const argv of [["doctor"], ["search", "lesson"], ["alias", "list"]]) {
+    for (const env of SESSIONS) for (const argv of [["search", "lesson"], ["alias", "list"]]) {
       await expect(runCli(argv, { env })).rejects.toThrow(REFUSED);
     }
     try { listAliases(base); } catch (error) { expect(failureText(error)).toMatch(REFUSED); }
-    const compared = compareProjectKeys(base, OLD, NEW);
-    expect(JSON.stringify(compared)).toContain("alias log");
+    const compared = compareProjectKeys(base, "github.com/synthetic/gone", NEW);
+    expect([compared.old.ownState, compared.old.state, compared.new.state]).toEqual(["forgotten", "forgotten", "active"]);
+    expect(compared.conflicts.length).toBeGreaterThan(0);
+    const open = JSON.stringify(compareProjectKeys(base, OLD, NEW));
+    expect(open).toContain("alias log"); expect(open).not.toContain("lifecycle log");
+  });
+});
+
+test("doctor still reports, with the cause at every check of the project (AC3)", async () => {
+  const { root, base, log } = home(), cwd = repo(root, OLD);
+  appendAlias(base, { alias: OLD, key: NEW, actor: "person", machine: "m1" });
+  await broken(log, async () => {
+    for (const env of SESSIONS) {
+      const report = JSON.parse(await runCli(["doctor", "--json"], { env, cwd }));
+      expect(report).toMatchObject({ schema: "amem.doctor/v1", status: "unavailable" });
+      for (const name of ["duplicates", "stale", "index", "candidates", "sessionCoverage", "capture", "brief"]) {
+        expect([name, report.sections[name]]).toEqual([name, expect.objectContaining({ status: "unavailable", reason: expect.stringMatching(REFUSED) })]);
+      }
+      for (const name of ["readers", "policy", "spool"]) expect([name, report.sections[name].status]).toEqual([name, "ok"]);
+      expect(await runCli(["doctor"], { env, cwd })).toContain("aliases.jsonl in the memory home cannot be read (EISDIR)");
+    }
+  });
+  expect(JSON.parse(await runCli(["doctor", "--json"], { env: {}, cwd })).sections.capture.status).not.toBe("unavailable");
+}, 30_000);
+
+test("commands that resolve the project on their own name the cause too (AC3)", async () => {
+  const { root, base, log } = home(), cwd = repo(root);
+  await runHook("SessionStart", { source: "startup" }, { cwd, base }, { deadlineMs: 4000 });
+  expect(memoryGitSync(["remote", "add", "origin", `https://${NEW}.git`], { cwd }).status).toBe(0);
+  const run = (argv: string[], env: Record<string, string>) => runCli(argv, { cwd, env: { HOME: root, AMEM_HOME: base, ...env }, stdinTTY: true });
+  expect(await run(["project", "keep-separate"], {})).toContain(`keep ${memoryProjectKey(cwd)} apart`);
+  await broken(log, async () => {
+    for (const env of SESSIONS) for (const argv of [["project", "keep-separate"], ["migrate", "--sync-placement", "--admit", ".", "--dry-run"]]) {
+      await expect(run(argv, env)).rejects.toThrow(REFUSED);
+    }
+    for (const kind of ["pi", "gemini"]) {
+      expect(JSON.parse(await run(["ingest", kind, "--json"], {}))).toMatchObject({ errors: 1, files: 0, reason: "aliases_unreadable" });
+      expect(await run(["ingest", kind], {})).toContain("check that aliases.jsonl in the memory home is a regular file");
+    }
+  });
+}, 30_000);
+
+test("a lookup by id is incomplete, and the console shows the cause instead of an empty home (AC2, AC3)", async () => {
+  const { root, base, log } = home();
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
+  const id = store.note({ op: "note", project: NEW, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", about: [], title: "A lesson", text: "A synthetic lesson." });
+  store.close();
+  const read = () => readCuratedEntries(base, [id], { policy: { screen: async () => true } });
+  expect((await read()).entries.size).toBe(1);
+  await broken(log, async () => {
+    const found = await read();
+    expect([found.entries.size, found.incomplete]).toEqual([0, true]);
+    const provider = await plugin.open({ home: root, log: () => {} });
+    try {
+      for (const panel of ["review", "find"]) expect(await provider.snapshot({ after: 0, panel })).toMatchObject({ error: expect.stringMatching(REFUSED) });
+    } finally { await provider.close(); }
   });
 });
 
 test("a hook never fails over it, and the event is captured once the log can be read again (AC3)", async () => {
-  const { root, base, log } = home(), cwd = join(root, "repo");
-  mkdirSync(cwd);
-  for (const args of [["init", "-q"], ["remote", "add", "origin", `https://${OLD}.git`]]) expect(memoryGitSync(args, { cwd }).status).toBe(0);
+  const { root, base, log } = home(), cwd = repo(root, OLD);
   appendAlias(base, { alias: OLD, key: NEW, actor: "person", machine: "m1" });
   const prompt = (text: string) => runHook("UserPromptSubmit", { prompt: text }, { cwd, base }, { deadlineMs: 4000 });
   const before = readFileSync(log, "utf8");

@@ -350,7 +350,7 @@ test("ingest receipts distinguish complete, remaining, spooled, errors and no so
   expect(ingestText("pi", { ...complete, remaining: true })).toContain("run the same ingest command again");
   const spooled = ingestText("qwen", { ...complete, spooled: 1 });
   expect(spooled).toContain("the next capture write replays"); expect(spooled).not.toContain("amem doctor");
-  for (const reason of ["source_bound", "source_unavailable", "schema_or_time", "cursor_busy", "scope_changed"] as const) {
+  for (const reason of ["source_bound", "source_unavailable", "schema_or_time", "cursor_busy", "scope_changed", "aliases_unreadable"] as const) {
     const text = ingestText("codex", { ...emptyIngest, errors: 1, reason });
     expect(text).toContain("State:      attention"); expect(text).toContain(reason.replace(/_/g, " ")); expect(text).toContain("> Attention");
   }

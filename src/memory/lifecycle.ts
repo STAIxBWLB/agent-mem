@@ -30,7 +30,11 @@ export function projectState(base: string, key: string): LifecycleState {
 
 /** One pass over both logs, then a lookup per key for a walk of many shards: `state(key)` is exactly `projectState(base, key)`. */
 export function lifecycleResolver(base: string): (key: string) => LifecycleState {
-  const states = lifecycleStates(base), aliases = effectiveAliases(base);
+  return lifecycleOf(lifecycleStates(base), effectiveAliases(base));
+}
+
+/** The same lookup over both maps as a caller already read them. */
+export function lifecycleOf(states: ReadonlyMap<string, LifecycleState>, aliases: ReadonlyMap<string, string>): (key: string) => LifecycleState {
   return key => worse(states.get(key) ?? "active", states.get(aliases.get(key) ?? key) ?? "active");
 }
 

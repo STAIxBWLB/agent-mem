@@ -21,7 +21,7 @@ import { drainHookCaptures, stageTranscriptCapture } from "./hook-spool.ts";
 import { recordIntakeCounts, recordRefusal, type RecordIntakeCounts, type RecordDropReason } from "./hook-record.ts";
 import { IngestRecordReader, recordMainHeader, type NativeRecordTurn } from "./ingest-records.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases, shardDir, shardKeyHash, shardMachineDir } from "./memory/shard.ts";
+import { AliasLogError, effectiveAliases, shardDir, shardKeyHash, shardMachineDir } from "./memory/shard.ts";
 
 export type IngestKind = "codex" | "kimi" | "pi" | "qwen";
 export interface IngestOptions {
@@ -34,7 +34,7 @@ export interface IngestOptions {
 }
 export interface IngestReceipt {
   files: number; read: number; imported: number; skipped: number; spooled: number; remaining: boolean; errors: number;
-  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "unsupported_version" | "brief_unavailable";
+  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "aliases_unreadable" | "unsupported_version" | "brief_unavailable";
   /** Kimi sets this on every receipt. A retry cannot extend discovery past a limit. */
   unreachable?: boolean;
   discoveryLimit?: KimiDiscoveryLimit;
@@ -1049,7 +1049,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
     // Also recover a cache made unavailable by an earlier interrupted ingest, even at EOF.
     prepareBrief(!preparedThrough, true);
-  } catch { fail("scope_changed"); }
+  } catch (error) { fail(error instanceof AliasLogError ? "aliases_unreadable" : "scope_changed"); }
   finally { try { rotation?.close(); } finally { capture?.close(); } }
   return result;
 }

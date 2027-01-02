@@ -213,7 +213,8 @@ function resolveAdmissionProject(home: string, cwd: string, input: string): stri
       });
       if (git.status !== 0 || !git.stdout.trim()) throw new Error("Git project unavailable");
       return resolveAlias(home, memoryProjectKey(directory, { strictGitErrors: true, repositoryIsolation: true }));
-    } catch {
+    } catch (error) {
+      if (error instanceof AliasLogError) throw error;
       throw new AgentUsageError("--admit . requires a readable Git project in the current directory. Run from that project or pass its canonical project key.");
     }
   }
@@ -1369,8 +1370,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const remoteMove = !currentSuccessorBinding(where.home) && purgePublicationRefusal(where.home)
       ? { status: "remote-move-required", remote: "unreached", next: PURGE_REMOTE_MOVE } as const
       : undefined;
-    const project = boundProject();
-    const report = await doctorReport({ includeSettingNames: actor === "person", home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
+    let project: string, aliases: string[] = [], aliasFailure: AliasLogError | undefined;
+    try { project = boundProject(); aliases = aliasedKeys(where.home, project); }
+    catch (error) { if (!(error instanceof AliasLogError)) throw error; project = memoryProjectKey(policyCwd); aliasFailure = error; }
+    const report = await doctorReport({ ...(aliasFailure ? { aliasFailure } : {}), includeSettingNames: actor === "person", home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases, now: Date.now(),
       openCurated: (base, settings) => curatedStoreAt(base, project, { deferPromotions: true, ...settings } as StoreOptions), writerDiscovery: placementDiscovery(context) });
     const payload = remoteMove ? { ...report, purge: remoteMove } : report;
     if (options["--json"]) return doctorOut(payload, JSON.stringify(payload, null, 2));
@@ -2257,6 +2260,8 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     // #581: end a project-key transition for this directory without joining the keys. Preview without --confirm.
     const home = memoryHome(), key = transitionKey(policyCwd);
     const transition = projectTransition(home, policyCwd, key, previous => curatedCount(home, previous, shardDir));
+    // The transition check never throws, so an alias log that cannot be read is refused here and not taken for "no transition" (#1314).
+    if (!transition) listAliases(home);
     if (!transition) throw new NoTransitionRefusal("no project key transition for this directory: nothing to keep apart. Run amem status to see the bound project.");
     if (options["--confirm"] !== true) {
       const preview = { preview: true, previousKey: transition.previousKey, key: transition.key, previousCuratedNotes: transition.previousCuratedNotes, file: rootsLogPath(home), confirmCommand: "amem project keep-separate --confirm" };
@@ -2837,6 +2842,7 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     source_bound: "review the native source size and supported discovery bounds before retrying",
     cursor_busy: "wait for the active ingest writer, then ingest again",
     brief_unavailable: "retry ingest to prepare the startup brief from stored capture; if it repeats, look for an unsafe brief-capture*.json.tmp in the project's machine directory",
+    aliases_unreadable: "check that aliases.jsonl in the memory home is a regular file that you can read, then ingest again; renamed projects are unknown without it",
     scope_changed: "run ingest again from the same repository after its scope is stable",
     schema_or_time: "check the native transcript format and timestamps; unreadable records were skipped",
     unsupported_version: "check the reported writer version against the supported ingest contract before retrying",

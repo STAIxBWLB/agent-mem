@@ -15,7 +15,7 @@ import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { looksSecret } from "./memory/screen.ts";
 import { parseRecordLines, recordIntakeCounts, recordRefusal, type RecordIntakeCounts } from "./hook-record.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
+import { AliasLogError, effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
 import { replayGemini } from "./gemini-transcript.ts";
 export { replayGemini } from "./gemini-transcript.ts";
 
@@ -46,7 +46,7 @@ export interface HostIngestOptions {
 }
 export interface HostIngestReceipt {
   files: number; read: number; imported: number; skipped: number; spooled: number; remaining: boolean; errors: number;
-  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "unsupported_version";
+  reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "aliases_unreadable" | "unsupported_version";
   /** Sessions not bound to exactly one project directory (#647 D3), and sessions bound to another project. */
   unattributed?: number;
   records?: RecordIntakeCounts;
@@ -635,7 +635,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
     }
     if (result.imported) progress?.save(undefined);
     else if (next !== undefined) progress?.save(next);
-  } catch { fail("scope_changed"); }
+  } catch (error) { fail(error instanceof AliasLogError ? "aliases_unreadable" : "scope_changed"); }
   finally { capture?.close(); }
   return result;
 }

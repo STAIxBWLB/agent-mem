@@ -10,7 +10,7 @@ import { constants as sqlite, Database } from "bun:sqlite";
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { effectiveAliases } from "./aliases.ts";
-import { lifecycleResolver } from "./lifecycle.ts";
+import { lifecycleOf } from "./lifecycle.ts";
 import { countProjectCuratedNotes, CURATED_COUNT_FRESHNESS_BYTES } from "./read-curated-entries.ts";
 import { lifecyclePath, lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
 import { aliasCommandFor, shellWord } from "./roots.ts";
@@ -126,8 +126,9 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
   const unreadable: string[] = [];
   let aliases = new Map<string, string>();
   try { aliases = effectiveAliases(home); } catch { unreadable.push("alias log"); }
-  let own = new Map<string, LifecycleState>(), state: (key: string) => LifecycleState = () => "active";
-  try { own = lifecycleStates(home); state = lifecycleResolver(home); } catch { unreadable.push("lifecycle log"); }
+  let own = new Map<string, LifecycleState>();
+  try { own = lifecycleStates(home); } catch { unreadable.push("lifecycle log"); }
+  const state = lifecycleOf(own, aliases);
   const placement = placementReader(home);
   const side = (key: string, label: string): ProjectKeySide => {
     let folder = false;
