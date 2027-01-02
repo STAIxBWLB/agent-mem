@@ -18,7 +18,7 @@ import { realPath, memoryGitEnv, memoryGitSync, memorySessionProcessOptions } fr
 import { createStandalonePolicy, type MemoryPolicy, type StandalonePolicyOptions } from "./policy.ts";
 import { memoryProjectKey } from "./project.ts";
 import { mentionsPrivatePath, policyEntries } from "./path-glob.ts";
-import { resolveAlias } from "./shard.ts";
+import { AliasLogError, resolveAlias } from "./shard.ts";
 import type { Visibility } from "./sync.ts";
 import type { View } from "./store.ts";
 
@@ -75,7 +75,9 @@ export function repoRoot(cwd: string): string | undefined {
 export function boundRepoRoot(cwd: string, base: string, project: string): string | undefined {
   const root = repoRoot(cwd);
   if (!root) return undefined;
-  try { return resolveAlias(base, memoryProjectKey(root, { repositoryIsolation: true })) === project ? root : undefined; } catch { return undefined; }
+  try { return resolveAlias(base, memoryProjectKey(root, { repositoryIsolation: true })) === project ? root : undefined; }
+  // An alias log that cannot be read is no other project (#1314).
+  catch (error) { if (error instanceof AliasLogError) throw error; return undefined; }
 }
 
 export const repoLogPath = (root: string): string => join(root, REPO_DIR, REPO_LOG);

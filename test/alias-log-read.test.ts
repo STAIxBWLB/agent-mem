@@ -12,6 +12,7 @@ import { memoryGitSync } from "../src/memory/platform.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { compareProjectKeys } from "../src/memory/project-compare.ts";
+import { projectComparisonText } from "../src/memory/project-compare-text.ts";
 import { readCuratedEntries, readProjectCurrentViews } from "../src/memory/read-curated-entries.ts";
 import { ensureShardDescriptor } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
@@ -74,6 +75,9 @@ test("an alias log that cannot be read is refused by every reader and writer of 
     try { for (const call of calls) expect(call).toThrow("EACCES"); } finally { chmodSync(log, 0o600); }
   }
   expect(listAliases(base)).toHaveLength(1);
+  // A link whose target lies under a file is broken; only a home that is a file has no log.
+  rmSync(log); writeFileSync(join(base, "plain"), ""); symlinkSync(join(base, "plain", "aliases.jsonl"), log);
+  for (const call of calls) expect(call).toThrow("ENOTDIR");
 });
 
 test("a shard store refuses and the project reader is incomplete instead of leaving out the older key (AC2)", async () => {
@@ -100,9 +104,14 @@ test("a marked session and an MCP client name the cause, and compare cannot deci
     }
     try { listAliases(base); } catch (error) { expect(failureText(error)).toMatch(REFUSED); }
     const compared = compareProjectKeys(base, "github.com/synthetic/gone", NEW);
-    expect([compared.old.ownState, compared.old.state, compared.new.state]).toEqual(["forgotten", "forgotten", "active"]);
+    expect([compared.old.ownState, compared.old.state, compared.new.state]).toEqual(["forgotten", "forgotten", "unavailable"]);
     expect(compared.conflicts.length).toBeGreaterThan(0);
-    const open = JSON.stringify(compareProjectKeys(base, OLD, NEW));
+    // What follows from the log is not asserted without it.
+    const old = compareProjectKeys(base, OLD, NEW);
+    expect([old.joined, old.old]).toEqual(["unavailable", expect.objectContaining({ canonical: "unavailable", aliasesIn: "unavailable", ownState: "active", state: "unavailable" })]);
+    expect(projectComparisonText(old)).toMatch(/canonical: unavailable\n  aliases onto it: unavailable\n.*lifecycle: unavailable \(own active\)[\s\S]*joined: unavailable\n/);
+    expect(compareProjectKeys(base, OLD, OLD)).toMatchObject({ outcome: "same-key", effect: expect.stringContaining("The alias log could not be read") });
+    const open = JSON.stringify(old);
     expect(open).toContain("alias log"); expect(open).not.toContain("lifecycle log");
     expect(compared.effect).toContain("The alias log could not be read");
   });
@@ -139,6 +148,12 @@ test("commands that resolve the project on their own name the cause too (AC3)", 
   const sessions = join(root, ".pi", "agent", "sessions", "s"); mkdirSync(sessions, { recursive: true });
   writeFileSync(join(sessions, "a.jsonl"), `${JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: new Date().toISOString(), cwd })}\n`);
   await failingAfter(log, 1, async () => { expect(JSON.parse(await run(["ingest", "pi", "--json"], {}))).toMatchObject({ files: 1, reason: "aliases_unreadable" }); });
+  // Only the later read for the repository fails: no other project, and no other reason to stop.
+  for (const env of SESSIONS) await failingAfter(log, 1, async () => { await expect(run(["repo", "status", "--json"], env)).rejects.toThrow("EIO"); });
+  const chats = join(root, ".gemini", "tmp", "synthetic", "chats"); mkdirSync(chats, { recursive: true });
+  for (let i = 0; i <= 4096; i++) writeFileSync(join(chats, `session-${i}.jsonl`), "{}");
+  writeFileSync(join(chats, "..", ".project_root"), cwd);
+  await failingAfter(log, 1, async () => { expect(JSON.parse(await run(["ingest", "gemini", "--json"], {}))).toMatchObject({ reason: "aliases_unreadable", remaining: true }); });
   await broken(log, async () => {
     for (const env of SESSIONS) for (const argv of [["project", "keep-separate"], ["migrate", "--sync-placement", "--admit", ".", "--dry-run"]]) {
       await expect(run(argv, env)).rejects.toThrow(REFUSED);
@@ -192,11 +207,17 @@ test("a stdio MCP session starts without the log, names the cause at each call a
   const { root, base, log } = home(), cwd = repo(root, NEW), env = { HOME: root, AMEM_HOME: base };
   let options: Awaited<ReturnType<typeof stdioMcpSessionOptions>> | undefined;
   const search = async () => options!.tools.amem_search({ query: "lesson" });
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
+  for (const project of [OLD, NEW]) store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", about: [], title: `Lesson of ${project}`, text: `A synthetic lesson of ${project}.` });
+  store.close();
   await broken(log, async () => {
     options = await stdioMcpSessionOptions({ cwd, env }, { version: "0.0.0", skills: false, preload: async () => undefined });
     const error = await search().then(() => undefined, (failure: unknown) => failure);
     expect(options.failureText!(error)).toMatch(REFUSED);
   });
-  expect(await search()).toMatchObject({ hits: [] });
+  // The session keeps the project of its start, also when the remote has changed by the first call that works.
+  expect(memoryGitSync(["remote", "set-url", "origin", `https://${OLD}.git`], { cwd }).status).toBe(0);
+  const shown = JSON.stringify(await search());
+  expect(shown).toContain(`Lesson of ${NEW}`); expect(shown).not.toContain(`Lesson of ${OLD}`);
   await options!.close?.();
 });

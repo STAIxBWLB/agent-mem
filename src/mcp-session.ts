@@ -8,7 +8,8 @@ import { machineSettings, MemorySettingsError } from "./memory/settings-file.ts"
 import { MCP_MAX_SESSIONS } from "./memory/settings-ui-defaults.ts";
 import { memoryHome, resolveMemoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
-import { withMemorySessionPlatform } from "./memory/platform.ts";
+import { realPath, withMemorySessionPlatform } from "./memory/platform.ts";
+import { memoryProjectKey } from "./memory/project.ts";
 import { AliasLogError, PlacementRealmRefusal } from "./memory/shard.ts";
 import { CALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE, readContention } from "./memory/store.ts";
 import { McpCallBusyError, createMemoryMcp, type MemoryMcp } from "./mcp-memory.ts";
@@ -59,10 +60,10 @@ export const failureText: NonNullable<McpOptions["failureText"]> = error => {
   if (error instanceof SessionCapacityError) return "MCP backend is closing or at capacity. Retry when the backend is available.";
 };
 
-function construct(bound: ReturnType<typeof bindMcpSession>, peaks: ReturnType<typeof createPeakTracker>): MemoryMcp {
+function construct(bound: ReturnType<typeof bindMcpSession>, peaks: ReturnType<typeof createPeakTracker>, project?: string): MemoryMcp {
   const { base, cwd, origin } = bound;
   const finish = observeMcpPhase(base, peaks, "construct");
-  try { return createMemoryMcp({ cwd, base, peaks, origin, boundSearchResults: true, allowUnadmittedProject: true }); }
+  try { return createMemoryMcp({ cwd, base, project, peaks, origin, boundSearchResults: true, allowUnadmittedProject: true }); }
   finally { finish(); }
 }
 
@@ -87,8 +88,9 @@ export async function stdioMcpSessionOptions(
     const finish = observeMcpPhase(bound.base, peaks, "preload");
     try { await options.preload(); } finally { finish(); }
     // Without a readable alias log the session still starts, and every call names the cause until the log can be read (#1314).
-    let memory: MemoryMcp | undefined;
-    const open = () => memory ??= construct(bound, peaks);
+    // The project stays the one of the start, whatever the checkout's remote says by then.
+    let memory: MemoryMcp | undefined, project: string | undefined;
+    const open = () => memory ??= construct(bound, peaks, project ??= memoryProjectKey(realPath(bound.cwd)));
     try { open(); } catch (error) { if (!(error instanceof AliasLogError)) throw error; }
     return {
       version: options.version, skills: options.skills, failureText,

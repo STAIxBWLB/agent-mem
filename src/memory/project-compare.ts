@@ -41,10 +41,16 @@ export interface ProjectKeySide {
 export const COMPARE_OUTCOMES = ["same-key", "cannot-decide", "forgotten", "already-joined", "old-is-alias", "target-is-alias",
   "old-has-aliases", "archived", "unknown-key", "both-active-realms", "capture-only-successor", "alias-ready"] as const;
 export type CompareOutcome = (typeof COMPARE_OUTCOMES)[number];
+/** A side as shown: what follows from the alias log is `unavailable` when that could not be read (#1314). Only a forgotten key's state is certain without it. */
+export interface ShownProjectKeySide extends Omit<ProjectKeySide, "canonical" | "aliasesIn" | "state"> {
+  canonical: string;
+  aliasesIn: string[] | "unavailable";
+  state: LifecycleState | "unavailable";
+}
 export interface ProjectKeyComparison {
-  old: ProjectKeySide;
-  new: ProjectKeySide;
-  joined: boolean;
+  old: ShownProjectKeySide;
+  new: ShownProjectKeySide;
+  joined: boolean | "unavailable";
   outcome: CompareOutcome;
   /** Reasons `amem alias add <old> <new>` is refused or would change more than the join, as closed codes. */
   conflicts: string[];
@@ -150,14 +156,16 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
   if (a.canonical !== oldKey && !joined) conflicts.push("old-is-alias");
   for (const s of [a, b]) if (s.state === "forgotten") conflicts.push(`forgotten-side:${s === a ? "old" : "new"}`);
   for (const s of [a, b]) if (s.state === "archived") conflicts.push(`archived-side:${s === a ? "old" : "new"}`);
+  const aliasesUnknown = unreadable.includes("alias log"), unknownNote = aliasesUnknown ? "The alias log could not be read, so the keys aliased to each other are not known here. " : "";
+  const shown = (s: ProjectKeySide): ShownProjectKeySide => aliasesUnknown ? { ...s, canonical: "unavailable", aliasesIn: "unavailable", state: s.ownState === "forgotten" ? s.ownState : "unavailable" } : s;
   const result = (outcome: CompareOutcome, effect: string, reason: string, commands: string[] = []): ProjectKeyComparison =>
-    ({ old: a, new: b, joined, outcome, conflicts, effect, next: { commands, reason } });
+    ({ old: shown(a), new: shown(b), joined: aliasesUnknown && oldKey !== newKey ? "unavailable" : joined, outcome, conflicts, effect, next: { commands, reason } });
   const realm = (s: ProjectKeySide) => has(s.curated) || s.placement === "admitted";
   const twoRealms = "An alias joins recall on this machine only: both realms keep syncing separately, and no rows are merged or moved.";
 
-  if (oldKey === newKey) return result("same-key", "Both names are one key; nothing changes.", "Nothing to do.");
+  if (oldKey === newKey) return result("same-key", `${unknownNote}Both names are one key; nothing changes.`, "Nothing to do.");
   // #889: forgotten is terminal whatever the other evidence says, so stale or missing indexes never hide it.
-  if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", `${unreadable.includes("alias log") ? "The alias log could not be read, so the keys aliased to each other are not known here. " : ""}A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.`,
+  if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", `${unknownNote}A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.`,
     "No join is possible; keep the keys apart.");
   if (unreadable.length) {
     const effect = `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`;

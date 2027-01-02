@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lifecycleStates } from "./lifecycle-log.ts";
 
@@ -54,7 +54,8 @@ export function listAliases(base: string): AliasLogOp[] {
   let text = "";
   try { text = readFileSync(aliasLogPath(base), "utf8"); } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return [];
+    // A home that is a file has no log. In a home that is a directory the same error comes from a broken link.
+    if (code === "ENOENT" || code === "ENOTDIR" && !existsSync(`${base}/`)) return [];
     throw new AliasLogError(code);
   }
   return parseAliases(text);
