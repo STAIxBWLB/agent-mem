@@ -31,7 +31,7 @@ import { PendingPruneIntent } from "./memory/public-prune-view.ts";
 import { rankingWeights } from "./memory/search-score.ts";
 import { EVIDENCE_DEFAULT_LIMIT, INTENT_BRIEF_BYTES, RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT, SETTING_BOUNDS, machineSettings, type SettingReader } from "./memory/settings-file.ts";
 import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from "./memory/search-fts.ts";
-import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
+import { aliasedKeys, AliasLogError, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
 import { createSearchLifecycle, MemoryStore, RecallBusyError, readContention, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
@@ -75,6 +75,7 @@ export interface MemoryMcpOptions {
 export interface MemoryMcp { tools: McpHandlers; close(): void; onEmitted: NonNullable<McpOptions["onEmitted"]> }
 /** #887: a non-read MCP tool met a locked store; failureText gives it MCP_WRITE_BUSY_MESSAGE, never the read text. */
 export class McpCallBusyError extends Error { constructor() { super("mcp call busy"); this.name = "McpCallBusyError"; } }
+const WRITE_TOOLS: ReadonlySet<string> = new Set(["amem_work_state_write", "amem_remember", "amem_correct"]);
 const unavailable = (): never => { throw new Error("memory operation unavailable"); };
 const bound = (args: Record<string, unknown>, keys: string[]) => { if (Object.keys(args).some(key => !keys.includes(key))) unavailable(); };
 /** The tool schema is static, so a limit it allows is lowered to the configured maximum, never refused. */
@@ -736,7 +737,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       exposed[name] = async args => {
         const finish = observeMcpPhase(base, peaks, name);
         // #887: any lock met by these tools, a RecallBusyError from a proposal's overlap read included, is this call's busy.
-        try { return await call(args); } catch (error) { if (readContention(error)) throw new McpCallBusyError(); throw error; } finally { finish(); }
+        try { return await call(args); } catch (error) { if (readContention(error)) throw new McpCallBusyError(); if (error instanceof AliasLogError && WRITE_TOOLS.has(name)) throw new AliasLogError(error.code, true); throw error; } finally { finish(); }
       };
     }
     return { tools: exposed, close, onEmitted };

@@ -609,7 +609,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
   };
   const fail = (reason: NonNullable<IngestReceipt["reason"]>, remaining = false) => { result.errors++; result.reason ??= reason; result.remaining ||= remaining; };
   /** An alias log that cannot be read stops every source, so it is the reason to show whatever else failed (#1314). */
-  const aliasFailure = (error: unknown) => { if (error instanceof AliasLogError) result.reason = "aliases_unreadable"; };
+  const aliasFailure = (error: unknown) => { if (!(error instanceof AliasLogError)) return false; result.reason = "aliases_unreadable"; delete result.version; return true; };
   // An unsupported writer version explains its records better than the generic schema reason, so it replaces only that one; cursors and replay are untouched.
   // The version is screened by the current policy every time it would be reported, including one restored from a cursor written under an older policy.
   const unsupported = async (version: string, screen: (value: unknown) => Promise<boolean>) => {
@@ -673,6 +673,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       const handled = () => { const target = join(store().dir, "ingest", `${hash(`kimi-title\n${canonical}`)}.title`); writeFileSync(target + ".tmp", digest, { mode: 0o600 }); renameSync(target + ".tmp", target); };
       const input: CaptureInput = { project, agent: "kimi", event: "Title", excerpt: title, at, session };
       if (looksSecret(stripPrivateSpans(title)) || !await policy.screen(input)) { result.skipped++; if (capture) handled(); return; }
+      guard();
       const appended = store().append(input, { receipt: digest });
       if ("spooled" in appended) result.spooled++; else if (appended.already) result.skipped++; else result.imported++;
       if (!("spooled" in appended)) handled();
@@ -1021,7 +1022,10 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         }
         progressed = position.offset > from;
         if (position.offset < initial.size) sourceRemaining = true;
-      } catch (error) { aliasFailure(error); fail("source_unavailable", true); }
+      } catch (error) {
+        const stop = aliasFailure(error); fail("source_unavailable", true);
+        if (stop) break;
+      }
       finally {
         try { cursor?.close(); }
         finally {
@@ -1042,6 +1046,8 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         }
       }
     }
+    // Nothing more is stored for a project that is no longer certain.
+    if (result.reason === "aliases_unreadable") return result;
     const completeTour = tour.offset >= candidates.length;
     if (kind === "kimi" && options.files === undefined && directory === undefined) {
       // Without a saved position, unread input stalls rotation (#985). An error on a

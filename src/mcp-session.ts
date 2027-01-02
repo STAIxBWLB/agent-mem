@@ -9,6 +9,7 @@ import { MCP_MAX_SESSIONS } from "./memory/settings-ui-defaults.ts";
 import { memoryHome, resolveMemoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { realPath, withMemorySessionPlatform } from "./memory/platform.ts";
+import { newReadDeadline } from "./memory/wait-settings.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { AliasLogError, PlacementRealmRefusal } from "./memory/shard.ts";
 import { CALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE, readContention } from "./memory/store.ts";
@@ -94,7 +95,11 @@ export async function stdioMcpSessionOptions(
     try { open(); } catch (error) { if (!(error instanceof AliasLogError)) throw error; }
     return {
       version: options.version, skills: options.skills, failureText,
-      tools: Object.fromEntries(MCP_TOOLS.map(({ name }) => [name, (args: Record<string, unknown>) => bound.run(() => open().tools[name](args))])) as McpOptions["tools"],
+      tools: Object.fromEntries(MCP_TOOLS.map(({ name }) => [name, (args: Record<string, unknown>) => bound.run(() => {
+        const call = () => open().tools[name](args);
+        // A first open that was left to this call waits on the same allowance as the call.
+        return !memory && DISPLAY_TOOLS.some(tool => tool === name) ? withReadDeadline(call, newReadDeadline(bound.base)) : call();
+      })])) as McpOptions["tools"],
       onEmitted: (name, id, value) => bound.run(() => memory?.onEmitted(name, id, value)),
       close: () => bound.run(() => memory?.close()),
     };
@@ -109,6 +114,8 @@ export function mcpSessionOptions(options: {
   const maxSessions = setting("mcp.max_sessions", MCP_MAX_SESSIONS);
   const idleMs = options.storeIdleMs ?? 60_000;
   const byContext = new WeakMap<SessionContext, Session>();
+  // The project of a context's first call, kept through an open that failed (#1314).
+  const projects = new WeakMap<SessionContext, string>();
   const active = new Set<Session>();
   const inFlight = new Set<Promise<unknown>>();
   let closing = false;
@@ -149,7 +156,9 @@ export function mcpSessionOptions(options: {
     const bound = bindMcpSession(context);
     const entry = bound.run(() => {
       if (startup) { recordStartup(bound.base, startup); startup = undefined; }
-      return { context, bound, memory: construct(bound, peaks), busy: 0, lastUsed: performance.now() };
+      const project = projects.get(context) ?? memoryProjectKey(realPath(bound.cwd));
+      projects.set(context, project);
+      return { context, bound, memory: construct(bound, peaks, project), busy: 0, lastUsed: performance.now() };
     });
     byContext.set(context, entry);
     active.add(entry);

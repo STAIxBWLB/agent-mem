@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { runHook } from "../src/hooks.ts";
-import { failureText, stdioMcpSessionOptions } from "../src/mcp-session.ts";
+import { failureText, mcpSessionOptions, stdioMcpSessionOptions } from "../src/mcp-session.ts";
+import { readDeadline } from "../src/memory/read-deadline.ts";
 import { aliasLogPath, aliasedKeys, appendAlias, appendUnalias, effectiveAliases, listAliases, resolveAlias } from "../src/memory/aliases.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
@@ -147,7 +148,9 @@ test("commands that resolve the project on their own name the cause too (AC3)", 
   // The log fails after the transcript was opened.
   const sessions = join(root, ".pi", "agent", "sessions", "s"); mkdirSync(sessions, { recursive: true });
   writeFileSync(join(sessions, "a.jsonl"), `${JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: new Date().toISOString(), cwd })}\n`);
-  await failingAfter(log, 1, async () => { expect(JSON.parse(await run(["ingest", "pi", "--json"], {}))).toMatchObject({ files: 1, reason: "aliases_unreadable" }); });
+  writeFileSync(join(sessions, "b.jsonl"), `${JSON.stringify({ type: "session", version: 3, id: "s2", timestamp: new Date().toISOString(), cwd })}\n`);
+  // Nothing after it is read for a project that is no longer certain.
+  await failingAfter(log, 1, async () => { expect(JSON.parse(await run(["ingest", "pi", "--json"], {}))).toMatchObject({ files: 1, errors: 1, imported: 0, remaining: true, reason: "aliases_unreadable" }); });
   // Only the later read for the repository fails: no other project, and no other reason to stop.
   for (const env of SESSIONS) await failingAfter(log, 1, async () => { await expect(run(["repo", "status", "--json"], env)).rejects.toThrow("EIO"); });
   const chats = join(root, ".gemini", "tmp", "synthetic", "chats"); mkdirSync(chats, { recursive: true });
@@ -217,7 +220,35 @@ test("a stdio MCP session starts without the log, names the cause at each call a
   });
   // The session keeps the project of its start, also when the remote has changed by the first call that works.
   expect(memoryGitSync(["remote", "set-url", "origin", `https://${OLD}.git`], { cwd }).status).toBe(0);
-  const shown = JSON.stringify(await search());
+  // That call opens the stores and reads them within one allowance.
+  const deadlines: (number | undefined)[] = [], read = fs.readFileSync;
+  const spy = spyOn(fs, "readFileSync").mockImplementation(((path: string, ...rest: never[]) => { if (String(path) === log || String(path).endsWith("aliases.jsonl")) deadlines.push(readDeadline()); return read(path, ...rest); }) as never);
+  let shown = "";
+  try { shown = JSON.stringify(await search()); } finally { spy.mockRestore(); }
   expect(shown).toContain(`Lesson of ${NEW}`); expect(shown).not.toContain(`Lesson of ${OLD}`);
+  expect([deadlines.length > 1, new Set(deadlines).size, typeof deadlines[0]]).toEqual([true, 1, "number"]);
+  // A call that can have saved something is not answered with a plain retry.
+  const write = async () => options!.tools.amem_work_state_write({ list: "synthetic", fields: { goal: "a goal" } });
+  const rows = async () => JSON.stringify(await options!.tools.amem_work_state_read({}));
+  await write(); expect(await rows()).toContain("a goal");
+  await broken(log, async () => {
+    const error = await write().then(() => undefined, (failure: unknown) => failure);
+    expect(options!.failureText!(error)).toMatch(/cannot be read \(EISDIR\).*check the current state before you repeat the call/);
+  });
   await options!.close?.();
+});
+
+test("a shared MCP session keeps the project of its first call, also when that call failed (AC3)", async () => {
+  const { root, base, log } = home(), cwd = repo(root, NEW), context = { cwd, env: { HOME: root, AMEM_HOME: base } } as never;
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
+  for (const project of [OLD, NEW]) store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", about: [], title: `Lesson of ${project}`, text: `A synthetic lesson of ${project}.` });
+  store.close();
+  const options = mcpSessionOptions({ version: "0.0.0", skills: false, preload: async () => undefined });
+  try {
+    const search = async () => (options.tools.amem_search as (args: object, context: never) => unknown)({ query: "lesson" }, context);
+    await broken(log, async () => { expect(failureText(await search().then(() => undefined, (failure: unknown) => failure))).toMatch(REFUSED); });
+    expect(memoryGitSync(["remote", "set-url", "origin", `https://${OLD}.git`], { cwd }).status).toBe(0);
+    const shown = JSON.stringify(await search());
+    expect(shown).toContain(`Lesson of ${NEW}`); expect(shown).not.toContain(`Lesson of ${OLD}`);
+  } finally { await options.close!(); }
 });

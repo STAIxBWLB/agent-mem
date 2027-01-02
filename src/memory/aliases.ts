@@ -40,9 +40,12 @@ export function appendAlias(base: string, input: { alias: string; key: string; a
 
 /** The alias log is there but cannot be read (#1314). The text holds no path, key or row, so a marked session and an MCP client see it as is. */
 export class AliasLogError extends Error {
-  constructor(code: string | undefined) {
+  readonly code: string | undefined;
+  /** `writing`: met by a call that can have saved something before, so it must not be repeated unchecked. */
+  constructor(code: string | undefined, writing = false) {
     // refusal-by-design: world-action make the alias log readable before any project key is resolved.
-    super(`aliases.jsonl in the memory home cannot be read (${code ?? "unknown error"}), so renamed projects are unknown. Check that it is a regular file that you can read, then retry.`);
+    super(`aliases.jsonl in the memory home cannot be read (${code ?? "unknown error"}), so renamed projects are unknown. Check that it is a regular file that you can read, then ${writing ? "check the current state before you repeat the call; part of it may have been saved" : "retry"}.`);
+    this.code = code;
     this.name = "AliasLogError";
   }
 }
