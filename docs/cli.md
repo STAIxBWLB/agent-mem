@@ -229,7 +229,7 @@ Replace `decision` with the kind that `amem show` prints. The new line has the t
 
 ### Preserve several notes at once
 
-`amem vault-promote` selects candidates by short ID and previews up to 20 of them through `vmem`. After you confirm the plan, vmem writes the notes and amem checks each one. It needs vmem 0.26.2 or later on `PATH` and works only with personal vaults, not organization vaults.
+`amem vault-promote` selects candidates by short ID and previews up to 20 of them through `vmem`. After you confirm the plan, vmem writes the notes and amem checks each one. It needs vmem 0.26.2 or later on `PATH`, or 0.26.7 or later for entries saved under an older key that is now an alias, and works only with personal vaults, not organization vaults.
 
 ```sh
 amem vault-promote

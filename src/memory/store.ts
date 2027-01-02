@@ -547,7 +547,9 @@ export class MemoryStore {
     this.ensureFresh();
     if (!project.trim() || !projectScopeMatches(this, this.profile, project)) throw new Error("vault project does not match the bound store");
     // The overlay has no reconcile of its own, and a link names the key its entry was written under (#1307).
-    return [...this.scopeKeys(project).flatMap(key => [...(this.generationIndex?.vaultLinks(key) ?? []), ...(this.userOverlay?.vaultLinks(key) ?? [])]), ...this.aliasStores.flatMap(store => store.vaultLinks(store.profile.shardKey!))];
+    const rows = [...this.scopeKeys(project).flatMap(key => [...(this.generationIndex?.vaultLinks(key) ?? []), ...(this.userOverlay?.vaultLinks(key) ?? [])]), ...this.aliasStores.flatMap(store => store.vaultLinks(store.profile.shardKey!))];
+    // An alias store opened with createAliases reads the same user shard through its own overlay.
+    return [...new Map(rows.map(row => [row.id, row])).values()];
   }
   /** Exact id/hash recheck under the existing mutation fence; never follows promoted/superseded aliases. */
   recordVaultLink(id: string, path: string, project: string, rowHash: string): string {
