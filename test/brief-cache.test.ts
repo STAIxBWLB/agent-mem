@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -575,9 +575,10 @@ test("#1121 a slow config read does not spend the transcript scan's budget, and 
   writeFileSync(path, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), content: "current tail recap", sessionId: id, cwd: f.root }) + "\n");
   // #1296: the scan's own 30 ms limit reads this clock, so only the config read spends time, however slow the runner is.
   let reads = 0, clock = performance.now();
+  const now = spyOn(performance, "now").mockImplementation(() => clock);
+  let spy: { mockRestore(): void } | undefined;
   try {
-    spyOn(performance, "now").mockImplementation(() => clock);
-    spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
+    spy = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
       if (String(file).endsWith("capture-config.json")) { reads++; clock += 40; }
       return (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(file, options);
     }) as typeof fs.readFileSync);
@@ -587,5 +588,5 @@ test("#1121 a slow config read does not spend the transcript scan's budget, and 
       const result = await sessionStartBrief({ ...f.options, timeRemaining: () => 1000, transcript: { path, sessionId: id, source: "compact" } });
       expect(result.context).toContain("current tail recap"); expect(reads).toBe(1);
     }
-  } finally { mock.restore(); }
+  } finally { spy?.mockRestore(); now.mockRestore(); }
 });
