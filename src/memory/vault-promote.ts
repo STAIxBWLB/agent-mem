@@ -3,7 +3,9 @@ import type { View } from "./store.ts";
 import type { VaultCandidatesAll } from "./cross-project.ts";
 import { invalidPrefix, resolveSelection, shownPrefixes } from "./vault-selection.ts";
 import { expireVaultPlans, prepareVaultPlan, saveVaultPlan, vaultPlanExpiry, type VaultPlanValues } from "./vault-plan-store.ts";
-import { VaultPromoteRefusal, type VmemClient, type VmemIssue, type VmemPreview, type VmemVault } from "./vmem-client.ts";
+import { aliasedKeys } from "./aliases.ts";
+import { projectState } from "./lifecycle.ts";
+import { VaultPromoteRefusal, VMEM_ALIAS_MIN_VERSION, vmemAtLeast, type VmemClient, type VmemIssue, type VmemPreview, type VmemVault } from "./vmem-client.ts";
 
 /** #1165 T2: select screened candidates and preview them through vmem. This module writes one private plan record and nothing else. */
 export const VAULT_PLAN_MAX_ITEMS = 20;
@@ -207,6 +209,8 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
       preview = { ok: false, action: own.linkTo === undefined ? "create" : "link", path: null, text: null, issues: [{ code: "vmem", severity: "error", message: error.declined }], otherWarnings: 0,
         possibleDuplicates: [], choices: [], linked: null, alreadyLinked: false, targetHash: null, fingerprint: null };
     }
+    if (!preview.ok && preview.issues.some(issue => issue.code === "AMEM") && !vmemAtLeast(client.version, VMEM_ALIAS_MIN_VERSION) && aliasedKeys(base, view.project).some(key => projectState(base, key) === "active"))
+      preview = { ...preview, issues: [...preview.issues, { code: "amem", severity: "warning", message: `This project has older keys, and vmem ${client.version} reads only the current one. If the entry was saved under an older key, install vault-mem ${VMEM_ALIAS_MIN_VERSION} or a later release, then run amem vault-promote again` }] };
     // vmem would write first and amem's own link step would fail last, so an unusable path is refused here.
     if (preview.ok && !preview.alreadyLinked && !(validVaultPath(preview.path) && (options.recordable?.(view, preview.path) ?? true))) preview = { ...preview, ok: false, issues: [...preview.issues, unrecordable(preview.action === "link")] };
     // The entry was linked after it was selected. A second link would leave it with two notes.

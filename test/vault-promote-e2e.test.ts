@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
+import { appendLifecycle } from "../src/memory/lifecycle.ts";
+import { appendAlias, shardDir } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
-import { MemoryStore, openShardStore } from "../src/memory/store.ts";
+import { MemoryStore, openExistingShardStore, openShardStore } from "../src/memory/store.ts";
 import type { VaultResultReport } from "../src/memory/vault-confirm.ts";
 import type { FakeState, FakeVmem } from "./fixtures/fake-vmem.ts";
 
@@ -17,7 +19,8 @@ afterEach(() => {
 });
 
 // Only the child executable is a stand-in. Each CLI call reopens the actual shard and plan files.
-async function fixture() {
+/** `shared`: write the entries as shared ones under an older key, then alias it to the project (#1307). Only vmem 0.26.7 and later read them. */
+async function fixture(shared?: "with shard" | "without shard" | "archived") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "amem-preserve-")));
   homes.push(root);
   const cwd = join(root, "repo"), vault = join(root, "vault"), bin = join(root, "bin"), base = join(root, "memory");
@@ -27,19 +30,25 @@ async function fixture() {
   const project = memoryProjectKey(cwd);
   new MemoryStore({ home: root, screen: () => "keep" }).close();
   await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
-  const open = () => openShardStore({ memoryDir: base, project, screen: () => "promote" });
-  const titles: Record<string, string> = {}, writer = open();
+  const older = "github.com/fixture/older-key", merged = { memoryDir: base, screen: () => "promote" as const, reconcile: { canonical: project, aliases: shared ? [older] : [] } };
+  const open = () => shared === "without shard" ? openExistingShardStore({ ...merged, user: true })! : openShardStore({ ...merged, project });
+  const titles: Record<string, string> = {}, writer = shared ? openShardStore({ memoryDir: base, user: true, deferPromotions: true }) : open();
   try {
     for (const title of ["Save a resume cursor", "Keep a single writer", "Check each receipt"]) {
-      const id = writer.note({ op: "note", kind: "decision", tier: "long", scope: "project", project, peer: "person", source: "person", title, text: title + ".", about: [] });
+      const id = writer.note({ op: "note", kind: "decision", tier: "long", scope: shared ? "shared" : "project", project: shared ? older : project, peer: "person", source: "person", title, text: title + ".", about: [] });
       titles[id] = title;
     }
   } finally { writer.close(); }
+  if (shared) {
+    open().close();
+    if (shared === "archived") { openShardStore({ memoryDir: base, project: older, deferPromotions: true }).close(); appendLifecycle(base, { op: "archive", key: older, actor: "person", machine: "fixture" }); }
+    appendAlias(base, { alias: older, key: project, actor: "person", machine: "fixture" });
+  }
   const executable = join(bin, "vmem");
   writeFileSync(executable, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fixtures/fake-vmem.ts")}" "$@"\n`, { mode: 0o755 });
   function configure(options: FakeVmem = {}) {
     const personal = { id: "personal", path: vault, kind: "personal", write: "cli", domains: ["research"], registry: join(vault, "registry.yaml"), pii: "allow", piiPolicy: {} };
-    writeFileSync(join(vault, "fake.json"), JSON.stringify({ live: true, vaults: [personal], titles, ...options }));
+    writeFileSync(join(vault, "fake.json"), JSON.stringify({ live: true, vaults: [personal], titles, ...(shared ? { version: "0.26.7" } : {}), ...options }));
   }
   configure();
   async function command(args: string[], path = env.PATH) {
@@ -92,7 +101,7 @@ async function fixture() {
     expect(evidence()).toEqual(before);
     return report;
   }
-  return { vault, bin, command, configure, preview, confirm, checkResult, evidence, titles };
+  return { base, project, vault, bin, command, configure, preview, confirm, checkResult, evidence, titles };
 }
 
 test("AC1, AC2, AC10, AC11: three displayed prefixes, one confirmation and read-only verification", async () => {
@@ -109,6 +118,37 @@ test("AC1, AC2, AC10, AC11: three displayed prefixes, one confirmation and read-
     expect(log.filter(line => line.includes("mem:" + entry) && line.includes(path))).toHaveLength(1);
     expect((await f.command(["show", entry])).text).toContain(f.titles[entry]!);
   }
+}, 120_000);
+
+for (const shared of ["with shard", "without shard"] as const) test(`#1307: promoting a shared entry of an aliased older key reports done, and a repeat reports already linked (project ${shared})`, async () => {
+  const f = await fixture(shared), { id, entries } = await f.preview(1), { id: repeat } = await f.preview(1);
+  expect(repeat).not.toBe(id);
+  for (const report of [await f.confirm(id, 0), await f.checkResult(id), await f.confirm(id, 0)])
+    expect(report.items.map(item => [item.id, item.state, item.note, item.link, item.log])).toEqual([[entries[0]!, "done", "ok", "ok", "ok"]]);
+  expect((await f.confirm(repeat, 0)).items.map(item => [item.id, item.state, item.link])).toEqual([[entries[0]!, "already-linked", "ok"]]);
+  const { notes, links, log } = f.evidence();
+  expect([Object.keys(notes).length, links.map(link => link.target), log.length]).toEqual([1, [entries[0]!], 1]);
+  const { candidates } = JSON.parse((await f.command(["vault-promote", "--json"])).text) as { candidates: { id: string }[] };
+  expect(candidates.map(row => row.id)).not.toContain(entries[0]!);
+  expect(candidates).toHaveLength(2);
+  expect(existsSync(shardDir(f.base, f.project))).toBe(shared === "with shard");
+}, 120_000);
+
+test("#1307: a refused entry names the vmem release that reads older keys, unless that release would refuse it too", async () => {
+  const refused = async (f: Awaited<ReturnType<typeof fixture>>) => {
+    const [row] = (JSON.parse((await f.command(["vault-promote", "--json"])).text) as { candidates: { prefix: string }[] }).candidates;
+    const { text, exit } = await f.command(["vault-promote", "--select", row!.prefix, "--vault", "personal", "--domain", "research", "--topics", "pipelines", "--log-project", "data-tools", "--json"]);
+    const plan = JSON.parse(text) as { state: string; planId: string | null; items: { state: string; issues: { code: string; message: string }[] }[] };
+    expect([exit, plan.state, plan.planId, plan.items.map(item => item.state)]).toEqual([1, "not-ready", null, ["refused"]]);
+    return plan.items[0]!.issues.filter(issue => issue.code === "amem").map(issue => issue.message);
+  };
+  const active = await fixture("with shard");
+  active.configure({ version: "0.26.6" });
+  expect(await refused(active)).toEqual([expect.stringContaining("vmem 0.26.6 reads only the current one. If the entry was saved under an older key, install vault-mem 0.26.7 or a later release")]);
+  const archived = await fixture("archived");
+  expect(await refused(archived)).toEqual([]);
+  archived.configure({ version: "0.26.6" });
+  expect(await refused(archived)).toEqual([]);
 }, 120_000);
 
 test("AC5, AC11: a refused middle item leaves two complete receipts", async () => {

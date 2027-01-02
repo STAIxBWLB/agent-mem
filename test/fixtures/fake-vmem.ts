@@ -43,9 +43,13 @@ if (import.meta.main) {
   if (command === "log") out({ ok: true, lines: state.log.filter(line => line.includes(args[3]!)), dataLines: state.log.length, warnings: config.warnings ?? [], issues: [] });
   if (command === "promote-from-amem" && config.live) {
     const id = args[2]!.slice(4), project = flag("--project")!, link = flag("--link-to"), title = config.titles?.[id] ?? `Note ${id.slice(0, 8)}`;
-    const { openShardStore } = await import("../../src/memory/store.ts"), { recordVaultLink } = await import("../../src/memory/vault.ts"), { createStandalonePolicy } = await import("../../src/memory/policy.ts");
-    const open = () => openShardStore({ memoryDir: process.env.AMEM_HOME!, project, screen: () => "promote" });
-    const reader = open(), linked = reader.vaultLinks(project).find(row => row.target === id)?.path ?? null; reader.close();
+    const { openExistingShardStore, openShardStore } = await import("../../src/memory/store.ts"), { aliasedKeys } = await import("../../src/memory/aliases.ts"), { projectState } = await import("../../src/memory/lifecycle.ts"), { recordVaultLink } = await import("../../src/memory/vault.ts"), { createStandalonePolicy } = await import("../../src/memory/policy.ts");
+    // From 0.26.7 a project is read with its active older keys, and a missing shard is not created; earlier releases read the current key alone.
+    const memoryDir = process.env.AMEM_HOME!, older = aliasedKeys(memoryDir, project), shared = { memoryDir, deferPromotions: true, reconcile: { canonical: project, aliases: older.filter(key => projectState(memoryDir, key) === "active") } };
+    const open = () => Bun.semver.order(config.version ?? "0.26.2", "0.26.7") < 0 ? openShardStore({ memoryDir, project, screen: () => "promote" })
+      : openExistingShardStore({ ...shared, project }) ?? openExistingShardStore({ ...shared, user: true })!;
+    const reader = open(), linked = reader.vaultLinks(project).find(row => row.target === id)?.path ?? null, missing = older.length > 0 && !reader.vaultEntries(project).some(row => row.view.id === id); reader.close();
+    if (missing) out({ ok: false, preview: !args.includes("--confirm"), action: "create", applied: false, id, path: null, issues: [{ code: "AMEM", severity: "error", message: "entry is not an available curated entry of this project" }] }, 1);
     const own = Object.keys(state.notes).find(path => state.notes[path]!.includes(`"promoted_from": "mem:${id}"`)), target = link === undefined ? own : `notes/${link}.md`;
     if (link !== undefined && state.notes[target!] === undefined) { console.error("vmem: note: unknown target"); process.exit(1); }
     const path = target ?? `notes/${flag("--stem") ?? title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.md`, body = `---\n"title": "x"\n"promoted_from": "mem:${id}"\n"promoted_at": "2026-12-23"\n---\n# ${title}\n`;

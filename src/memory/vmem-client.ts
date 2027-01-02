@@ -9,6 +9,8 @@ import { memorySubprocessEnv } from "./platform.ts";
  * Its output is untrusted input: every field used here is checked for shape and size. Only `confirm` can make vmem write.
  */
 export const VMEM_MIN_VERSION = "0.26.2";
+/** The first release that reads a project together with its aliased older keys; earlier ones refuse an entry saved under an older key (#1307). */
+export const VMEM_ALIAS_MIN_VERSION = "0.26.7";
 /** How long a confirm is waited for. It is never stopped: a stopped vmem leaves its locks and a half-finished note behind. */
 export const VMEM_CONFIRM_WAIT_MS = 60_000;
 const CALL_MS = 30_000, OUTPUT_BYTES = 4 * 1024 * 1024, PAGES = 64;
@@ -90,9 +92,9 @@ function findVmem(path: string | undefined): string {
   throw new VaultPromoteRefusal(`vmem is not installed or not on PATH. Install vault-mem ${VMEM_MIN_VERSION} or later, then run amem vault-promote again. Other amem commands do not need it.`);
 }
 
-function supported(version: string): boolean {
+export function vmemAtLeast(version: string, minimum: string): boolean {
   const parse = (value: string) => /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/.exec(value)?.slice(1).map(Number);
-  const have = parse(version), need = parse(VMEM_MIN_VERSION)!;
+  const have = parse(version), need = parse(minimum)!;
   if (!have) return false;
   for (let i = 0; i < 3; i++) if (have[i] !== need[i]) return have[i]! > need[i]!;
   return true;
@@ -167,7 +169,7 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
   };
 
   const versionResult = run(["--version"]), version = versionResult.stdout.trim();
-  if (versionResult.status !== 0 || !supported(version))
+  if (versionResult.status !== 0 || !vmemAtLeast(version, VMEM_MIN_VERSION))
     throw new VaultPromoteRefusal(`vmem ${/^[\w.+-]{1,40}$/.test(version) ? version : "(unknown version)"} is not supported. Install vault-mem ${VMEM_MIN_VERSION} or a later release, then run amem vault-promote again.`);
 
   return {
